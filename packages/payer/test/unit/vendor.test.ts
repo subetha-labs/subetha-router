@@ -88,7 +88,7 @@ describe("R-1: vendor and dependency boundary", () => {
     const forbidden = /(?:^|[/"\s])@zerc20(?:[/"\s]|$)/;
     for (const file of ["package.json", "npm-shrinkwrap.json"]) expect(readFileSync(path.join(root, file), "utf8"), file).not.toMatch(forbidden);
     // docs/payer-rails-design.md §2.1: the same versions the Router itself locks.
-    const added = { mppx: "0.11.0", "@solana/kit": "8.4.0", "@solana-program/token": "0.17.0", "@solana-program/compute-budget": "0.19.0", undici: "8.11.2" };
+    const added = { mppx: "0.11.0", "@solana/kit": "8.4.0", "@solana-program/token": "0.17.0", "@solana-program/compute-budget": "0.19.0", undici: "8.12.4" };
     for (const [name, version] of Object.entries(added)) {
       expect(pkg.dependencies[name], name).toBe(version);
       expect(rootLock.packages[`node_modules/${name}`].version, name).toBe(version);

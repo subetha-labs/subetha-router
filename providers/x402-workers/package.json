@@ -30,11 +30,12 @@
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261008.1",
     "typescript": "5.9.3",
-    "vite": "8.3.1",
-    "vitest": "5.0.1",
+    "vite": "8.3.8",
+    "vitest": "5.0.5",
     "wrangler": "^4.40.0"
   },
   "overrides": {
-    "sharp": "0.35.5"
+    "sharp": "0.35.5",
+    "undici": "7.30.2"
   }
 }
