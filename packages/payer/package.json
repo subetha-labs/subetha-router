@@ -39,7 +39,7 @@
     "@solana-program/token": "0.17.0",
     "@solana/kit": "8.4.0",
     "mppx": "0.11.0",
-    "undici": "8.11.2",
+    "undici": "8.12.4",
     "viem": "2.54.2",
     "zod": "3.25.76"
   }

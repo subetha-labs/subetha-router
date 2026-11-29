@@ -32,7 +32,7 @@
     "@x402/fetch": "2.28.0",
     "fs-ext": "2.1.1",
     "mppx": "0.11.0",
-    "undici": "8.11.2",
+    "undici": "8.12.4",
     "viem": "2.54.0"
   },
   "devDependencies": {
@@ -42,8 +42,8 @@
     "@x402/svm": "2.28.0",
     "tsx": "4.23.15",
     "typescript": "5.9.3",
-    "vite": "8.3.1",
-    "vitest": "5.0.1"
+    "vite": "8.3.8",
+    "vitest": "5.0.5"
   },
   "overrides": {
     "ws": "8.22.0",
