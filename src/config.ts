@@ -1710,7 +1710,10 @@ function parseSubethaExact(
   router: RouterConfig,
   env: Readonly<Record<string, string | undefined>>,
 ): SubethaExactConfig | undefined {
-  const hasRoute = Object.values(router.routes).some((route) => route.sourceRail === SUBETHA_EXACT_RAIL);
+  // この口（handover）の zUSDC のプロファイルも、静的 route と同じく Coordinator の env を要る（`docs/credential-handover-design.md` §5.2）。
+  const hasRoute =
+    Object.values(router.routes).some((route) => route.sourceRail === SUBETHA_EXACT_RAIL) ||
+    (router.handover?.profiles ?? []).some((profile) => profile.sourceRail === SUBETHA_EXACT_RAIL);
   const urlRaw = env[SUBETHA_EXACT_FACILITATOR_URL_ENV];
   const tokenFile = env[SUBETHA_EXACT_TOKEN_FILE_ENV];
   const hasUrl = urlRaw !== undefined && urlRaw !== "";
@@ -1918,6 +1921,10 @@ function parseInboundFacilitators(
       if (route.sourceRail === "x402") inboundNetworks.add(route.source.network);
     }
     for (const profile of Object.values(router.dynamic?.profiles ?? {})) {
+      if (profile.sourceRail === "x402") inboundNetworks.add(profile.source.network);
+    }
+    // この口（handover）の USDC のプロファイルも、動的の x402 受信と同じく network ごとの facilitator を要る。
+    for (const profile of router.handover?.profiles ?? []) {
       if (profile.sourceRail === "x402") inboundNetworks.add(profile.source.network);
     }
     for (const network of inboundNetworks) {
