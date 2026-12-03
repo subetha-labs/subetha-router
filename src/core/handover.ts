@@ -1,14 +1,15 @@
 /**
  * 上流用の支払いの署名を返す購入（credential handover）の core（設計 `docs/credential-handover-design.md` §4〜§8）。
  *
- * このファイルが今持つのは**注文の作成と検索**（§4・§4.1・§4.2・§4.3。タスク T-6a）:
+ * このファイルが今持つのは**注文の作成と検索**（§4・§4.1・§4.2・§4.3。タスク T-6a）と、**購入の受信レグ**（§5.1・§5.3・§5.5。タスク T-6b:
+ * 最初の credential から `source_settled` まで、再送・再開）:
  *
  * - 検索から記録までを注文の鍵（`"handover-order\0" + orderDigest`）で直列化する。同じ値への同時の最初の要求が作る注文は 1 つ
  * - 注文は journal（昇格した注文。永続）→ 控え（未払いの注文。期限まで）の順に引く。あれば offer を再び見せない
  * - 門（quote の受付）は I/O の前。上流の読み取りは宛先ホストの枠の中
  * - 未払いの注文は journal に書かない。控えに、昇格のときの `created` 行そのもの（`handoverCreatedPatch`）を置く
  *
- * 購入（§5。T-6b）・発行（§5.4・§6.4。T-6c）・再起動の照合と取り直し（§8。T-6d）は、印を付けた場所に足す。
+ * 発行（§5.4・§6.4。T-6c）・再起動の照合と取り直し（§8。T-6d）は、印を付けた場所に足す。
  *
  * **注文の値**は `orderDigestOf` に渡すだけで、変数にも記録にも残さない。
  */
@@ -17,9 +18,9 @@ import { createHash, randomBytes as cryptoRandomBytes, timingSafeEqual } from "n
 
 import { handoverAuthoritativeTermsOf, handoverProfileOf, type BudgetLimits, type DynamicProfile, type HandoverProfile } from "../config.js";
 import { parseUpstreamUrl } from "../net/upstream-url.js";
-import { InboundOfferError, OFFER_REFUSAL_DETAILS, type InboundOffer, type OfferRefusalDetail } from "../ports/inbound.js";
+import { InboundOfferError, OFFER_REFUSAL_DETAILS, type InboundOffer, type InboundVerifyResult, type OfferRefusalDetail, type PaymentCredential } from "../ports/inbound.js";
 import type { DestinationOffer } from "../ports/outbound.js";
-import type { Budget, DynamicReservation } from "./budget.js";
+import { HANDOVER_BUDGET_RESERVED_EVENT, type Budget, type DynamicReservation } from "./budget.js";
 import { priceOf } from "./dynamic.js";
 import type { GateLease, GateRejection } from "./dynamic-gate.js";
 import type {
@@ -27,12 +28,15 @@ import type {
   HandoverCoreDeps,
   HandoverDescription,
   HandoverDisclosure,
+  HandoverInbound,
+  HandoverNotAcceptedReason,
   HandoverOpenInput,
   HandoverOpenResult,
   HandoverOrderInput,
   HandoverOrderRefusal,
   HandoverPay,
   HandoverPaymentView,
+  HandoverPresented,
   HandoverPricing,
   HandoverPurchaseInput,
   HandoverPurchaseResult,
@@ -40,7 +44,8 @@ import type {
   HandoverStateResult,
   HandoverStopPoint,
 } from "./handover-types.js";
-import { fingerprintOf, handoverProjectionOf, toPublicStatus, type Intent } from "./intent.js";
+import { fingerprintOf, handoverProjectionOf, stableJson, toPublicStatus, type Intent, type IntentHandover } from "./intent.js";
+import { standardCredentialDigest } from "./orchestrator.js";
 import { LedgerDuplicateError, LedgerLifetimeError, LedgerRecordTooLargeError, MAX_QUOTE_LIFETIME_MS, type LedgerQuote } from "./quote-ledger.js";
 import { handoverBindingOf, handoverCreatedPatch, handoverFieldsOf } from "./store.js";
 
@@ -158,6 +163,41 @@ export class HandoverNotImplementedError extends Error {
   constructor(task: string) {
     super(`handover core: not implemented in this task (${task})`);
     this.name = "HandoverNotImplementedError";
+  }
+}
+
+/** adapter が返してよい preflight の理由（これ以外は固定の `preflight_failed`）。 */
+const SAFE_PREFLIGHT_REASONS: ReadonlySet<string> = new Set(["offer_expired", "offer_mismatch", "route_binding_mismatch", "credential_mismatch"]);
+/** settle の拒否の理由（これ以外は固定の `source_rejected`）。 */
+const SAFE_SETTLE_REASONS: ReadonlySet<string> = new Set(["source_rejected", "verify_failed"]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+/** 買い手が写した `accepted` の 8 項目が、保存済みの offer と一致するか（address だけ大小を無視。標準入口と同じ見方）。 */
+function acceptedMatches(accepted: unknown, offer: InboundOffer): boolean {
+  if (!isRecord(accepted) || Array.isArray(accepted)) return false;
+  const extra = accepted["extra"];
+  if (!isRecord(extra) || Array.isArray(extra)) return false;
+  const sameAddress = (value: unknown, expected: string): boolean => typeof value === "string" && value.toLowerCase() === expected.toLowerCase();
+  return (
+    accepted["scheme"] === offer.scheme &&
+    accepted["network"] === offer.network &&
+    sameAddress(accepted["asset"], offer.asset) &&
+    accepted["amount"] === offer.amount &&
+    sameAddress(accepted["payTo"], offer.payTo) &&
+    accepted["maxTimeoutSeconds"] === offer.maxTimeoutSeconds &&
+    extra["name"] === offer.extra["name"] &&
+    extra["version"] === offer.extra["version"]
+  );
+}
+
+/** journal に書けなかった（実行を閉じる。設計 §8）。 */
+class JournalWriteError extends Error {
+  constructor() {
+    super("handover: journal append failed");
+    this.name = "JournalWriteError";
   }
 }
 
@@ -526,6 +566,381 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     });
   }
 
+  /* ──────────────────────────────────────────────────────────────────────────────
+   * 購入（設計 §5.1・§5.3・§5.5。T-6b: 最初の credential から `source_settled` まで）
+   * ────────────────────────────────────────────────────────────────────────────── */
+
+  /** journal への追記。書けなければ `JournalWriteError`（実行を閉じ、先の段へ進まない。設計 §8）。 */
+  async function journalAppend(paymentId: string, event: string, patch: Readonly<Record<string, unknown>>): Promise<void> {
+    try {
+      await store.append(paymentId, event, patch);
+    } catch {
+      throw new JournalWriteError();
+    }
+  }
+
+  /** 保管の枠を返す（設計 §5.1 の 4）。返せなければ枠は保たれたまま（保管の設計どおり）で、固定の文を残す。 */
+  function releaseVault(paymentId: string): void {
+    let released = false;
+    try {
+      released = vault.release(paymentId);
+    } catch {
+      released = false;
+    }
+    if (!released) note?.(`handover vault reservation could not be released (paymentId=${paymentId}); the capacity stays held`);
+  }
+
+  /** 注文の時点の設定が今の設定と同じか（設計 §2 の指紋）。同じなら今のプロファイル。 */
+  function currentProfileOf(recorded: IntentHandover): HandoverProfile | undefined {
+    const profile = handover.profiles.find((candidate) => candidate.profileId === recorded.profileId);
+    if (profile === undefined || profile.pay !== recorded.pay) return undefined;
+    return recorded.termsFingerprint === fingerprintOf(handoverAuthoritativeTermsOf(profile, handover)) ? profile : undefined;
+  }
+
+  /** adapter の同期の `preflight`（設計 §5.1 の 3 (c)）。通れば `undefined`、落ちれば固定の理由。 */
+  function preflightRefusal(inbound: HandoverInbound, offer: InboundOffer, credential: PaymentCredential): "offer_expired" | "offer_mismatch" | "route_binding_mismatch" | "credential_mismatch" | "preflight_failed" | undefined {
+    if (typeof inbound.rail.preflight !== "function") return "preflight_failed";
+    let result: unknown;
+    try {
+      result = inbound.rail.preflight(offer, credential, now());
+    } catch {
+      return "preflight_failed";
+    }
+    if (isRecord(result) && result["ok"] === true) return undefined;
+    const reason = isRecord(result) ? result["reason"] : undefined;
+    return typeof reason === "string" && SAFE_PREFLIGHT_REASONS.has(reason) ? (reason as "offer_expired" | "offer_mismatch" | "route_binding_mismatch" | "credential_mismatch") : "preflight_failed";
+  }
+
+  type LocalCheck =
+    | { readonly ok: true; readonly profile: HandoverProfile; readonly validBefore: number }
+    | { readonly ok: false; readonly reason: HandoverNotAcceptedReason; readonly presentedValidBefore?: number };
+
+  /**
+   * 手元の検査（設計 §5.1 の 3）。facilitator も上流も呼ばない。何も書かない。
+   * `presentedValidBefore` は署名の検査 (a) が通ったときだけ付く（本物でない署名の期限は示さない）。
+   */
+  async function localChecks(recorded: IntentHandover, inbound: HandoverInbound, offer: InboundOffer, credential: PaymentCredential, presented: HandoverPresented): Promise<LocalCheck> {
+    // (a) 署名が本物か。
+    let genuine = false;
+    try {
+      genuine = typeof inbound.rail.checkSignature === "function" && (await inbound.rail.checkSignature(offer, credential)) === true;
+    } catch {
+      genuine = false;
+    }
+    if (!genuine) return { ok: false, reason: "signature_invalid" };
+    let validBefore: number;
+    try {
+      validBefore = Number(BigInt(presented.authorization.validBefore).toString(10));
+    } catch {
+      return { ok: false, reason: "credential_mismatch" };
+    }
+    if (!Number.isSafeInteger(validBefore) || validBefore <= 0) return { ok: false, reason: "credential_mismatch" };
+    const refused = (reason: HandoverNotAcceptedReason): LocalCheck => ({ ok: false, reason, presentedValidBefore: validBefore });
+    // (b) 買い手の `accepted` の 8 項目。
+    if (!acceptedMatches(presented.accepted, offer)) return refused("accepted_mismatch");
+    // (c) adapter の同期の検査（`to`・`value`・`validAfter`・`validBefore`・`extra` の鍵）。
+    const preflight = preflightRefusal(inbound, offer, credential);
+    if (preflight !== undefined) return refused(preflight);
+    // (d) 受付の期限と設定の指紋。
+    if (!(recorded.acceptBy > 0) || now() >= recorded.acceptBy) return refused("order_expired");
+    const profile = currentProfileOf(recorded);
+    if (profile === undefined) return refused("quote_changed");
+    return { ok: true, profile, validBefore };
+  }
+
+  /** 昇格した注文の今の状態（journal から読み直す）。 */
+  function stateNow(paymentId: string): HandoverPurchaseResult {
+    const intent = store.byPaymentId(paymentId);
+    return intent === undefined ? { kind: "handover_unavailable", reason: "journal_unavailable" } : stateOfPromoted(intent);
+  }
+
+  /**
+   * 発行（設計 §5.4・§6.4）。`source_settled` の後、同じ注文の鍵の中で呼ばれる。
+   * `stored` = 署名を保管した（保管の枠を持ち続ける）。`false` なら呼び出し側が枠を返す。
+   */
+  async function issue(paymentId: string): Promise<{ readonly result: HandoverPurchaseResult; readonly stored: boolean }> {
+    deps.hooksForTest?.issueEntered?.(paymentId);
+    // T-6c: ここに発行（release、読み直し 2 回目、`issueBy`、発行の予約、署名、保管 → 記録）を足す。
+    // それまでは何も書かない（終端の行も書かない）: 状態は `source_settled` のままで、応答は「払ったが署名は無い」。
+    return { result: stateNow(paymentId), stored: false };
+  }
+
+  /**
+   * 設計 §5.1 の 6〜10（読み直し 1 回目 → `source_pending` → verify → 予算の予約 → 期限 → settle → `source_settled`）と、発行の呼び出し。
+   * **結び付けの行が journal にある注文だけ**に呼ぶ。7 の前で戻るときは必ず `source_failed {not_sent}` を書く（§5.1 の 11）。
+   */
+  async function settleLeg(
+    paymentId: string,
+    recorded: IntentHandover,
+    profile: HandoverProfile,
+    inbound: HandoverInbound,
+    credential: PaymentCredential,
+  ): Promise<{ readonly result: HandoverPurchaseResult; readonly stored: boolean }> {
+    const intent = store.byPaymentId(paymentId);
+    if (intent === undefined || intent.handover === undefined || intent.status !== "created" || intent.boundCredential?.digest === undefined) {
+      return { result: stateNow(paymentId), stored: false };
+    }
+    const offer = intent.source.offer;
+    const done = (): { readonly result: HandoverPurchaseResult; readonly stored: boolean } => ({ result: stateNow(paymentId), stored: false });
+    // 「Router は settle を始めていない」の印（今の標準の購入と同じ: `subetha-exact` の受信だけ）。
+    const preSettleMark = profile.sourceRail === "subetha-exact" ? { settleStarted: false as const } : {};
+    const window = intent.source.settleWindow;
+    const windowPatch = window === undefined ? {} : { mayStillSettleUntil: window };
+    const notSent = async (reason: string, patch: Readonly<Record<string, unknown>> = windowPatch): Promise<{ readonly result: HandoverPurchaseResult; readonly stored: boolean }> => {
+      await journalAppend(paymentId, "source_failed", { ...preSettleMark, outcome: "not_sent", reason, ...patch });
+      return done();
+    };
+
+    // 6. 上流の読み直し（1 回目）: 宛先ホストの枠 → `discover` → 保存した上流の offer と完全一致。credential はまだ Router の外へ出ていない。
+    const parsed = parseUpstreamUrl(recorded.url, { denyHosts });
+    if (!parsed.ok) return notSent("offer_unavailable");
+    const host = gate.admitHost(parsed.host);
+    if (!host.ok) {
+      note?.(`handover upstream re-read was not admitted by the destination gate (paymentId=${paymentId})`);
+      return notSent("offer_unavailable");
+    }
+    const offers = await withLease(host.lease, async (): Promise<readonly DestinationOffer[] | undefined> => {
+      try {
+        const discovered = (await outbound.discover(profile.profileId, { url: parsed.url, method: "GET" })).offers;
+        return Array.isArray(discovered) ? discovered : undefined;
+      } catch {
+        return undefined;
+      }
+    });
+    if (offers === undefined) return notSent("offer_unavailable");
+    const approved = stableJson(recorded.upstreamOffer);
+    if (!offers.some((candidate) => stableJson(candidate) === approved)) return notSent("offer_changed");
+    await stop("purchase_after_reread", paymentId);
+
+    // 7. `source_pending`（**verify の前**。ここから先で止まれば、再起動の後は受信レグ `unknown`: verify を送ったかもしれない）。
+    await journalAppend(paymentId, "source_pending", {});
+    await stop("purchase_after_source_pending", paymentId);
+
+    // 8. verify（ここで初めて credential が Router の外へ出る）。
+    let verified: InboundVerifyResult;
+    try {
+      verified = await inbound.rail.verify(offer, credential, { routeId: intent.routeId });
+    } catch {
+      await journalAppend(paymentId, "unknown", { outcome: "none", reason: "source_verify_unavailable", ...windowPatch });
+      return done();
+    }
+    // 手元の検査の後の正確な上限。adapter が返さなければ注文のときの上限。
+    const preciseRaw = isRecord(verified) ? verified["mayStillSettleUntil"] : undefined;
+    const precise = typeof preciseRaw === "number" && Number.isSafeInteger(preciseRaw) && preciseRaw > 0 ? preciseRaw : window;
+    const precisePatch = precise === undefined ? {} : { mayStillSettleUntil: precise };
+    if (!isRecord(verified) || verified["isValid"] !== true) {
+      await journalAppend(paymentId, "source_failed", { ...preSettleMark, outcome: "rejected", reason: "verify_failed", ...precisePatch });
+      return done();
+    }
+    await stop("purchase_after_verify", paymentId);
+    // 資金が既に動いた credential は、settle へ進めない失敗を「未払い」と言わない（今の購入と同じ）。
+    const fundsMoved = verified.fundsMoved ?? offer.extra["fundsMoveOnCredential"] === true;
+    const stoppedBeforeSettle = async (reason: string): Promise<{ readonly result: HandoverPurchaseResult; readonly stored: boolean }> => {
+      if (fundsMoved) {
+        await journalAppend(paymentId, "unknown", { outcome: "none", reason: "source_paid_unsettled", ...precisePatch });
+        return done();
+      }
+      // settle を始めていないことを行に残す（verify は送った）。
+      await journalAppend(paymentId, "source_failed", { settleStarted: false, outcome: "not_sent", reason, ...precisePatch });
+      return done();
+    };
+
+    // 9. 予算の予約: 検査 → 行 `handover_budget_reserved` → 加算を同じ mutex の中で。資金の無い署名は verify で落ちるので、ここへ来ない。
+    let reserved;
+    try {
+      reserved = await budget.promote(handoverReservationOf(profile, recorded.pricing), async (frozen) => {
+        await store.append(paymentId, HANDOVER_BUDGET_RESERVED_EVENT, { reservation: frozen });
+      });
+    } catch {
+      // 行が書けたか分からない（予算は以後の予約を止める）。settle へ進まない。
+      throw new JournalWriteError();
+    }
+    if (!reserved.ok) {
+      note?.(`handover budget refused a reservation (paymentId=${paymentId}, why=${/^[a-z_]{1,64}$/.test(reserved.reason) ? reserved.reason : "unknown"})`);
+      return stoppedBeforeSettle(reserved.reason === "budget_unavailable" ? "budget_unavailable" : "budget_exhausted");
+    }
+    if (store.byPaymentId(paymentId)?.handover?.budgetReservation === undefined) throw new JournalWriteError();
+    await stop("purchase_after_budget", paymentId);
+
+    // 10. 期限（settle を呼ぶ直前）→ settle → `source_settled`。予約は戻さない（通算で回復しない）。
+    const settleAtMs = now();
+    if (settleAtMs >= recorded.acceptBy || settleAtMs >= offer.extra.expiresAt * 1000) return stoppedBeforeSettle("approval_expired");
+    let settled: unknown;
+    try {
+      settled = await inbound.rail.settle(offer, credential, { routeId: intent.routeId });
+    } catch {
+      // 例外・タイムアウトは必ず `unknown`。自動の再 settle はしない。
+      await journalAppend(paymentId, "unknown", { outcome: "none", reason: "source_settle_unknown", ...precisePatch });
+      return done();
+    }
+    const outcome = isRecord(settled) ? settled["outcome"] : undefined;
+    if (outcome === "rejected") {
+      const raw = isRecord(settled) ? settled["reason"] : undefined;
+      const reason = typeof raw === "string" && SAFE_SETTLE_REASONS.has(raw) ? raw : "source_rejected";
+      await journalAppend(paymentId, "source_failed", { outcome: "rejected", reason, ...precisePatch });
+      return done();
+    }
+    const txRef = isRecord(settled) ? settled["txRef"] : undefined;
+    const eventId = isRecord(settled) ? settled["eventId"] : undefined;
+    if (outcome === "settled" && typeof txRef === "string" && txRef !== "") {
+      try {
+        await store.append(paymentId, "source_settled", { txRef, ...(typeof eventId === "string" && eventId !== "" ? { eventId } : {}) });
+      } catch {
+        // 受信は成立したが記録できなかった。別の行を書こうとせず、発行へ進まない（帰結は再起動の後、残った行で決まる）。
+        note?.(`source_settled could not be journaled (paymentId=${paymentId}); answering unresolved`);
+        return done();
+      }
+      await stop("purchase_after_settle", paymentId);
+      return issue(paymentId);
+    }
+    // `unknown`・契約に無い outcome・証跡の無い `settled` は一律 `unknown`。
+    await journalAppend(paymentId, "unknown", { outcome: "none", reason: "source_settle_unknown", ...precisePatch });
+    return done();
+  }
+
+  /** 購入の lease の中（設計 §5.1 の 2 以降）。`found` は注文の鍵の中で引いた注文。 */
+  async function purchaseAdmitted(input: HandoverPurchaseInput, orderDigest: string, found: Extract<Lookup, { kind: "promoted" | "unpaid" }>): Promise<HandoverPurchaseResult> {
+    const promoted = found.kind === "promoted" ? found.intent : undefined;
+    const unpaid = found.kind === "unpaid" ? found.quote : undefined;
+    const paymentId = promoted !== undefined ? promoted.paymentId : (unpaid as LedgerQuote).paymentId;
+    const recorded = promoted !== undefined ? promoted.handover : handoverFieldsOf((unpaid as LedgerQuote).record).handover;
+    const refuse = (reason: HandoverNotAcceptedReason, pay: HandoverPay, presentedValidBefore?: number): HandoverPurchaseResult => ({
+      kind: "payment_not_accepted",
+      reason,
+      paymentId,
+      ...(presentedValidBefore === undefined ? {} : { presentedValidBefore }),
+      disclosures: handoverDisclosuresOf(pay),
+    });
+    if (recorded === undefined) {
+      // 記録が読めない注文は実行しない。昇格済みで先へ進んだものは状態だけを返す。
+      if (promoted !== undefined && promoted.status !== "created") return stateOfPromoted(promoted);
+      return refuse("order_unreadable", input.pay === "zusdc" ? "zusdc" : "usdc");
+    }
+    if (recorded.pay !== input.pay || recorded.url !== input.url) return { kind: "order_mismatch" };
+    const offerRaw: unknown = promoted !== undefined ? promoted.source.offer : (unpaid as LedgerQuote).record["source"];
+    const offer = (promoted !== undefined ? offerRaw : isRecord(offerRaw) ? offerRaw["offer"] : undefined) as InboundOffer | undefined;
+    if (!isRecord(offer) || !isRecord(offer.extra)) return refuse("order_unreadable", recorded.pay);
+    // 入口をまたがない（設計 §5.3）: この口が扱うのは印 `handover` の offer だけ。外への呼び出しの前。
+    if (offer.extra["entry"] !== HANDOVER_ENTRY) return refuse("entry_mismatch", recorded.pay);
+
+    // 2. 同じ credential か（今の標準入口と同じ digest）。時刻の検査より先に決める。
+    const presented = input.presented;
+    let digest: string | undefined;
+    try {
+      digest = standardCredentialDigest(presented);
+    } catch {
+      digest = undefined;
+    }
+    const bound = promoted?.boundCredential;
+    if (promoted !== undefined && bound !== undefined) {
+      // 違う credential は外へ送らない。
+      if (digest === undefined || bound.digest === undefined || bound.digest !== digest) return { kind: "credential_conflict", view: handoverViewOf(promoted, now()) };
+      // §5.5: `created` 以外は今の状態を返す（verify・settle・発行を起こさない）。
+      if (promoted.status !== "created") return stateOfPromoted(promoted);
+    } else if (promoted !== undefined && promoted.status !== "created") {
+      return stateOfPromoted(promoted);
+    }
+    if (digest === undefined) return refuse("credential_mismatch", recorded.pay);
+    const inbound = deps.inbound[recorded.profileId];
+    if (inbound === undefined) return { kind: "handover_unavailable", reason: "inbound_unavailable" };
+    const credential: PaymentCredential = {
+      x402Version: 2,
+      accepted: offer,
+      payload: { challengeNonce: offer.extra.challengeNonce, authorization: { ...presented.authorization }, signature: presented.signature },
+    };
+
+    try {
+      if (promoted !== undefined && bound !== undefined) {
+        // §5.5 の再開（結び付けの後・`source_pending` の前に止まった）: この要求の lease をそのまま使い、保管の枠を取り直してから 6 へ。
+        // 期限・設定・手元の検査が外れた、枠が取れない → `source_failed {not_sent}`。
+        const window = promoted.source.settleWindow;
+        const windowPatch = window === undefined ? {} : { mayStillSettleUntil: window };
+        const failResume = async (reason: string, sourceRail: string | undefined): Promise<HandoverPurchaseResult> => {
+          await journalAppend(paymentId, "source_failed", { ...(sourceRail === "subetha-exact" ? { settleStarted: false } : {}), outcome: "not_sent", reason, ...windowPatch });
+          return stateNow(paymentId);
+        };
+        const profile = currentProfileOf(recorded);
+        if (profile === undefined) return await failResume("quote_changed", handover.profiles.find((candidate) => candidate.profileId === recorded.profileId)?.sourceRail);
+        if (!(recorded.acceptBy > 0) || now() >= recorded.acceptBy) return await failResume("approval_expired", profile.sourceRail);
+        const preflight = preflightRefusal(inbound, offer, credential);
+        if (preflight !== undefined) return await failResume(preflight, profile.sourceRail);
+        if (!vault.reserve(paymentId)) return await failResume("vault_full", profile.sourceRail);
+        let stored = false;
+        try {
+          const settledLeg = await settleLeg(paymentId, recorded, profile, inbound, credential);
+          stored = settledLeg.stored;
+          return settledLeg.result;
+        } finally {
+          if (!stored) releaseVault(paymentId);
+        }
+      }
+
+      // 3. 手元の検査（最初の credential）。落ちれば結び付けない・外へ送らない・何も書かない。
+      const checked = await localChecks(recorded, inbound, offer, credential, presented);
+      if (!checked.ok) return refuse(checked.reason, recorded.pay, checked.presentedValidBefore);
+      const profile = checked.profile;
+      if (budget.blocked !== undefined) return { kind: "handover_unavailable", reason: "budget_blocked" };
+
+      // 4. 未決済の昇格の 1 日の上限（新しく昇格させるときだけ数える）と、保管の枠。足りなければ何も書かない。
+      if (promoted === undefined && store.unsettledHandoverPromotions(now()) >= handover.limits.maxUnsettledPromotionsPerDay) {
+        return { kind: "handover_capacity", reason: "unsettled_promotions" };
+      }
+      if (!vault.reserve(paymentId)) return { kind: "handover_capacity", reason: "vault_full" };
+      let stored = false;
+      try {
+        // 5. 昇格と結び付け（どちらも fsync を待つ）。予算の予約はまだ書かない。
+        if (unpaid !== undefined) {
+          // 直前の再確認（設計 §4.1）: journal の索引にこの digest が無いこと。
+          if (store.handoverByOrderDigest(orderDigest).kind !== "none" || store.byPaymentId(paymentId) !== undefined || store.byQuoteId(unpaid.quoteId) !== undefined) {
+            return { kind: "handover_unavailable", reason: "ledger_conflict" };
+          }
+          await journalAppend(paymentId, "created", unpaid.record);
+          const created = store.byPaymentId(paymentId);
+          if (created === undefined || created.handover === undefined || created.handover.orderDigest !== orderDigest || created.status !== "created") throw new JournalWriteError();
+          ledger.markPromoted(unpaid.quoteId);
+          await stop("purchase_after_created", paymentId);
+        }
+        // 昇格の `created` だけがあって結び付きの無い注文（§5.5）は、`created` を書き直さず結び付けだけを書く。
+        await journalAppend(paymentId, "source_credential_bound", { digest, payer: presented.authorization.from, validBefore: checked.validBefore });
+        if (store.byPaymentId(paymentId)?.boundCredential?.digest !== digest) throw new JournalWriteError();
+        await stop("purchase_after_bound", paymentId);
+        const settledLeg = await settleLeg(paymentId, recorded, profile, inbound, credential);
+        stored = settledLeg.stored;
+        return settledLeg.result;
+      } finally {
+        // 発行に至らない全ての出口で保管の枠を返す。
+        if (!stored) releaseVault(paymentId);
+      }
+    } catch (error) {
+      if (!(error instanceof JournalWriteError)) throw error;
+      // journal に書けない: 実行を閉じる（先の段へ進まない）。帰結は再起動の後、残った行だけで決まる（設計 §8）。
+      note?.(`handover journal write failed (paymentId=${paymentId}); the purchase stops here`);
+      const current = store.byPaymentId(paymentId);
+      if (current !== undefined && (current.status !== "created" || current.boundCredential !== undefined)) return stateOfPromoted(current);
+      return { kind: "handover_unavailable", reason: "journal_unavailable" };
+    }
+  }
+
+  async function purchase(input: HandoverPurchaseInput): Promise<HandoverPurchaseResult> {
+    if (closed) return { kind: "handover_unavailable", reason: "closed" };
+    const orderDigest = handoverOrderDigestOf(input.principalId, input.order);
+    if (orderDigest === undefined) return { kind: "invalid_order" };
+    // 注文の鍵（注文の作成と同じ鍵）の中で、記録を読み直して判断する（鍵の前の写しで判断しない）。
+    return withOrder(orderDigest, async (): Promise<HandoverPurchaseResult> => {
+      if (closed) return { kind: "handover_unavailable", reason: "closed" };
+      // T-6d: 受付は再起動の照合が済むまで開かない（設計 §8）。
+      if (!vault.snapshot().reconciled) return { kind: "handover_unavailable", reason: "not_reconciled" };
+      const found = lookup(input.principalId, orderDigest);
+      if (found.kind === "none") return { kind: "not_found" };
+      if (found.kind === "ambiguous") return stateOfExisting(found, input.pay, input.url);
+      // 1. 購入の lease。取れなければ何も書かない。要求の終わりに必ず返す（成功でも失敗でも。保管の枠とは別）。
+      const sourceTag = typeof input.sourceTag === "string" && SOURCE_TAG_PATTERN.test(input.sourceTag) ? input.sourceTag : undefined;
+      const admitted = gate.admitPurchase(sourceTag ?? input.principalId);
+      if (!admitted.ok) return { kind: "rate_limited", reason: admitted.reason, retryAfterMs: retryAfterOf(admitted.reason, now()) };
+      return withLease(admitted.lease, () => purchaseAdmitted(input, orderDigest, found));
+    });
+  }
+
   function describe(): HandoverDescription {
     return {
       profiles: handover.profiles.map((profile) => ({
@@ -559,11 +974,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     open,
     retrieve,
     ownsPayment,
-    // T-6b: 購入（設計 §5.1・§5.3・§5.5）。注文の鍵（`withOrder`）を取り、`lookup` で注文を引き、昇格は控えの行（`created` 行そのもの）を journal に写す。
-    // T-6c: 発行（設計 §5.4・§6.4）は `source_settled` の後、同じ鍵の中で続ける。
-    async purchase(_input: HandoverPurchaseInput): Promise<HandoverPurchaseResult> {
-      throw new HandoverNotImplementedError("T-6b");
-    },
+    purchase,
     // T-6d: 再起動の照合（設計 §8）。済んだ印は保管の数え直し（`vault.recount`）で、`createOrder` はそれを見て受付を開く。
     async reconcile(): Promise<void> {
       throw new HandoverNotImplementedError("T-6d");

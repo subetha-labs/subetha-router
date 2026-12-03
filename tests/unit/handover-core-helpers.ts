@@ -12,7 +12,7 @@ import path from "node:path";
 import { DEFAULT_DYNAMIC_LIMITS, type HandoverConfig, type HandoverLimits, type HandoverProfile } from "../../src/config.js";
 import { Budget } from "../../src/core/budget.js";
 import { DynamicGate } from "../../src/core/dynamic-gate.js";
-import { createHandoverCore, handoverLedgerKeyOf, handoverOrderDigestOf, type HandoverCore, type HandoverCoreDeps, type HandoverHooksForTest } from "../../src/core/handover.js";
+import { createHandoverCore, handoverLedgerKeyOf, handoverOrderDigestOf, type HandoverCore, type HandoverCoreDeps, type HandoverHooksForTest, type HandoverPresented } from "../../src/core/handover.js";
 import { createHandoverVault, type HandoverVault } from "../../src/core/handover-vault.js";
 import { stableJson } from "../../src/core/intent.js";
 import { openJournal, type Journal } from "../../src/core/journal.js";
@@ -420,6 +420,53 @@ function walk(dir: string, out: string[] = []): string[] {
 export function everythingWritten(harness: Harness): string {
   const files = walk(harness.workDir);
   return [...files, ...files.map((file) => readFileSync(file, "utf8")), ...harness.notes].join("\n");
+}
+
+/** 買い手の credential の署名の canary（65 bytes の形。journal・控え・保管・note のどこにも現れてはいけない）。 */
+export const SIGNATURE_CANARY = `0x${"5e".repeat(64)}1b`;
+export const PAYER = "0x00000000000000000000000000000000000000a1";
+
+export interface PresentedOverrides {
+  readonly from?: string;
+  readonly to?: string;
+  readonly value?: string;
+  readonly validAfter?: string;
+  readonly validBefore?: string;
+  readonly nonce?: string;
+  readonly signature?: string;
+  readonly accepted?: Readonly<Record<string, unknown>>;
+}
+
+/**
+ * 標準クライアントが作る形の credential（`accepted` は offer の 8 項目の写し、authorization は EIP-3009 の 6 項目）。
+ * 署名は偽物（偽の受信 rail の `checkSignatureImpl` が真偽を決める）。`validBefore` の既定は今 + 60 秒。
+ */
+export function presentedFor(offer: InboundOffer, nowMs: number, overrides: PresentedOverrides = {}): HandoverPresented {
+  return {
+    accepted: overrides.accepted ?? {
+      scheme: offer.scheme,
+      network: offer.network,
+      asset: offer.asset,
+      amount: offer.amount,
+      payTo: offer.payTo,
+      maxTimeoutSeconds: offer.maxTimeoutSeconds,
+      extra: { name: offer.extra["name"], version: offer.extra["version"] },
+    },
+    authorization: {
+      from: overrides.from ?? PAYER,
+      to: overrides.to ?? offer.payTo,
+      value: overrides.value ?? offer.amount,
+      validAfter: overrides.validAfter ?? "0",
+      validBefore: overrides.validBefore ?? String(Math.floor(nowMs / 1000) + 60),
+      nonce: overrides.nonce ?? nonce(),
+    },
+    signature: overrides.signature ?? SIGNATURE_CANARY,
+  };
+}
+
+/** journal の行の event の並び（`paymentId` を渡せばその購入の行だけ）。 */
+export function eventsOf(harness: Harness, paymentId?: string): string[] {
+  return harness.journal.records.filter((record) => paymentId === undefined || record.paymentId === paymentId).map((record) => record.event);
 }
 
 /** 門に残っている枠（全部 0 なら、取った枠は全部返っている）。 */

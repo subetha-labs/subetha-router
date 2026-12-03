@@ -887,10 +887,8 @@ describe("説明・持ち主の照合・未実装の口", () => {
     expect(upstreamCalls(h)).toBe(0);
   });
 
-  test("購入と照合は後のタスク（固定のエラー）", async () => {
+  test("照合は後のタスク（固定のエラー）", async () => {
     const h = await start();
-    const presented = { accepted: {}, authorization: { from: "0x", to: "0x", value: "0", validAfter: "0", validBefore: "0", nonce: "0x" }, signature: "0x" };
-    await expect(h.core.purchase({ principalId: ALICE, pay: "usdc", order: ORDER_A, url: URL_A, presented })).rejects.toBeInstanceOf(HandoverNotImplementedError);
     await expect(h.core.reconcile()).rejects.toBeInstanceOf(HandoverNotImplementedError);
   });
 });

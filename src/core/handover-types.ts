@@ -319,6 +319,8 @@ export type HandoverStopPoint =
 
 export interface HandoverHooksForTest {
   readonly stop?: (point: HandoverStopPoint, paymentId?: string) => void | Promise<void>;
+  /** 発行の入口（`source_settled` の後）に達したことの観測。 */
+  readonly issueEntered?: (paymentId: string) => void;
 }
 
 export interface HandoverCoreDeps {
