@@ -10,7 +10,7 @@
  * - token は閉包の中だけ。ledger・note・診断・例外の message に token・URL・credential・facilitator の自由な文を写さない。
  */
 import { randomBytes } from "node:crypto";
-import { getAddress, recoverTypedDataAddress, type Hex } from "viem";
+import { getAddress } from "viem";
 
 import { readBoundedBody } from "../../net/bounded-body.js";
 import type { GuardedTransport, TransportContext } from "../../net/guarded-fetch.js";
@@ -28,6 +28,7 @@ import {
   type SettleResult,
 } from "../../ports/inbound.js";
 import type { DiagnosticsSink } from "../../shared/diagnostics.js";
+import { eip3009AuthorizationOf, eip3009LocallySigned, type Eip3009Authorization } from "../../shared/eip3009.js";
 import type { SubethaExactLimits } from "../../shared/subetha-exact.js";
 import { emitInboundRoundTrip, inboundDiagnosticsOn, verifyResponseClassOf, withInboundDiagScope } from "./inbound-diagnostics.js";
 import {
@@ -163,22 +164,15 @@ export interface SubethaExactInbound extends InboundRail {
 export const SUBETHA_EXACT_SCHEME = "exact";
 /** 標準の x402 クライアント用の入口の offer の印（`docs/x402-standard-entry-design.md` §3）。 */
 const STANDARD_ENTRY = "x402" as const;
-const isStandardOffer = (offer: InboundOffer): boolean => offer.extra["entry"] === STANDARD_ENTRY;
+/** 署名を返す購入の口の offer の印（`docs/credential-handover-design.md` §5.2）。規則は標準入口と同じ。印の値は別（core が口を見分ける）。 */
+const HANDOVER_ENTRY = "handover" as const;
+/** 印の付いた offer（どちらの印でも同じ規則）。`extra.entry` の値そのものは写しとの完全一致で縛る（印は入れ替えられない）。 */
+const isStandardOffer = (offer: InboundOffer): boolean => offer.extra["entry"] === STANDARD_ENTRY || offer.extra["entry"] === HANDOVER_ENTRY;
+const entryMarkOf = (request: CreateOfferRequest): typeof STANDARD_ENTRY | typeof HANDOVER_ENTRY | undefined =>
+  request.entry === STANDARD_ENTRY || request.entry === HANDOVER_ENTRY ? request.entry : undefined;
 /** tag を渡さない呼び出しを 1 つの送信元として数えるための固定の tag（送信元ごとの上限が設定にあるときだけ使う）。 */
 const NO_SOURCE_TAG = "0000000000000000";
 const ISSUED_EXTRA_KEYS = ["name", "version", "challengeNonce", "expiresAt", "routeBinding", "fundsMoveOnCredential"] as const;
-const HEX32 = /^0x[0-9a-fA-F]{64}$/;
-const DIGITS = /^[0-9]{1,30}$/;
-const AUTHORIZATION_TYPES = {
-  TransferWithAuthorization: [
-    { name: "from", type: "address" },
-    { name: "to", type: "address" },
-    { name: "value", type: "uint256" },
-    { name: "validAfter", type: "uint256" },
-    { name: "validBefore", type: "uint256" },
-    { name: "nonce", type: "bytes32" },
-  ],
-} as const;
 
 const lower = (value: string): string => value.toLowerCase();
 const defaultSleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -407,7 +401,7 @@ export function createSubethaExactInbound(options: SubethaExactInboundOptions): 
       note("subetha-exact: ledger unavailable after order creation; offer withheld");
       throw new InboundOfferError("source_offer_unavailable", "ledger_unavailable");
     }
-    if (request.entry === STANDARD_ENTRY) {
+    if (entryMarkOf(request) !== undefined) {
       // 標準入口（`docs/x402-standard-entry-design.md` §3）: 既にある注文を 2 度見せない。標準クライアントが今すぐ署名しても注文の期限を超えるなら出さない。
       // 注文と attempt の行は残る（期限まで未解決の枠を使う。黙って消さない）。
       if (view.existing === true) throw new InboundOfferError("source_offer_unavailable", "order_exists");
@@ -417,6 +411,7 @@ export function createSubethaExactInbound(options: SubethaExactInboundOptions): 
   }
 
   function offerOf(request: CreateOfferRequest, view: ParsedOrderView): InboundOffer {
+    const mark = entryMarkOf(request);
     return {
       scheme: SUBETHA_EXACT_SCHEME,
       network: request.network,
@@ -429,10 +424,10 @@ export function createSubethaExactInbound(options: SubethaExactInboundOptions): 
         version: asset.domain.version,
         challengeNonce: view.orderId,
         // 標準入口の offer は「発行 + offerSeconds」で切らない: 標準クライアントの `validBefore` は `now + maxTimeoutSeconds` で、開示の上限は注文の期限（設計 §3）。
-        expiresAt: request.entry === STANDARD_ENTRY ? view.status.expiresAt : Math.min(view.status.expiresAt, nowSec() + timeouts.offerSeconds),
+        expiresAt: mark !== undefined ? view.status.expiresAt : Math.min(view.status.expiresAt, nowSec() + timeouts.offerSeconds),
         routeBinding: request.routeBinding,
         fundsMoveOnCredential: false,
-        ...(request.entry === STANDARD_ENTRY ? { entry: STANDARD_ENTRY } : {}),
+        ...(mark !== undefined ? { entry: mark } : {}),
       },
     };
   }
@@ -444,35 +439,12 @@ export function createSubethaExactInbound(options: SubethaExactInboundOptions): 
   function payloadOf(offer: InboundOffer, credential: PaymentCredential): Record<string, unknown> {
     return { x402Version: credential.x402Version, scheme: offer.scheme, network: offer.network, accepted: credential.accepted, payload: isRecord(credential.payload) ? { ...credential.payload } : credential.payload };
   }
-  function authorizationOf(sentPayload: Record<string, unknown>): { from: string; to: string; value: string; validAfter: string; validBefore: string; nonce: string; signature: string } | undefined {
-    const payload = sentPayload["payload"];
-    const authorization = isRecord(payload) ? payload["authorization"] : undefined;
-    const signature = isRecord(payload) ? payload["signature"] : undefined;
-    if (!isRecord(authorization) || typeof signature !== "string" || !/^0x[0-9a-fA-F]+$/.test(signature)) return undefined;
-    const fields = ["from", "to", "value", "validAfter", "validBefore", "nonce"] as const;
-    const out: Record<string, string> = {};
-    for (const field of fields) {
-      const value = authorization[field];
-      if (typeof value !== "string") return undefined;
-      out[field] = value;
-    }
-    if (!HEX32.test(out["nonce"]!) || !DIGITS.test(out["value"]!) || !DIGITS.test(out["validAfter"]!) || !DIGITS.test(out["validBefore"]!)) return undefined;
-    return { from: out["from"]!, to: out["to"]!, value: out["value"]!, validAfter: out["validAfter"]!, validBefore: out["validBefore"]!, nonce: out["nonce"]!, signature };
+  function authorizationOf(sentPayload: Record<string, unknown>): Eip3009Authorization | undefined {
+    return eip3009AuthorizationOf(sentPayload["payload"]);
   }
   /** 手元の署名の検査（純粋）。復元した address が `from` と一致するか。 */
-  async function locallySigned(authorization: NonNullable<ReturnType<typeof authorizationOf>>): Promise<boolean> {
-    try {
-      const recovered = await recoverTypedDataAddress({
-        domain: { name: asset.domain.name, version: asset.domain.version, chainId, verifyingContract: getAddress(asset.id) },
-        types: AUTHORIZATION_TYPES,
-        primaryType: "TransferWithAuthorization",
-        message: { from: getAddress(authorization.from), to: getAddress(authorization.to), value: BigInt(authorization.value), validAfter: BigInt(authorization.validAfter), validBefore: BigInt(authorization.validBefore), nonce: authorization.nonce as Hex },
-        signature: authorization.signature as Hex,
-      });
-      return lower(recovered) === lower(getAddress(authorization.from));
-    } catch {
-      return false;
-    }
+  function locallySigned(authorization: Eip3009Authorization): Promise<boolean> {
+    return eip3009LocallySigned({ name: asset.domain.name, version: asset.domain.version, chainId, verifyingContract: asset.id }, authorization);
   }
 
   const rail: SubethaExactInbound = {

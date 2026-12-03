@@ -61,7 +61,7 @@ async function issue(rail: ReturnType<typeof createX402Inbound>): Promise<Inboun
 }
 
 function credentialFor(offer: InboundOffer, accepted: Record<string, unknown> = {}): PaymentCredential {
-  return { x402Version: 2, accepted: { ...offer, ...accepted } as InboundOffer, payload: { challengeNonce: offer.extra.challengeNonce, signature: "0xdeadbeef", authorization: {} } };
+  return { x402Version: 2, accepted: { ...offer, ...accepted } as InboundOffer, payload: { challengeNonce: offer.extra.challengeNonce, signature: "0xdeadbeef", authorization: { to: offer.payTo } } };
 }
 
 describe("x402 受信 kind circle: offer と時間", () => {

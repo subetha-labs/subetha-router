@@ -41,10 +41,17 @@ export interface CreateOfferRequest {
     readonly sourceTag?: string;
   };
   /**
-   * 標準の x402 クライアント用の入口の offer（`docs/x402-standard-entry-design.md` §3）。読むのは `subetha-exact` だけ。
+   * 標準の x402 クライアント用の入口の offer（`docs/x402-standard-entry-design.md` §3）。`"x402"` を読むのは `subetha-exact` だけ。
    * 印の付いた offer は `extra.entry === "x402"` を持ち、買い手が決めた nonce の署名を受ける。
+   * `"handover"` は署名を返す購入の口の印（`docs/credential-handover-design.md` §5.2）: `subetha-exact` と、この口用に作った x402（EVM）の実体が読み、
+   * `extra.entry === "handover"` を付ける（規則は標準入口と同じ。印の値は別）。
    */
-  readonly entry?: "x402";
+  readonly entry?: "x402" | "handover";
+  /**
+   * offer の受信の期限（unix 秒、絶対時刻。`docs/credential-handover-design.md` §4.2 の `acceptBy + maxTimeoutSeconds`）。
+   * 読むのは x402（EVM）の印 `handover` の offer だけ（`extra.expiresAt` に写す）。印の無い offer・ほかの rail は見ない。
+   */
+  readonly expiresAtSeconds?: number;
 }
 
 /** verify の結果（`docs/subetha-exact-inbound-design.md` §2）。既存の 2 欄に `mayStillSettleUntil` を足しただけで、既存の実装はそのまま適合する。 */

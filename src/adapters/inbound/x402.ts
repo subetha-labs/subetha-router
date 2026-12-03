@@ -35,6 +35,7 @@ import type {
 } from "../../ports/inbound.js";
 import { readBoundedBody } from "../../net/bounded-body.js";
 import type { DiagnosticsSink } from "../../shared/diagnostics.js";
+import { eip3009AuthorizationOf, eip3009LocallySigned } from "../../shared/eip3009.js";
 import { emitInboundRoundTrip, inboundDiagnosticsOn, verifyResponseClassOf, withInboundDiagScope, type SettleResponseClass } from "./inbound-diagnostics.js";
 import { bodyHashOf } from "./seller-proof.js";
 
@@ -54,6 +55,11 @@ const EVM_TX_HASH_PATTERN = /^0x[0-9a-fA-F]{64}$/;
 export const X402_INBOUND_SCHEME = "exact";
 
 const NONCE_PATTERN = /^0x[0-9a-fA-F]{64}$/;
+const ADDRESS_PATTERN = /^0x[0-9a-fA-F]{40}$/;
+const EVM_NETWORK_PATTERN = /^eip155:([1-9][0-9]{0,15})$/;
+
+/** 署名を返す購入の口の offer の印（`docs/credential-handover-design.md` §5.2）。 */
+export const X402_HANDOVER_ENTRY = "handover";
 
 /**
  * Router が発行する `extra` のキー。**これ以外が `accepted.extra` にあれば拒否する。**
@@ -120,6 +126,15 @@ export interface X402InboundOptions {
    */
   readonly bindAuthorizationNonce?: boolean;
   /**
+   * 署名を返す購入の口の実体（`docs/credential-handover-design.md` §5.2）。指定すると:
+   * - `createOffer` は印 `entry: "handover"` の要求だけを受け、`extra.entry` に写す（印の無い要求は投げる）。
+   * - `preflight` は印の無い offer を断る。印のある offer は `payload.challengeNonce` を要らず、nonce は任意で、
+   *   EIP-3009 の 6 項目と署名の形、`to`・`value`・`validAfter`・`validBefore` を手元で検査する。
+   * - `checkSignature`（手元の署名の検査）を持つ。
+   * 指定しない実体は印の付いた offer を作らず、受けない。`bindAuthorizationNonce` とは併用できない。
+   */
+  readonly requireEntry?: typeof X402_HANDOVER_ENTRY;
+  /**
    * 運用者だけが読む診断の記録（設計 `docs/rejection-reasons-design.md` §4.2、タスク R-3）。verify・settle の結果を作った後に固定の欄を 1 回 push する。
    * 無ければ（既定）今までと 1 つも変わらない。結果・要求・journal は sink の有無で変わらない。
    */
@@ -151,6 +166,26 @@ export function createX402Inbound(options: X402InboundOptions): InboundRail {
   const issuedExtraKeys: readonly string[] = kind === "circle" ? CIRCLE_ISSUED_EXTRA_KEYS : ISSUED_EXTRA_KEYS;
   const diagnostics = options.diagnostics;
   const diagOn = inboundDiagnosticsOn(diagnostics);
+  const requireEntry = options.requireEntry;
+  if (requireEntry !== undefined && requireEntry !== X402_HANDOVER_ENTRY) {
+    throw new Error("x402 inbound: unsupported requireEntry");
+  }
+  if (requireEntry !== undefined && options.bindAuthorizationNonce === true) {
+    throw new Error("x402 inbound: requireEntry cannot be combined with bindAuthorizationNonce");
+  }
+  /** 印のある offer の写しに許す `extra` の鍵（発行分 + `entry`）。 */
+  const markedExtraKeys: readonly string[] = [...issuedExtraKeys, "entry"];
+
+  /**
+   * 手元の `to` の検査（設計 credential-handover §5.3、要件 SR-H2 の例外）: `payload.authorization` が object なら、その `to` は address の形で
+   * offer の受取先と一致しなければならない。`authorization` を持たない payload（Permit2 など）はここでは見ない（今までどおり）。
+   */
+  function authorizationToMatches(offer: InboundOffer, credential: PaymentCredential): boolean {
+    const authorization = credential.payload["authorization"];
+    if (!isRecord(authorization)) return true;
+    const to = authorization["to"];
+    return typeof to === "string" && ADDRESS_PATTERN.test(to) && to.toLowerCase() === offer.payTo.toLowerCase();
+  }
 
   /**
    * 自動リトライをしない 1 回きりの POST。リダイレクトは追わない。
@@ -253,6 +288,19 @@ export function createX402Inbound(options: X402InboundOptions): InboundRail {
 
   return {
     async createOffer(request: CreateOfferRequest): Promise<InboundOffer> {
+      // 印（`handover`）: この口の実体は印のある要求だけ、ほかの実体は印の無い要求だけ（`entry: "x402"` は今までどおり読まない）。
+      const marked = request.entry === X402_HANDOVER_ENTRY;
+      if (requireEntry !== undefined && !marked) {
+        throw new Error("x402 inbound: this instance issues only offers marked for the handover entry");
+      }
+      if (requireEntry === undefined && marked) {
+        throw new Error("x402 inbound: this instance does not issue offers marked for the handover entry");
+      }
+      // 印のある offer だけ: 呼び出し側の決めた絶対の期限（設計 §4.2）。無ければ今までの計算。
+      const markedExpiresAt = marked ? request.expiresAtSeconds : undefined;
+      if (markedExpiresAt !== undefined && !(Number.isSafeInteger(markedExpiresAt) && markedExpiresAt > 0)) {
+        throw new Error("x402 inbound: expiresAtSeconds is malformed");
+      }
       // nonce は CSPRNG。一意性・発行済み性の担保は core 側（quoteId = challengeNonce）。
       const challengeNonce = `0x${randomBytes(32).toString("hex")}`;
       if (!NONCE_PATTERN.test(challengeNonce)) {
@@ -270,7 +318,7 @@ export function createX402Inbound(options: X402InboundOptions): InboundRail {
           name: assetDomain.name,
           version: assetDomain.version,
           challengeNonce,
-          expiresAt: Math.floor(request.nowMs / 1000) + offerSeconds,
+          expiresAt: markedExpiresAt ?? Math.floor(request.nowMs / 1000) + offerSeconds,
           routeBinding: request.routeBinding,
           // Circle は EIP-3009 の経路を requirements で名指しすることを要求する（設計 §4.1）。
           ...(kind === "circle" ? { assetTransferMethod: "eip3009" } : {}),
@@ -279,12 +327,21 @@ export function createX402Inbound(options: X402InboundOptions): InboundRail {
            * settle するときに起きるので、承認は purchase の前で間に合う。
            */
           fundsMoveOnCredential: false,
+          ...(marked ? { entry: X402_HANDOVER_ENTRY } : {}),
         },
       };
     },
 
     /** **同期**（core は await しない）。journal 生成前の strict preflight。 */
     preflight(offer: InboundOffer, credential: PaymentCredential, nowMs: number): PreflightResult {
+      // 印の境界: この口の実体は印 `handover` の offer だけ、ほかの実体は印の無い offer だけ（自分が発行しない形の offer を受けない）。
+      const mark = offer.extra["entry"];
+      if (requireEntry === undefined ? mark !== undefined : mark !== requireEntry) {
+        return { ok: false, reason: "offer_mismatch" };
+      }
+      if (requireEntry !== undefined) {
+        return preflightMarked(offer, credential, nowMs);
+      }
       if (credential.payload.challengeNonce !== offer.extra.challengeNonce) {
         return { ok: false, reason: "nonce_mismatch" };
       }
@@ -351,8 +408,15 @@ export function createX402Inbound(options: X402InboundOptions): InboundRail {
           return { ok: false, reason: "credential_mismatch" };
         }
       }
+      // 束縛の有無に依らない `to` の検査（外への呼び出しの前）。束縛が有効な実体は上で既に見ている（結果の語は今までどおり）。
+      if (!authorizationToMatches(offer, credential)) {
+        return { ok: false, reason: "offer_mismatch" };
+      }
       return { ok: true };
     },
+
+    // 手元の署名の検査（この口の実体だけが持つ。facilitator を呼ばない）。
+    ...(requireEntry === undefined ? {} : { checkSignature }),
 
     async verify(offer: InboundOffer, credential: PaymentCredential, context?: InboundCallContext): Promise<{ isValid: boolean }> {
       // **1 度だけ直列化**し、証明も送信もこの文字列に束縛する（設計 §4.2）。
@@ -406,6 +470,82 @@ export function createX402Inbound(options: X402InboundOptions): InboundRail {
       });
     },
   };
+
+  /**
+   * 印 `handover` の offer の preflight（設計 credential-handover §5.1 の 3 (c)、§5.2）。`payload.challengeNonce` は見ない（標準クライアントは持たない）。
+   * 署名に入る nonce は買い手のもの。EIP-3009 の形（6 項目 + 署名）は必須で、`authorization` の無い payload は断る。
+   */
+  function preflightMarked(offer: InboundOffer, credential: PaymentCredential, nowMs: number): PreflightResult {
+    if (offer.extra.expiresAt * 1000 <= nowMs) {
+      return { ok: false, reason: "offer_expired" };
+    }
+    const accepted = credential.accepted as Partial<InboundOffer> | undefined;
+    if (accepted === undefined || accepted.scheme !== X402_INBOUND_SCHEME) {
+      return { ok: false, reason: "credential_mismatch" };
+    }
+    if (accepted.extra?.routeBinding !== offer.extra.routeBinding) {
+      return { ok: false, reason: "route_binding_mismatch" };
+    }
+    if (
+      accepted.network !== offer.network ||
+      accepted.asset !== offer.asset ||
+      accepted.amount !== offer.amount ||
+      accepted.payTo !== offer.payTo ||
+      accepted.maxTimeoutSeconds !== offer.maxTimeoutSeconds
+    ) {
+      return { ok: false, reason: "offer_mismatch" };
+    }
+    const acceptedExtra = accepted.extra;
+    if (!isRecord(acceptedExtra)) {
+      return { ok: false, reason: "offer_mismatch" };
+    }
+    for (const key of Object.keys(acceptedExtra)) {
+      if (!markedExtraKeys.includes(key)) {
+        return { ok: false, reason: "offer_mismatch" };
+      }
+    }
+    for (const key of markedExtraKeys) {
+      if (acceptedExtra[key] !== offer.extra[key]) {
+        return { ok: false, reason: "offer_mismatch" };
+      }
+    }
+    const authorization = eip3009AuthorizationOf(credential.payload);
+    if (authorization === undefined) {
+      return { ok: false, reason: "credential_mismatch" };
+    }
+    // 受取先は全ての実体と同じ検査・同じ語（§5.3）。
+    if (!authorizationToMatches(offer, credential)) {
+      return { ok: false, reason: "offer_mismatch" };
+    }
+    const nowSec = BigInt(Math.floor(nowMs / 1000));
+    const validBefore = BigInt(authorization.validBefore);
+    if (
+      authorization.value !== offer.amount ||
+      BigInt(authorization.validAfter) > nowSec ||
+      validBefore <= nowSec ||
+      validBefore > BigInt(offer.extra.expiresAt)
+    ) {
+      return { ok: false, reason: "credential_mismatch" };
+    }
+    return { ok: true };
+  }
+
+  /**
+   * 手元の署名の検査: EIP-712 `TransferWithAuthorization` を、この実体の token の domain（name・version）、offer の network の chainId、
+   * `verifyingContract = offer.asset` で復元し、署名者が `from` のときだけ true。読めないものは全て false。
+   */
+  async function checkSignature(offer: InboundOffer, credential: PaymentCredential): Promise<boolean> {
+    try {
+      if (offer.scheme !== X402_INBOUND_SCHEME || offer.extra["entry"] !== requireEntry) return false;
+      const chain = EVM_NETWORK_PATTERN.exec(offer.network);
+      if (chain === null) return false;
+      const authorization = eip3009AuthorizationOf(credential.payload);
+      if (authorization === undefined) return false;
+      return await eip3009LocallySigned({ name: assetDomain.name, version: assetDomain.version, chainId: Number(chain[1]), verifyingContract: offer.asset }, authorization);
+    } catch {
+      return false;
+    }
+  }
 
   /**
    * kind `x402` の決済の結果の表（今までの順のまま）。`response` は診断の分類だけで、結果の決め方には入らない。

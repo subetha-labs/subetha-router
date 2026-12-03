@@ -126,8 +126,13 @@ v1 は Codex（`gpt-6-astra`、CLI、`.claude_workflow/local/ch-design-review1.m
 ### 5.3 入口をまたがない（R FR-H6・AC-4。**どちらの向きも外への呼び出しの前に断る**）
 - **既存の入口の authorization → この口**: この口の USDC の受取先は専用（§2）なので、既存の入口のための authorization（`to` = 既存の受取先）は §5.1 の 3 (c) の `to` の検査で落ちる。zUSDC は注文ごとの受取先なので同じ。包みを載せ替えても、再起動の後でも同じ（`to` は署名に入る）。
 - **この口の authorization → 既存の入口**: 今の x402 の受信 preflight は、nonce 束縛が無効な実体（静的 route）では署名の `to` を見ない【事実】（`x402.ts:329-352`）。載せ替えた包みは上流の読み取りと facilitator の verify まで届いてしまう。
-  【決定】x402（EVM）の受信 adapter の `preflight` に、**束縛の有無に依らず**「`payload.authorization.to` が address の形で `offer.payTo` と一致すること」を足す（外れたら今の `offer_mismatch` と同じ拒否。外への呼び出しの前）。
-  既存の正当な credential は必ず `to === offer.payTo` なので通る（そうでなければ今は facilitator が落とす）。**変わるのは、今は facilitator まで行って落ちる credential が、手元で落ちるようになること**だけ（結果の語と呼び出し回数が変わる。この差を既存の試験・golden で確かめて記録する）。
+  【決定】x402（EVM）の受信 adapter の `preflight` に、**束縛の有無に依らず**次を足す: **`payload.authorization` が object であるとき**、その `to` が address の形で `offer.payTo` と一致すること（外れたら今の `offer_mismatch` と同じ拒否。外への呼び出しの前）。
+  **`payload.authorization` を持たない payload は今のまま通す**【事実】（T-4 の実装の前の確認、2026-12-04）: nonce 束縛の無い実体（静的 route）は、今 payload から `challengeNonce` しか読まず（`x402.ts:287-355`）、
+  標準の facilitator（`@x402/evm` 2.28.0 の `exact`）は `permit2Authorization` を持つ payload を Permit2 として verify する（`node_modules/@x402/evm/dist/esm/exact/facilitator/index.mjs:814-861`）。
+  つまり `authorization` の無い正当な credential（Permit2）が今は通り得る（`docs/base-sepolia-facilitator-requirements.md:87` も同じことを書いている）。v3.1 の「既存の正当な credential は必ず `to === offer.payTo`」は誤りだったので取り消す。
+  この条件付きの検査で FR-H6 は保たれる: この口の authorization は必ず EIP-3009 の形（§5.1 の 3 (c) が `authorization` の全項目を要る）なので、既存の入口に載せ替えれば `payload.authorization.to` = この口の専用の受取先を持ち、手元で落ちる。
+  EIP-3009 の署名は Permit2 の署名として使えないので、`authorization` を外して持ち込んでも支払いにならない。
+  **変わるのは、`authorization` を持ち `to` が受取先と違う（または読めない）credential が、今は facilitator まで行って落ちるところを手元で落ちるようになること**だけ（結果の語と呼び出し回数が変わる。この差を既存の試験で確かめて記録する）。
   秘匿購入・動的の実体は束縛が有効で、今も `to` を見ている。
 - **印**: core は `extra.entry === "handover"` の offer だけをこの口で扱い、既存の口は印のある offer を今の「入口をまたがない」検査で断る。
 - **設定の変更をまたぐ分離**【決定】: 「専用」は今の設定だけでなく**過去にも**成り立たせる。Router は、この口の USDC の受取先として使ったアドレスを journal の行
