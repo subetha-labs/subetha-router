@@ -24,7 +24,9 @@ export type InternalStatus =
   | "private_released"
   | "private_awaiting_session"
   | "private_recorded"
-  | "delivered_private";
+  | "delivered_private"
+  /** 上流用の署名を 1 件発行して引き渡せる状態にした（`docs/credential-handover-design.md` §8、要件 FR-H16）。`delivered` とは別の語。 */
+  | "credential_issued";
 
 export type PublicStatus =
   | "awaiting_payment"
@@ -35,7 +37,9 @@ export type PublicStatus =
   /** 秘匿購入だけ。`awaiting_session` = credential を Payer に渡し MPC-TLS セッションを待つ、`attesting` = record があり bundle を待つ。 */
   | "awaiting_session"
   | "attesting"
-  | "delivered_private";
+  | "delivered_private"
+  /** この口（credential handover）だけ。署名が使われたこと・上流が応答したことの証明ではない（要件 FR-H16）。 */
+  | "credential_issued";
 
 /** 送信レグがどう終わったか（公開射影に常に含める）。 */
 export type DestinationOutcome = "none" | "not_sent" | "rejected" | "failed" | "unknown" | "paid";
@@ -56,6 +60,7 @@ const PUBLIC_STATUS: Readonly<Record<InternalStatus, PublicStatus>> = {
   private_awaiting_session: "awaiting_session",
   private_recorded: "attesting",
   delivered_private: "delivered_private",
+  credential_issued: "credential_issued",
 };
 
 /** 再起動で変化しない確定済み終了状態。 */
@@ -66,6 +71,7 @@ const TERMINAL: ReadonlySet<InternalStatus> = new Set<InternalStatus>([
   "source_failed",
   "dest_failed",
   "delivered_private",
+  "credential_issued",
 ]);
 
 /**
@@ -237,6 +243,77 @@ export interface IntentPrivate {
   readonly attest?: { readonly bundleSha256: string; readonly result: "delivered_private" | "unknown"; readonly reason?: string };
 }
 
+/**
+ * この口（credential handover）の記録（`docs/credential-handover-design.md` §5.1 の 5・§8）。`created` 行の `handover` 欄と、以後の handover_* 行から組む。
+ * **秘密を持たない**: 買い手の注文の値（持つのは digest だけ）も、上流用の署名の値（持つのは sha256 と大きさだけ）も入らない。
+ */
+export interface IntentHandover {
+  /** `sha256("handover-order-v1" ‖ principalId ‖ order)`（小文字 hex 64 字）。注文の値そのものは持たない。 */
+  readonly orderDigest: string;
+  readonly pay: "usdc" | "zusdc";
+  readonly profileId: string;
+  /** 上流の URL（検査済み）。 */
+  readonly url: string;
+  readonly method: "GET";
+  /** 注文の作成の乱数（128 bit、小文字 hex 32 字。設計 §4 の 6）。 */
+  readonly gen: string;
+  /** 注文に結び付けた上流の offer（読み直しで完全一致を確かめる相手）。 */
+  readonly upstreamOffer: DestinationOffer;
+  /** 上流額・換算後・手数料・受信額（base units の 10 進文字列）。 */
+  readonly pricing: { readonly upstreamAmount: string; readonly converted: string; readonly fee: string; readonly total: string };
+  /** Router が credential を受ける上限（ms）。 */
+  readonly acceptBy: number;
+  /** 上流用の署名を作ってよい上限（ms）。 */
+  readonly issueBy: number;
+  /** 注文の時点の設定の指紋（`handoverAuthoritativeTermsOf` の `fingerprintOf`）。 */
+  readonly termsFingerprint: string;
+  /** 行 `handover_budget_reserved`（verify の後・settle の前の予算の予約）。 */
+  readonly budgetReservation?: { readonly legs: readonly { readonly network: string; readonly asset: string; readonly amount: string }[] };
+  /** 行 `handover_issuance_reserved`（状態は `source_settled` のまま）。 */
+  readonly reservation?: { readonly orderDigest: string; readonly inboundIdentity: string };
+  /** 行 `handover_issued`（署名の値は無い）。 */
+  readonly issuance?: { readonly headerName: string; readonly headerSha256: string; readonly expiresAtMs: number; readonly storedBytes: number };
+  /** 行 `handover_credential_expired`（保管を削除した。状態は変えない）。 */
+  readonly expired?: true;
+}
+
+/** この口の射影の欄（設計 §7・§8）。署名の値・注文の値・その digest を含まない。 */
+export interface HandoverProjection {
+  readonly pay: "usdc" | "zusdc";
+  readonly profileId: string;
+  readonly upstream: { readonly url: string; readonly method: "GET" };
+  readonly pricing: { readonly upstreamAmount: string; readonly converted: string; readonly fee: string; readonly total: string };
+  readonly deadlines: { readonly acceptBy: number; readonly issueBy: number };
+  /** 発行の予約の行があるか（あれば、この注文からの発行は消費済み）。 */
+  readonly issuanceReserved: boolean;
+  /** `none` = 発行の記録が無い、`stored` = 発行済みで期限内、`expired` = 期限の行がある・期限を過ぎた。保管のファイルの有無は見ていない。 */
+  readonly artifact: "none" | "stored" | "expired";
+  /** 署名の期限（ms）。発行の記録があるときだけ。 */
+  readonly expiresAt?: number;
+  readonly headerName?: string;
+  readonly headerSha256?: string;
+}
+
+/**
+ * この口の射影（復元した `Intent.handover` だけから組む）。`now` を渡すと、期限の行が無くても期限を過ぎていれば `expired`（設計 §8 の表）。
+ */
+export function handoverProjectionOf(intent: Intent, now?: number): HandoverProjection | undefined {
+  const handover = intent.handover;
+  if (handover === undefined) return undefined;
+  const issuance = handover.issuance;
+  const expired = issuance !== undefined && (handover.expired === true || (now !== undefined && now >= issuance.expiresAtMs));
+  return {
+    pay: handover.pay,
+    profileId: handover.profileId,
+    upstream: { url: handover.url, method: handover.method },
+    pricing: { upstreamAmount: handover.pricing.upstreamAmount, converted: handover.pricing.converted, fee: handover.pricing.fee, total: handover.pricing.total },
+    deadlines: { acceptBy: handover.acceptBy, issueBy: handover.issueBy },
+    issuanceReserved: handover.reservation !== undefined,
+    artifact: issuance === undefined ? "none" : expired ? "expired" : "stored",
+    ...(issuance === undefined ? {} : { expiresAt: issuance.expiresAtMs, headerName: issuance.headerName, headerSha256: issuance.headerSha256 }),
+  };
+}
+
 export interface Intent {
   readonly paymentId: string;
   readonly quoteId: string;
@@ -278,6 +355,10 @@ export interface Intent {
   readonly private?: IntentPrivate;
   /** `private` 欄があるのに読めない形だった。**この intent は実行しない**（状態の照会はできる）。 */
   readonly privateInvalid?: boolean;
+  /** この口（credential handover）の記録。無ければほかの口の購入。入口の振り分けと持ち主の照合はこの欄の有無で決める（`dynamic` に相乗りしない）。 */
+  readonly handover?: IntentHandover;
+  /** `handover` 欄があるのに読めない形だった。**この intent は実行しない**（状態の照会はできる）。 */
+  readonly handoverInvalid?: boolean;
   /** 承認の絶対期限（ミリ秒）。発行 offer の失効時刻で上限を切る。 */
   readonly approvalDeadlineMs: number;
   readonly result?: IntentResult;
