@@ -4,7 +4,7 @@
 import path from "node:path";
 import { describe, expect, test } from "vitest";
 
-import { ConfigError, DEFAULT_DYNAMIC_LIMITS, HANDOVER_ACCEPT_SECONDS_MAX, HANDOVER_MAX_STORED_BYTES_LIMIT, HANDOVER_MAX_STORED_CREDENTIALS_LIMIT, MAX_TIMER_DURATION_MS, handoverAuthoritativeTermsOf, handoverProfileOf, isHandoverRecipientDedicated, parseRouterConfig, validateRouterConfigAgainstTable, type HandoverConfig } from "../../src/config.js";
+import { ConfigError, DEFAULT_DYNAMIC_LIMITS, HANDOVER_ACCEPT_SECONDS_MAX, HANDOVER_MAX_STORED_BYTES_LIMIT, HANDOVER_MAX_STORED_CREDENTIALS_LIMIT, MAX_TIMER_DURATION_MS, handoverAuthoritativeTermsOf, handoverProfileOf, isHandoverRecipientDedicated, parseRouterConfig, validateRouterConfigAgainstTable, type HandoverConfig, type RouterConfig } from "../../src/config.js";
 import { fingerprintOf } from "../../src/core/intent.js";
 import { sha256File } from "../../src/private/verifier.js";
 import { KNOWN_NETWORKS } from "../../src/shared/networks.js";
@@ -20,6 +20,10 @@ const RECEIVER = "0xF88b0f34B0d76a9f55cec6D015eC1dE849De6405";
 const HANDOVER_RECEIVER = "0x00000000000000000000000000000000000C0FFE";
 
 type Doc = Record<string, unknown>;
+/** 本番の表にある、D-6 の外の x402 受信の資産（表の検査だけなら通る）。 */
+const SOLANA_USDC: Doc = { network: "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1", asset: "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU", decimals: 6, payTo: "11111111111111111111111111111111" };
+const ARC_USDC: Doc = { network: "eip155:5042002", asset: "0x3600000000000000000000000000000000000000", decimals: 6, payTo: HANDOVER_RECEIVER };
+const ROBINHOOD_USDG: Doc = { network: "eip155:46630", asset: "0x7E955252E15c84f5768B83c41a71F9eba181802F", decimals: 6, payTo: HANDOVER_RECEIVER };
 const destination = (): Doc => ({ scheme: "exact", network: NETWORK, asset: USDC, decimals: 6, tokenDomain: { name: "USDC", version: "2" } });
 const usdcProfile = (patch: Doc = {}): Doc => ({ id: "ho-usdc", pay: "usdc", sourceRail: "x402", source: { network: NETWORK, asset: USDC, decimals: 6, payTo: HANDOVER_RECEIVER }, destination: destination(), maxUpstreamAmount: "10000", fee: { flat: "1000", bps: 0, min: "1000" }, ...patch });
 const zusdcProfile = (patch: Doc = {}): Doc => ({ id: "ho-zusdc", pay: "zusdc", sourceRail: "subetha-exact", source: { network: NETWORK, asset: ZUSDC, decimals: 6 }, destination: destination(), maxUpstreamAmount: "10000", fee: { flat: "1000", bps: 0, min: "1000" }, ...patch });
@@ -197,21 +201,70 @@ describe("拒否: 表の検査（1:1 の組は動的と同じ表）", () => {
     expect(() => parseRouterConfig(withHandover(profiles), { networks: KNOWN_NETWORKS })).toThrow(message);
     expect(() => validateRouterConfigAgainstTable(parseRouterConfig(withHandover(profiles)), KNOWN_NETWORKS)).toThrow(ConfigError);
   };
+  /** 解析を通った構成の受信側だけを差し替える（解析は D-6 の 2 つしか通さないので、表の検査そのものはこう試す）。 */
+  const patched = (pay: "usdc" | "zusdc", source: Doc): RouterConfig => {
+    const config = parseRouterConfig(withHandover([pay === "usdc" ? usdcProfile() : zusdcProfile()]));
+    const profile = config.handover!.profiles[0]!;
+    return { ...config, handover: { ...config.handover!, profiles: [{ ...profile, source: source as unknown as typeof profile.source }] } };
+  };
+  const tableOnly = (pay: "usdc" | "zusdc", source: Doc, message: RegExp): void => {
+    expect(() => validateRouterConfigAgainstTable(patched(pay, source), KNOWN_NETWORKS)).toThrow(message);
+    expect(() => validateRouterConfigAgainstTable(patched(pay, source), KNOWN_NETWORKS)).toThrow(ConfigError);
+  };
   test("受信: usdc の資産が x402 で受けられない（zUSDC は subetha-exact だけ）", () => {
-    table([usdcProfile({ source: { network: NETWORK, asset: ZUSDC, decimals: 6, payTo: HANDOVER_RECEIVER } })], /handover\.profiles\[0\]\.source: inbound rail "x402" is not allowed for this asset/);
+    tableOnly("usdc", { network: NETWORK, asset: ZUSDC, decimals: 6, payTo: HANDOVER_RECEIVER }, /handover\.profiles\[0\]\.source: inbound rail "x402" is not allowed for this asset/);
   });
   test("受信: zusdc の資産が subetha-exact で受けられない（USDC）", () => {
-    table([zusdcProfile({ source: { network: NETWORK, asset: USDC, decimals: 6 } })], /handover\.profiles\[0\]\.source: inbound rail "subetha-exact" is not allowed on this network/);
+    tableOnly("zusdc", { network: NETWORK, asset: USDC, decimals: 6 }, /handover\.profiles\[0\]\.source: inbound rail "subetha-exact" is not allowed on this network/);
   });
   test("受信: 表に無い資産・network、桁の違い", () => {
-    table([usdcProfile({ source: { network: NETWORK, asset: "0x0000000000000000000000000000000000005ce7", decimals: 6, payTo: HANDOVER_RECEIVER } })], /handover\.profiles\[0\]\.source\.asset is not a known asset/);
-    table([usdcProfile({ source: { network: "eip155:999999", asset: USDC, decimals: 6, payTo: HANDOVER_RECEIVER } })], /handover\.profiles\[0\]\.source\.network is not a known network/);
-    table([usdcProfile({ source: { network: NETWORK, asset: USDC, decimals: 8, payTo: HANDOVER_RECEIVER }, destination: { ...destination(), decimals: 8 } })], /handover\.profiles\[0\]\.source\.decimals does not match the known asset/);
+    tableOnly("usdc", { network: NETWORK, asset: "0x0000000000000000000000000000000000005ce7", decimals: 6, payTo: HANDOVER_RECEIVER }, /handover\.profiles\[0\]\.source\.asset is not a known asset/);
+    tableOnly("usdc", { network: "eip155:999999", asset: USDC, decimals: 6, payTo: HANDOVER_RECEIVER }, /handover\.profiles\[0\]\.source\.network is not a known network/);
+    tableOnly("usdc", { network: NETWORK, asset: USDC, decimals: 8, payTo: HANDOVER_RECEIVER }, /handover\.profiles\[0\]\.source\.decimals does not match the known asset/);
+  });
+  test("表だけでは D-6 の外の受信（Solana・Arc の USDC、Robinhood の USDG）を拒めない", () => {
+    for (const source of [SOLANA_USDC, ARC_USDC, ROBINHOOD_USDG]) {
+      expect(() => validateRouterConfigAgainstTable(patched("usdc", source), KNOWN_NETWORKS)).not.toThrow();
+    }
   });
   test("送信: zUSDC へは払えない、Tempo（x402 送信の無い network）、domain の違い", () => {
     table([usdcProfile({ destination: { ...destination(), asset: ZUSDC } })], /handover\.profiles\[0\]\.destination: outbound rail "x402" is not allowed for this asset/);
     table([usdcProfile({ destination: { ...destination(), network: "eip155:42431", asset: PATHUSD } })], /handover\.profiles\[0\]\.destination: outbound rail "x402" is not allowed on this network/);
     table([usdcProfile({ destination: { ...destination(), tokenDomain: { name: "USD Coin", version: "2" } } })], /handover\.profiles\[0\]\.destination\.tokenDomain does not match the known asset/);
+  });
+});
+
+describe("拒否: 買い手が払う資産は Base Sepolia の USDC と zUSDC だけ（要件 D-6）", () => {
+  /** 表の引数が無くても、あっても（本番の表）拒む。 */
+  const refuses = (profiles: unknown[], message: RegExp): void => {
+    rejects(withHandover(profiles), message);
+    expect(() => parseRouterConfig(withHandover(profiles), { networks: KNOWN_NETWORKS })).toThrow(message);
+  };
+  const usdcNetwork = /handover\.profiles\[0\]\.source\.network must be "eip155:84532" when pay is "usdc" \(a handover profile is paid with Base Sepolia USDC\)/;
+  test.each<[string, Doc]>([
+    ["Solana devnet の USDC", SOLANA_USDC],
+    ["Arc testnet の USDC", ARC_USDC],
+    ["Robinhood の USDG", ROBINHOOD_USDG],
+    ["Base mainnet の USDC", { network: "eip155:8453", asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", decimals: 6, payTo: HANDOVER_RECEIVER }],
+  ])("usdc: %s（表にある x402 受信の資産）は network で拒む", (_name, source) => {
+    refuses([usdcProfile({ source })], usdcNetwork);
+  });
+  test("usdc: Base Sepolia の zUSDC・表に無い資産は資産で拒む", () => {
+    refuses([usdcProfile({ source: { network: NETWORK, asset: ZUSDC, decimals: 6, payTo: HANDOVER_RECEIVER } })], /handover\.profiles\[0\]\.source\.asset must be the Base Sepolia USDC when pay is "usdc"/);
+    refuses([usdcProfile({ source: { network: NETWORK, asset: "0x0000000000000000000000000000000000005ce7", decimals: 6, payTo: HANDOVER_RECEIVER } })], /handover\.profiles\[0\]\.source\.asset must be the Base Sepolia USDC when pay is "usdc"/);
+  });
+  test("zusdc: Base Sepolia の USDC は資産で、Sepolia の同じアドレスの zUSDC は network で拒む", () => {
+    refuses([zusdcProfile({ source: { network: NETWORK, asset: USDC, decimals: 6 } })], /handover\.profiles\[0\]\.source\.asset must be the Base Sepolia zUSDC when pay is "zusdc"/);
+    refuses([zusdcProfile({ source: { network: "eip155:11155111", asset: ZUSDC, decimals: 6 } })], /handover\.profiles\[0\]\.source\.network must be "eip155:84532" when pay is "zusdc" \(a handover profile is paid with Base Sepolia zUSDC\)/);
+    refuses([usdcProfile(), zusdcProfile({ source: { network: NETWORK, asset: USDC, decimals: 6 } })], /handover\.profiles\[1\]\.source\.asset must be the Base Sepolia zUSDC/);
+  });
+  test("桁が表と違う", () => {
+    refuses([usdcProfile({ source: { network: NETWORK, asset: USDC, decimals: 8, payTo: HANDOVER_RECEIVER }, destination: { ...destination(), decimals: 8 } })], /handover\.profiles\[0\]\.source\.decimals must be 6 when pay is "usdc"/);
+    refuses([zusdcProfile({ source: { network: NETWORK, asset: ZUSDC, decimals: 18 }, destination: { ...destination(), decimals: 18 } })], /handover\.profiles\[0\]\.source\.decimals must be 6 when pay is "zusdc"/);
+  });
+  test("資産の大文字小文字は問わない（表の比較と同じ）", () => {
+    const config = parseRouterConfig(withHandover([usdcProfile({ source: { network: NETWORK, asset: USDC.toLowerCase(), decimals: 6, payTo: HANDOVER_RECEIVER } }), zusdcProfile({ source: { network: NETWORK, asset: ZUSDC.toLowerCase(), decimals: 6 } })]), { networks: KNOWN_NETWORKS });
+    expect(config.handover!.profiles.map((profile) => profile.source.asset)).toEqual([USDC.toLowerCase(), ZUSDC.toLowerCase()]);
   });
 });
 
@@ -276,9 +329,6 @@ describe("指紋（handoverAuthoritativeTermsOf）", () => {
   test.each<[string, Doc]>([
     ["id", { id: "ho-usdc-b" }],
     ["受取先", { source: { network: NETWORK, asset: USDC, decimals: 6, payTo: "0x00000000000000000000000000000000000C0FF0" } }],
-    ["受信の network", { source: { network: "eip155:8453", asset: USDC, decimals: 6, payTo: HANDOVER_RECEIVER } }],
-    ["受信の資産", { source: { network: NETWORK, asset: "0x0000000000000000000000000000000000005ce7", decimals: 6, payTo: HANDOVER_RECEIVER } }],
-    ["桁", { source: { network: NETWORK, asset: USDC, decimals: 8, payTo: HANDOVER_RECEIVER }, destination: { ...destination(), decimals: 8 } }],
     ["送信の network", { destination: { ...destination(), network: "eip155:8453" } }],
     ["送信の資産", { destination: { ...destination(), asset: "0x0000000000000000000000000000000000005ce7" } }],
     ["domain の name", { destination: { ...destination(), tokenDomain: { name: "USD Coin", version: "2" } } }],
@@ -291,6 +341,17 @@ describe("指紋（handoverAuthoritativeTermsOf）", () => {
     const changed = fingerprints(withHandover([usdcProfile(patch), zusdcProfile()]));
     expect(changed[0]).not.toBe(baseline[0]);
     expect(changed[1]).toBe(baseline[1]);
+  });
+  // 受信の network・資産・桁は解析が D-6 の値に固定するので、解析済みのプロファイルを直接差し替えて指紋に入っていることを見る。
+  test.each<[string, Doc]>([
+    ["network", { network: "eip155:8453" }],
+    ["資産", { asset: "0x0000000000000000000000000000000000005ce7" }],
+    ["桁", { decimals: 8 }],
+  ])("受信の %s が違えば指紋が違う", (_name, patch) => {
+    const config = parsed(withHandover());
+    const usdc = config.profiles[0]!;
+    expect(fingerprintOf(handoverAuthoritativeTermsOf(usdc, config))).toBe(baseline[0]);
+    expect(fingerprintOf(handoverAuthoritativeTermsOf({ ...usdc, source: { ...usdc.source, ...patch } }, config))).not.toBe(baseline[0]);
   });
   test("pay と受信レールが違えば、ほかが同じでも指紋が違う", () => {
     const config = parsed(withHandover());

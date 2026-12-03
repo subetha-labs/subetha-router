@@ -1167,6 +1167,22 @@ function maxHandoverFeeOf(profile: Pick<HandoverProfile, "maxUpstreamAmount" | "
   return computed > min ? computed : min;
 }
 
+/** この口で買い手が払う network（要件 D-6: Base Sepolia だけ）。 */
+const HANDOVER_SOURCE_NETWORK = "eip155:84532";
+
+/**
+ * この口で買い手が払える資産（要件 D-6）: `usdc` は x402 で受ける EIP-712 domain `USDC`/`2` の資産、`zusdc` は `subetha-exact` で受ける資産。
+ * アドレスと桁は本番の表（`KNOWN_NETWORKS`）から引く（ここに 2 度書かない）。
+ */
+function handoverSourceAssetOf(pay: "usdc" | "zusdc"): KnownAsset | undefined {
+  const entry = knownNetworkOf(KNOWN_NETWORKS, HANDOVER_SOURCE_NETWORK);
+  if (entry === undefined) return undefined;
+  return entry.assets.find((asset) => {
+    const rails = inboundRailsOf(entry, asset);
+    return pay === "usdc" ? rails.includes("x402") && asset.domain?.name === "USDC" && asset.domain.version === "2" : rails.includes(SUBETHA_EXACT_RAIL);
+  });
+}
+
 function parseHandoverProfile(value: unknown, index: number, routes: Readonly<Record<string, unknown>>, dynamic: DynamicConfig | undefined): HandoverProfile {
   const at = `handover.profiles[${index}]`;
   if (!isRecord(value)) {
@@ -1227,6 +1243,21 @@ function parseHandoverProfile(value: unknown, index: number, routes: Readonly<Re
     throw new ConfigError(`${at}.destination.scheme must be "exact" (a handover profile pays x402 on an EVM network)`);
   }
   const body = parseProfileBody(value, at, "x402", source, sourceNetwork);
+  // 買い手が払える資産は 2 つだけ（要件 D-6）。表の引数が無くても検査する（受信は EIP-3009 の Base Sepolia だけを実装している）。
+  const approved = handoverSourceAssetOf(pay);
+  const approvedName = pay === "usdc" ? "USDC" : "zUSDC";
+  if (approved === undefined) {
+    throw new ConfigError(`${at}.pay "${pay}" has no Base Sepolia ${approvedName} in the network table`);
+  }
+  if (body.source.network !== HANDOVER_SOURCE_NETWORK) {
+    throw new ConfigError(`${at}.source.network must be "${HANDOVER_SOURCE_NETWORK}" when pay is "${pay}" (a handover profile is paid with Base Sepolia ${approvedName})`);
+  }
+  if (assetKeyOf(HANDOVER_SOURCE_NETWORK, body.source.asset) !== assetKeyOf(HANDOVER_SOURCE_NETWORK, approved.id)) {
+    throw new ConfigError(`${at}.source.asset must be the Base Sepolia ${approvedName} when pay is "${pay}"`);
+  }
+  if (body.source.decimals !== approved.decimals) {
+    throw new ConfigError(`${at}.source.decimals must be ${String(approved.decimals)} when pay is "${pay}"`);
+  }
   const tokenDomain = body.destination.tokenDomain;
   if (tokenDomain === undefined) {
     throw new ConfigError(`${at}.destination.tokenDomain must be an object`);
