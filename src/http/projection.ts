@@ -4,6 +4,7 @@
  */
 
 import { canonicalPathOf, type DynamicProfile, type RouteConfig, type RouterConfig, usesGasIndexedFee } from "../config.js";
+import type { HandoverDescription } from "../core/handover-types.js";
 import type { PrivateQuoteDocument, Projection, QuoteDocument } from "../core/orchestrator.js";
 import type { InboundOffer } from "../ports/inbound.js";
 import { roundingOf, type ExactPriceRecord } from "../shared/exact-pricing.js";
@@ -35,8 +36,35 @@ export function dynamicListingOf(config: RouterConfig): Record<string, unknown> 
   };
 }
 
-/** R1: allowlist の `routeId`・canonical URL・資産メタのみ（上流 URL は返さない）。動的プロファイルの一覧は `dynamic` に（設定にあるときだけ）。 */
-export function routeListBody(config: RouterConfig, canonicalBaseUrl: string, x402EntryBaseUrl?: string): unknown {
+/**
+ * R1 の credential handover の 1 項目（`docs/credential-handover-design.md` §9）。中身は core の説明（`describe()`）の写しで、説明の応答
+ * （`GET <base>/x402/v1/handover`）と同じ値。注文も offer も作らない。
+ */
+export function handoverListingOf(description: HandoverDescription, canonicalBaseUrl: string): Record<string, unknown> {
+  return {
+    description: { url: `${canonicalBaseUrl}/x402/v1/handover`, method: "GET" },
+    acceptSeconds: description.acceptSeconds,
+    issueGraceMs: description.issueGraceMs,
+    minCredentialLifetimeMs: description.minCredentialLifetimeMs,
+    profiles: description.profiles.map((profile) => ({
+      pay: profile.pay,
+      profileId: profile.profileId,
+      // 注文の値と上流の URL は買い手がこの後ろに足す（`<url>/{order}/{target}`）。
+      resource: { url: profile.resourceUrl, method: "GET" },
+      source: { rail: profile.sourceRail, network: profile.source.network, asset: profile.source.asset, decimals: profile.source.decimals },
+      destination: { scheme: profile.destination.scheme, network: profile.destination.network, asset: profile.destination.asset, decimals: profile.destination.decimals },
+      maxUpstreamAmount: profile.maxUpstreamAmount,
+      fee: { flat: profile.fee.flat, bps: profile.fee.bps, min: profile.fee.min },
+      disclosures: profile.disclosures.map((disclosure) => ({ id: disclosure.id, text: disclosure.text })),
+    })),
+  };
+}
+
+/**
+ * R1: allowlist の `routeId`・canonical URL・資産メタのみ（上流 URL は返さない）。動的プロファイルの一覧は `dynamic` に（設定にあるときだけ）。
+ * `handover`（credential handover の core があるときだけ渡す）が無ければ、本文は今までと byte 単位で同じ。
+ */
+export function routeListBody(config: RouterConfig, canonicalBaseUrl: string, x402EntryBaseUrl?: string, handover?: HandoverDescription): unknown {
   const dynamic = dynamicListingOf(config);
   return {
     ...(dynamic === undefined
@@ -77,6 +105,7 @@ export function routeListBody(config: RouterConfig, canonicalBaseUrl: string, x4
         asset: route.destination.asset,
       },
     })),
+    ...(handover === undefined ? {} : { handover: handoverListingOf(handover, canonicalBaseUrl) }),
   };
 }
 
@@ -314,5 +343,7 @@ export function projectionBody(projection: Projection): unknown {
         }),
     // 秘匿購入だけ（`docs/zktls-router-design.md` §7.3）。値・record 本体・封筒は core の射影に無い。
     ...(projection.private === undefined ? {} : { private: projection.private }),
+    // credential handover の購入だけ（`docs/credential-handover-design.md` §7）。署名の値・注文の値は core の射影に無い。
+    ...(projection.handover === undefined ? {} : { handover: projection.handover }),
   };
 }

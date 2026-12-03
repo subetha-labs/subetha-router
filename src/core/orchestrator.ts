@@ -23,11 +23,13 @@ import { DynamicGate } from "./dynamic-gate.js";
 import { QuoteLedger } from "./quote-ledger.js";
 import {
   fingerprintOf,
+  handoverProjectionOf,
   pricingFingerprintOf,
   isTerminal,
   stableJson,
   toPublicStatus,
   type DestinationOutcome,
+  type HandoverProjection,
   type Intent,
   type PublicStatus,
 } from "./intent.js";
@@ -184,6 +186,24 @@ export interface Projection {
   readonly dynamic?: { readonly profileId: string; readonly pricing: DynamicPricing; readonly fundsMoveOnCredential: boolean; readonly promoted: boolean };
   /** 秘匿購入だけ（`docs/zktls-router-design.md` §7.3、要件 FR-Z04）。credential 値・record 本体・封筒は決して含めない。 */
   readonly private?: PrivateProjection;
+  /** credential handover の購入だけ（`docs/credential-handover-design.md` §7）。署名の値・注文の値・その digest は決して含めない。 */
+  readonly handover?: HandoverProjection;
+}
+
+/** core が credential handover の実体へ渡すもの（store の load の直後、受付を開く前に 1 回）。 */
+export interface HandoverAttachView {
+  readonly journal: Journal;
+  readonly store: IntentStore;
+  readonly now: () => number;
+  readonly nextPaymentId: () => string;
+}
+
+/** core が credential handover の実体から受け取るもの。core は実装を import しない（合成が渡す）。 */
+export interface HandoverAttachment {
+  /** `GET /v1/purchases/{paymentId}` の持ち主の照合（設計 §7）: principal と注文の値の両方が記録と合うときだけ `true`。 */
+  ownsPayment(paymentId: string, principalId: string, order: unknown): boolean;
+  /** core の `close()` が journal を閉じる前に呼ぶ（この口の core と控えを閉じる）。 */
+  close(): Promise<void>;
 }
 
 export interface PrivateProjection {
@@ -287,6 +307,12 @@ export interface RouterCoreOptions {
     readonly pinDestination?: PrivateCoreOptions["pinDestination"];
   };
   /**
+   * credential handover（`docs/credential-handover-design.md` §7・§9）。合成が渡したときだけ。`attach` は store の load の直後（ほかの初期化・公開の前）に
+   * 1 回呼ぶ: 受取先の検査、この口の core の生成、再起動の照合はこの中で済ませる。投げれば起動しない（journal を閉じて投げ直す）。
+   * 無ければ、journal にあるこの口の購入はどの口からも読めない（今と同じ 404）。
+   */
+  readonly handover?: { readonly attach: (view: HandoverAttachView) => Promise<HandoverAttachment> };
+  /**
    * 試験だけの停止点（`docs/subetha-exact-inbound-design.md` §4.6。秘匿購入の `PrivateHooksForTest.stop` と同じ流儀）。実入口（`src/main.ts` の CLI）は渡さない。
    * `before_source_settle` は `source_pending` の行の後・`settle` の呼び出しの前。`after_source_settled` は `deliver()` の release の前、`after_source_released` は
    * `source_released` の行の後・送信の前、`after_terminal` は終端の行の後・complete の報告の前。
@@ -320,7 +346,7 @@ export interface RouterCore {
   close(): Promise<void>;
 }
 
-function projectionOf(intent: Intent): Projection {
+function projectionOf(intent: Intent, nowMs?: number): Projection {
   const projection: Projection = {
     paymentId: intent.paymentId,
     routeId: intent.routeId,
@@ -363,6 +389,8 @@ function projectionOf(intent: Intent): Projection {
           },
         }),
     ...(intent.private === undefined ? {} : { private: privateProjectionOf(intent)! }),
+    // credential handover の購入だけ（復元した欄から組む。署名の値・注文の値は欄に無い）。
+    ...(intent.handover === undefined ? {} : { handover: handoverProjectionOf(intent, nowMs)! }),
   };
   return projection;
 }
@@ -574,6 +602,14 @@ function isStandardIntent(intent: Intent): boolean {
   return intent.source.offer.extra["entry"] === "x402";
 }
 
+/**
+ * credential handover の口の注文か（`docs/credential-handover-design.md` §5.3 の「印」）: offer の印 `entry: "handover"`、または記録の `handover` 欄
+ * （読めなかった欄を含む）。どれも `created` の行に残るので再起動の後も同じ。既存の口はこの注文を実行も再提示もしない。
+ */
+function isHandoverIntent(intent: Intent): boolean {
+  return intent.source.offer.extra["entry"] === "handover" || intent.handover !== undefined || intent.handoverInvalid === true;
+}
+
 const lowerHex = (value: string): string => value.toLowerCase();
 /** 10 進の正規形（先頭の 0 なし）。形は HTTP 層が確かめている。 */
 const canonicalDecimal = (value: string): string => BigInt(value).toString(10);
@@ -633,6 +669,17 @@ export async function createRouterCore(options: RouterCoreOptions): Promise<Rout
   // 既定の id は再起動でリセットされない（カウンタは履歴を上書きし得る）。
   const nextPaymentId = options.nextPaymentId ?? (() => randomUUID());
 
+  /** credential handover（合成が渡したときだけ）。ほかの初期化より先: 受取先の検査と再起動の照合が、掃き出しと公開の前に済む。 */
+  let handoverAttachment: HandoverAttachment | undefined;
+  if (options.handover !== undefined) {
+    try {
+      handoverAttachment = await options.handover.attach({ journal, store, now, nextPaymentId });
+    } catch (error) {
+      await journal.close();
+      throw error;
+    }
+  }
+
   /** 動的上流 URL（設定にあるときだけ）。控え・動的予算・門はここで持つ。 */
   let dynamicCore: DynamicCore | undefined;
   let privateCore: PrivateCore | undefined;
@@ -690,6 +737,7 @@ export async function createRouterCore(options: RouterCoreOptions): Promise<Rout
       // 秘匿購入の再構成（起動門の取り消し → 棚卸し → record の回収 → 掃除 → 容量）。公開の前に 1 回。
       await privateCore?.start();
     } catch (error) {
+      await handoverAttachment?.close().catch(() => undefined);
       await ledger?.close();
       await journal.close();
       throw error;
@@ -729,7 +777,8 @@ export async function createRouterCore(options: RouterCoreOptions): Promise<Rout
       }
       // 動的 quote は冪等に再取得できない（持ち主の証明が要る）。
       // 標準入口の quote は文書を返さない（2 度見せない。設計 §6）。標準入口からの要求が既存の requestId に当たった場合も作らない。
-      if (existing.routeId !== request.routeId || existing.dynamic !== undefined || existing.dynamicInvalid === true || isStandardIntent(existing) || request.entry === "x402") {
+      // credential handover の注文も文書を返さない（入口をまたがない。`docs/credential-handover-design.md` §5.3）。
+      if (existing.routeId !== request.routeId || existing.dynamic !== undefined || existing.dynamicInvalid === true || isStandardIntent(existing) || isHandoverIntent(existing) || request.entry === "x402") {
         return { ok: false, code: "request_id_conflict" };
       }
       // 価格の記録が合わない `created` は再提示しない（設計 §6）。
@@ -933,7 +982,7 @@ export async function createRouterCore(options: RouterCoreOptions): Promise<Rout
   async function purchaseStandardLocked(quoteId: string, input: { readonly principalId: string; readonly routeId: string; readonly presented: StandardPresented }): Promise<StandardPurchaseOutcome> {
     // 鍵の中で読み直す（鍵の前の写しで判断しない）。
     const intent = store.byQuoteId(quoteId);
-    if (intent === undefined || !isStandardIntent(intent) || intent.dynamic !== undefined || intent.dynamicInvalid === true || intent.principalId !== input.principalId || intent.routeId !== input.routeId) {
+    if (intent === undefined || !isStandardIntent(intent) || isHandoverIntent(intent) || intent.dynamic !== undefined || intent.dynamicInvalid === true || intent.principalId !== input.principalId || intent.routeId !== input.routeId) {
       return { kind: "not_found" };
     }
     const offer = intent.source.offer;
@@ -1041,6 +1090,10 @@ export async function createRouterCore(options: RouterCoreOptions): Promise<Rout
   async function purchaseStatic(intent: Intent, request: PurchaseRequest, diag: PurchaseDiagnostics): Promise<PurchaseOutcome> {
     // 動的の intent は静的の流れで実行しない（持ち主の証明・昇格の規則が違う）。
     if (intent.dynamic !== undefined || intent.dynamicInvalid === true) {
+      return outcomeOf("rejected", "unknown_quote");
+    }
+    // credential handover の注文は既存の口で実行しない（`docs/credential-handover-design.md` §5.3）。外への呼び出しより前、状態も返さない。
+    if (isHandoverIntent(intent)) {
       return outcomeOf("rejected", "unknown_quote");
     }
     // 入口をまたがない（`docs/x402-standard-entry-design.md` §6）: 標準入口の quote は標準入口からだけ、それ以外の quote は今までの入口からだけ。
@@ -1640,6 +1693,13 @@ export async function createRouterCore(options: RouterCoreOptions): Promise<Rout
     if (intent === undefined || intent.principalId !== principalId) {
       return undefined;
     }
+    // credential handover の購入（`handover` 欄の有無で決める。`dynamic` に相乗りしない）: 持ち主の証明は買い手の注文の値（設計 §7）。
+    // 実体が無い・欄が読めない・値が無い・合わない → 存在しないのと同じ。
+    if (intent.handover !== undefined || intent.handoverInvalid === true) {
+      if (intent.handover === undefined || handoverAttachment === undefined || handoverAttachment.ownsPayment(intent.paymentId, principalId, ownerKey) !== true) {
+        return undefined;
+      }
+    }
     if (intent.dynamic !== undefined || intent.dynamicInvalid === true) {
       if (intent.dynamic === undefined || !ownerKeyMatches(ownerKey, intent.dynamic.ownerKeyHash)) {
         return undefined;
@@ -1672,6 +1732,10 @@ export async function createRouterCore(options: RouterCoreOptions): Promise<Rout
 
   async function purchaseDispatch(input: PurchaseRequest): Promise<PurchaseOutcome> {
     const intent = store.byQuoteId(input.quoteId);
+    // credential handover の注文は、静的・動的・秘匿のどの経路にも渡さない（欄が読めず `dynamic` 欄を併せ持つ記録を含む。設計 §5.3）。
+    if (intent !== undefined && isHandoverIntent(intent)) {
+      return outcomeOf("rejected", "unknown_quote");
+    }
     // 秘匿購入の記録も `dynamic` 欄を持つので動的の経路へ（記録のメタデータで dispatch。設計 §3.0）。
     const dynamic = intent === undefined ? dynamicCore?.ledgerIntent(input.quoteId) !== undefined : intent.dynamic !== undefined || intent.dynamicInvalid === true || intent.private !== undefined || intent.privateInvalid === true;
     if (!dynamic) {
@@ -1700,7 +1764,7 @@ export async function createRouterCore(options: RouterCoreOptions): Promise<Rout
     },
     status(paymentId: string, principalId: string, ownerKey?: string): Projection | undefined {
       const intent = readable(store.byPaymentId(paymentId) ?? dynamicCore?.ledgerIntentByPaymentId(paymentId), principalId, ownerKey);
-      return intent === undefined ? undefined : projectionOf(intent);
+      return intent === undefined ? undefined : projectionOf(intent, now());
     },
     offerFor(quoteId: string, principalId: string, routeId?: string, ownerKey?: string): InboundOffer | undefined {
       const intent = readable(store.byQuoteId(quoteId) ?? dynamicCore?.ledgerIntent(quoteId), principalId, ownerKey);
@@ -1710,6 +1774,8 @@ export async function createRouterCore(options: RouterCoreOptions): Promise<Rout
       if (routeId !== undefined && intent.routeId !== routeId) {
         return undefined;
       }
+      // credential handover の offer は既存の口で再提示しない（持ち主の値が合っていても。設計 §5.3）。
+      if (isHandoverIntent(intent)) return undefined;
       // 既にライフサイクルが進んだ quote は再提示しない（二重支払いを誘わない）。cap の無い動的 MPP 送信の記録も
       // 再提示しない（Router が断ると分かっている記録に向けて払わせない。`docs/dynamic-gas-fee-design.md` §3.2）。
       // 標準入口の offer は R3 で再提示しない（1 つの注文を 2 度見せない。`docs/x402-standard-entry-design.md` §6）。
@@ -1721,7 +1787,7 @@ export async function createRouterCore(options: RouterCoreOptions): Promise<Rout
     disclosureFor(quoteId: string, principalId: string, routeId?: string, ownerKey?: string): number | undefined {
       const intent = readable(store.byQuoteId(quoteId) ?? dynamicCore?.ledgerIntent(quoteId), principalId, ownerKey);
       if (intent === undefined || (routeId !== undefined && intent.routeId !== routeId)) return undefined;
-      if (isStandardIntent(intent)) return undefined;
+      if (isStandardIntent(intent) || isHandoverIntent(intent)) return undefined;
       return disclosureOf(intent).mayStillSettleUntil;
     },
     async quoteStandard(request): Promise<StandardQuoteOutcome> {
@@ -1769,6 +1835,8 @@ export async function createRouterCore(options: RouterCoreOptions): Promise<Rout
       sweepAbort = true;
       await sweep;
       await privateCore?.close();
+      // credential handover の core と控え（journal を閉じる前）。無ければ await を足さない（この口の無い構成の閉じる順と間合いを変えない）。
+      if (handoverAttachment !== undefined) await handoverAttachment.close();
       await ledger?.close();
       await journal.close();
     },

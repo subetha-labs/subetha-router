@@ -7,11 +7,13 @@ import http from "node:http";
 import { once } from "node:events";
 
 import { canonicalPathOf, resolveProfile, resolveRoute, type RouterConfig } from "../config.js";
+import type { HandoverCore } from "../core/handover-types.js";
 import type { PurchaseOutcome, RouterCore } from "../core/orchestrator.js";
 import { MAX_ATTEST_BODY_BYTES_OF } from "./private-limits.js";
 import type { InboundOffer, PaymentCredential } from "../ports/inbound.js";
 import type { DrainGate } from "../shared/drain.js";
 import { authenticate, singleHeader } from "./auth.js";
+import { handleHandoverEntry, isHandoverEntryPath, redactHandoverPath } from "./handover-entry.js";
 import { handleX402Entry, X402_ENTRY_PREFIX } from "./x402-entry.js";
 import { dynamicQuoteBody, paymentRequiredBody, privateQuoteBody, projectionBody, quoteBody, routeListBody } from "./projection.js";
 
@@ -33,6 +35,16 @@ export interface AppOptions {
    * 購入・settle・宛先への支払いが続く間は数に残る）、drain の始まりの後の要求は 503 `draining` で断る（core に触れない）。
    */
   readonly drain?: DrainGate;
+  /**
+   * credential handover の core（`docs/credential-handover-design.md` §3）。設定 `router.handover` があるときだけ合成が渡す。
+   * 無ければ `/x402/v1/handover…` は今までどおり 404 で、一覧にも項目は無い。
+   */
+  readonly handover?: HandoverCore;
+  /**
+   * 運用者向けの短い記録（省略時は何も出さない）。credential handover の口だけが使う。要求のパスを書くときは必ず `redactHandoverPath` を通す
+   * （注文の値と上流の URL を書かない。設計 §3、要件 FR-H14）。
+   */
+  readonly note?: (message: string) => void;
 }
 
 /** R2 の body 上限。これを超える要求は読み切らずに切る。 */
@@ -236,6 +248,9 @@ function statusForOutcome(outcome: PurchaseOutcome): number {
       return 409;
     case "delivered_private":
       return 200;
+    // credential handover の終端（発行済み）。既存の口は印のある注文を断るので、購入の応答としては現れない（語を知っているだけ）。
+    case "credential_issued":
+      return 200;
     case "awaiting_payment":
       return AWAITING_STATUS[outcome.code ?? ""] ?? 402;
     case "rejected":
@@ -277,6 +292,15 @@ export function createRequestListener(options: AppOptions): http.RequestListener
     response.once("close", release);
     void handle(request, response).catch(() => {
       // 例外の文字列は外に出さない（上流 URL・トークンが混ざり得る）。
+      // credential handover の口のパスだけ、置き換えた形（`{order}`・`{target}` は固定の語、クエリなし）で運用者に知らせる。ほかのパスは今までどおり何も書かない。
+      const rawPath = (request.url ?? "/").split(/[?#]/)[0] ?? "/";
+      if (options.handover !== undefined && isHandoverEntryPath(rawPath.split("/").filter((segment) => segment !== ""))) {
+        try {
+          options.note?.(`router http: internal error (${redactHandoverPath(rawPath)})`);
+        } catch {
+          // 記録の失敗で応答を止めない。
+        }
+      }
       if (!response.headersSent) {
         sendError(response, 500, "internal_error");
       } else {
@@ -306,6 +330,19 @@ export function createRequestListener(options: AppOptions): http.RequestListener
     }
     const principalId = auth.principalId;
 
+    // credential handover の口（`docs/credential-handover-design.md` §3）: GET /x402/v1/handover[/{pay}/{order}/{target}]。標準入口の分岐より前。
+    // core が無ければここに入らず、下の標準入口の分岐が今までどおり 404 を返す。
+    if (options.handover !== undefined && isHandoverEntryPath(segments)) {
+      await handleHandoverEntry(request, response, {
+        core: options.handover,
+        principalId,
+        source: sourceOf(request, principalId),
+        segments,
+        ...(options.note === undefined ? {} : { note: options.note }),
+      });
+      return;
+    }
+
     // 標準の x402 クライアント用の入口（`docs/x402-standard-entry-design.md` §2）: GET /x402/v1/routes/{routeId}/resource。ほかの分岐には触れない。
     if (segments[0] === X402_ENTRY_PREFIX) {
       await handleX402Entry(request, response, {
@@ -326,7 +363,7 @@ export function createRequestListener(options: AppOptions): http.RequestListener
         sendError(response, 405, "method_not_allowed", {}, { allow: "GET" });
         return;
       }
-      sendJson(response, 200, routeListBody(options.config, options.canonicalBaseUrl, options.x402EntryBaseUrl));
+      sendJson(response, 200, routeListBody(options.config, options.canonicalBaseUrl, options.x402EntryBaseUrl, options.handover?.describe()));
       return;
     }
 
