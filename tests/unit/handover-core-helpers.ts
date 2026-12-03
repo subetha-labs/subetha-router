@@ -258,6 +258,10 @@ export class FakeOutbound implements PrivateOutboundRail {
   readonly rail = "x402" as const;
   readonly discoverCalls: Array<{ readonly profileId: string; readonly target: UpstreamTarget }> = [];
   issueCalls = 0;
+  /** 呼ばれた口の名前の並び（有料の要求を送る口が 1 つも呼ばれないことを見る。要件 AC-3）。 */
+  readonly calls: string[] = [];
+  /** `issueCredential` に渡された引数。 */
+  readonly issueArgs: IssueCredentialArgs[] = [];
   /** 上流が今出している offer（試験が書き換える）。 */
   offers: readonly DestinationOffer[] = [UPSTREAM_OFFER];
   /** `discover` の差し替え（投げれば上流が読めない）。 */
@@ -266,16 +270,20 @@ export class FakeOutbound implements PrivateOutboundRail {
 
   async discover(profileId: string, target: UpstreamTarget): Promise<PrivateDiscovery> {
     this.discoverCalls.push({ profileId, target });
+    this.calls.push("discover");
     if (this.discoverImpl !== undefined) return this.discoverImpl(profileId, target);
     return { offers: this.offers, challenge: { accepts: this.offers, resource: { url: target.url } } };
   }
 
   async issueCredential(args: IssueCredentialArgs): Promise<IssueOutcome> {
     this.issueCalls += 1;
+    this.calls.push("issueCredential");
+    this.issueArgs.push(args);
     return this.issueImpl(args);
   }
 
   checkReceipt(): ReceiptCheck {
+    this.calls.push("checkReceipt");
     return { ok: false, reason: "destination_receipt_unverified" };
   }
 }
@@ -420,6 +428,23 @@ function walk(dir: string, out: string[] = []): string[] {
 export function everythingWritten(harness: Harness): string {
   const files = walk(harness.workDir);
   return [...files, ...files.map((file) => readFileSync(file, "utf8")), ...harness.notes].join("\n");
+}
+
+/** 保管のディレクトリにあるファイル名（並べ替え済み）。 */
+export function vaultFilesOf(harness: Harness): string[] {
+  return readdirSync(harness.config.vaultDir).sort();
+}
+
+/** 保管のファイルのパス。 */
+export function vaultFileOf(harness: Harness, paymentId: string): string {
+  return path.join(harness.config.vaultDir, `${paymentId}.json`);
+}
+
+/** `everythingWritten` から保管のファイルの中身を除いたもの（署名の値は保管の外に現れてはいけない）。 */
+export function everythingWrittenOutsideVault(harness: Harness): string {
+  const files = walk(harness.workDir);
+  const outside = files.filter((file) => !file.startsWith(harness.config.vaultDir + path.sep));
+  return [...files, ...outside.map((file) => readFileSync(file, "utf8")), ...harness.notes].join("\n");
 }
 
 /** 買い手の credential の署名の canary（65 bytes の形。journal・控え・保管・note のどこにも現れてはいけない）。 */

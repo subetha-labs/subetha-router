@@ -887,8 +887,9 @@ describe("説明・持ち主の照合・未実装の口", () => {
     expect(upstreamCalls(h)).toBe(0);
   });
 
-  test("照合は後のタスク（固定のエラー）", async () => {
+  test("照合は実装済み（`handover-core-recovery.test.ts`）: 未実装のエラーを投げない", async () => {
     const h = await start();
-    await expect(h.core.reconcile()).rejects.toBeInstanceOf(HandoverNotImplementedError);
+    await expect(h.core.reconcile()).resolves.toBeUndefined();
+    expect(new HandoverNotImplementedError("x").code).toBe("handover_not_implemented");
   });
 });

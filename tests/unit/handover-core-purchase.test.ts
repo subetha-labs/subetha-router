@@ -49,6 +49,8 @@ const EVENT_ID = `0x${"cd".repeat(32)}`;
 /** 門の頻度に当たらない広い上限（門の試験は自分で狭める）。 */
 const WIDE = { purchasesPerMinutePerSource: 100, purchasesPerMinuteGlobal: 100, quotesPerMinutePerSource: 100, quotesPerMinuteGlobal: 100, perHostPerMinute: 100 } as const;
 const SETTLED_ROWS = ["created", "source_credential_bound", "source_pending", "handover_budget_reserved", "source_settled"];
+/** 発行まで進んだ USDC の購入の行（発行の中身は `handover-core-issue.test.ts`）。 */
+const ISSUED_ROWS = [...SETTLED_ROWS, "handover_issuance_reserved", "handover_issued"];
 
 let workDir: string;
 const opened: Harness[] = [];
@@ -101,10 +103,11 @@ function facilitatorCalls(h: Harness): number {
 }
 
 /** 取った枠が全部返っている（購入の lease・宛先ホストの lease・保管の枠）。 */
-function expectAllReleased(h: Harness): void {
+function expectAllReleased(h: Harness, stored: number = 0): void {
   expect(heldLeases(h, HOST_A)).toEqual({ activeGlobal: 0, pendingQuotes: 0, host: 0 });
   expect(h.gate.activeOfSource(ALICE)).toBe(0);
-  expect(h.vault.snapshot().count).toBe(0);
+  // 発行した署名の保管だけが枠を持ち続ける。
+  expect(h.vault.snapshot().count).toBe(stored);
 }
 
 function stopAt(point: HandoverStopPoint): HarnessOptions {
@@ -132,14 +135,14 @@ describe("最初の credential から source_settled まで（設計 §5.1）", 
       expect(h.journal.records.length).toBe(0);
       const result = await buy(h, o.presented, pay);
 
-      // T-6c の前: 発行はまだ無い。受信は成立し、終端の行は書かれていない。
-      expect(result.kind).toBe("paid_no_credential");
+      // 受信が成立し、発行へ進む（発行の中身は `handover-core-issue.test.ts`）。ここでは受信レグの行を見る。
+      expect(result.kind).toBe("issued");
       const view = viewOf(result);
-      expect(view).toMatchObject({ paymentId: o.paymentId, status: "paid", legs: { source: "settled", issuance: "none" }, source: { network: SRC_NETWORK, txRef: TX_REF, payer: PAYER } });
+      expect(view).toMatchObject({ paymentId: o.paymentId, status: "credential_issued", legs: { source: "settled", issuance: "issued" }, source: { network: SRC_NETWORK, txRef: TX_REF, payer: PAYER } });
       expect(issueEntered).toEqual([o.paymentId]);
-      expect(h.store.byPaymentId(o.paymentId)?.status).toBe("source_settled");
+      expect(h.store.byPaymentId(o.paymentId)?.status).toBe("credential_issued");
 
-      expect(eventsOf(h)).toEqual(SETTLED_ROWS);
+      expect(eventsOf(h).slice(0, SETTLED_ROWS.length)).toEqual(SETTLED_ROWS);
       const rows = h.journal.records;
       expect(rows.every((row) => row.paymentId === o.paymentId)).toBe(true);
       // `created` は控えの行そのもの（`dynamic` 欄も予算の予約も無い）。
@@ -159,17 +162,17 @@ describe("最初の credential から source_settled まで（設計 §5.1）", 
       });
       expect(rows[4]!.patch).toEqual({ txRef: TX_REF, eventId: EVENT_ID });
 
-      // 外への呼び出し: 上流の読み取りは注文の時と読み直しの 2 回、verify・settle は 1 回ずつ。送らない署名は作っていない。
+      // 外への呼び出し: 上流の読み取りは注文の時と読み直し 2 回の計 3 回、verify・settle は 1 回ずつ。送らない署名は 1 件。
       const inbound = inboundOf(h, pay);
-      expect(h.outbound.discoverCalls.length).toBe(2);
+      expect(h.outbound.discoverCalls.length).toBe(3);
       expect([inbound.checkSignatureCalls, inbound.preflightCalls, inbound.verifyCalls, inbound.settleCalls]).toEqual([1, 1, 1, 1]);
-      expect(h.outbound.issueCalls).toBe(0);
+      expect(h.outbound.issueCalls).toBe(1);
       expect(h.budget.purchases).toBe(1);
       expect(h.budget.spentOf(SRC_NETWORK, pay === "usdc" ? USDC : ZUSDC)).toBe(o.created.pricing.total);
       // 控えからは外れ、値は昇格した注文のもの。
       expect(unpaidOrderOf(h, ALICE, ORDER_A)).toBeUndefined();
       expect(h.store.handoverByOrderDigest(DIGEST_A)).toEqual({ kind: "found", paymentId: o.paymentId });
-      expectAllReleased(h);
+      expectAllReleased(h, 1);
     });
   }
 
@@ -195,7 +198,7 @@ describe("最初の credential から source_settled まで（設計 §5.1）", 
     expect(atSettle).toEqual(["created", "source_credential_bound", "source_pending", "handover_budget_reserved"]);
     // verify の最中は購入の lease と保管の枠を持っている。
     expect([leaseAtVerify, vaultAtVerify]).toEqual([1, 1]);
-    expectAllReleased(h);
+    expectAllReleased(h, 1);
   });
 
   test("上流の読み直しは昇格と結び付けの後・source_pending の前で、宛先ホストの枠の中", async () => {
@@ -204,7 +207,8 @@ describe("最初の credential から source_settled まで（設計 §5.1）", 
     let atReread: string[] = [];
     let hostAtReread = -1;
     h.outbound.discoverImpl = async () => {
-      atReread = eventsOf(h);
+      // 1 回目の読み直しだけを見る（2 回目は発行の直前）。
+      if (atReread.length === 0) atReread = eventsOf(h);
       hostAtReread = h.gate.activeOfHost(HOST_A);
       return { offers: [UPSTREAM_OFFER], challenge: {} };
     };
@@ -219,7 +223,7 @@ describe("最初の credential から source_settled まで（設計 §5.1）", 
     const o = await order(h);
     h.x402.settleImpl = async () => ({ outcome: "settled", txRef: TX_REF });
     expect((await buy(h, o.presented)).kind).toBe("paid_no_credential");
-    expect(h.journal.records.at(-1)!.patch).toEqual({ txRef: TX_REF });
+    expect(h.journal.records.find((row) => row.event === "source_settled")!.patch).toEqual({ txRef: TX_REF });
   });
 
   test("注文の値と署名の値は journal・控え・保管・note のどこにも現れない（canary）", async () => {
@@ -374,7 +378,7 @@ describe("手元の検査（設計 §5.1 の 3）: 落ちれば結び付けな�
     const late = presentedFor(o.offer, h.clock.now());
     await expectRefused(h, o, late, "order_expired", true);
     h.clock.advance(-1);
-    expect((await buy(h, late)).kind).toBe("paid_no_credential");
+    expect((await buy(h, late)).kind).toBe("issued");
   });
 
   test("(d) 設定が注文の時点から変わっていれば quote_changed", async () => {
@@ -398,8 +402,8 @@ describe("手元の検査（設計 §5.1 の 3）: 落ちれば結び付けな�
     h.x402.checkSignatureImpl = async () => false;
     await buy(h, { ...o.presented, signature: `0x${"11".repeat(65)}` });
     h.x402.checkSignatureImpl = async () => true;
-    expect((await buy(h, o.presented)).kind).toBe("paid_no_credential");
-    expect(eventsOf(h)).toEqual(SETTLED_ROWS);
+    expect((await buy(h, o.presented)).kind).toBe("issued");
+    expect(eventsOf(h)).toEqual(ISSUED_ROWS);
   });
 });
 
@@ -449,9 +453,11 @@ describe("上限（設計 §5.1 の 1・4、要件 FR-H18・AC-10）: 外部接�
     const a = await order(h);
     const b = await order(h, "usdc", ALICE, ORDER_B, URL_B);
     expect(h.store.unsettledHandoverPromotions(h.clock.now())).toBe(0);
-    expect((await buy(h, a.presented)).kind).toBe("paid_no_credential");
+    expect((await buy(h, a.presented)).kind).toBe("issued");
     expect(h.store.unsettledHandoverPromotions(h.clock.now())).toBe(0);
+    // 偽の settle は同じ txRef・eventId を返すので、2 件目は source_settled の後、発行の予約（同じ受信支払い）で止まる。上限には当たらない。
     expect((await buy(h, b.presented, "usdc", ALICE, ORDER_B, URL_B)).kind).toBe("paid_no_credential");
+    expect(h.x402.settleCalls).toBe(2);
   });
 
   test("保管の枠が無ければ handover_capacity / vault_full（何も書かず、外へ送らない）", async () => {
@@ -467,8 +473,9 @@ describe("上限（設計 §5.1 の 1・4、要件 FR-H18・AC-10）: 外部接�
     expect(heldLeases(h, HOST_A).activeGlobal).toBe(0);
     // 枠が空けば同じ credential で進める。
     expect(h.vault.release("other-0")).toBe(true);
-    expect((await buy(h, o.presented)).kind).toBe("paid_no_credential");
-    expect(h.vault.snapshot().count).toBe(h.config.maxStoredCredentials - 1);
+    expect((await buy(h, o.presented)).kind).toBe("issued");
+    // 発行した署名の保管が、空いた枠を使う。
+    expect(h.vault.snapshot().count).toBe(h.config.maxStoredCredentials);
   });
 
   test("保管の枠を返せなかったときは固定の文を残す（枠は保たれたまま）", async () => {
@@ -558,7 +565,7 @@ describe("受信レグの終端（設計 §5.1 の 6・8・9・10）", () => {
     const h = await start({ maxPurchases: 1 });
     const a = await order(h);
     const b = await order(h, "usdc", ALICE, ORDER_B, URL_B);
-    expect((await buy(h, a.presented)).kind).toBe("paid_no_credential");
+    expect((await buy(h, a.presented)).kind).toBe("issued");
     const result = await buy(h, b.presented, "usdc", ALICE, ORDER_B, URL_B);
     expect(result).toMatchObject({ kind: "payment_not_completed", reason: "budget_exhausted" });
     expect(viewOf(result)).toMatchObject({ legs: { source: "not_settled" }, mayStillSettleUntil: Number(b.presented.authorization.validBefore) });
@@ -566,7 +573,7 @@ describe("受信レグの終端（設計 §5.1 の 6・8・9・10）", () => {
     expect(h.journal.records.at(-1)!.patch).toEqual({ settleStarted: false, outcome: "not_sent", reason: "budget_exhausted" });
     // verify は 2 件とも送った。settle は 1 件だけ。
     expect([h.x402.verifyCalls, h.x402.settleCalls, h.budget.purchases]).toEqual([2, 1, 1]);
-    expectAllReleased(h);
+    expectAllReleased(h, 1);
   });
 
   test("予算の区分の残りが verify の後に足りない場合も同じ（bucket の理由は note にだけ）", async () => {
@@ -579,7 +586,7 @@ describe("受信レグの終端（設計 §5.1 の 6・8・9・10）", () => {
     expect(h.notes.some((line) => line.includes("why=bucket_limit"))).toBe(true);
   });
 
-  test("予算の予約の後・settle の直前に期限を過ぎた → settle を呼ばない（予約は戻さない）", async () => {
+  test("verify の間に期限を過ぎた → 予算を予約せず、settle を呼ばない", async () => {
     const h = await start();
     const o = await order(h);
     h.x402.verifyImpl = async () => {
@@ -588,8 +595,10 @@ describe("受信レグの終端（設計 §5.1 の 6・8・9・10）", () => {
     };
     const result = await buy(h, o.presented);
     expect(result).toMatchObject({ kind: "payment_not_completed", reason: "approval_expired" });
-    expect(eventsOf(h)).toEqual(["created", "source_credential_bound", "source_pending", "handover_budget_reserved", "source_failed"]);
-    expect([h.x402.settleCalls, h.budget.purchases]).toEqual([0, 1]);
+    // 期限は予算の予約の前に見る（予約の後・settle の直前の検査は `handover-core-issue.test.ts`）。
+    expect(eventsOf(h)).toEqual(["created", "source_credential_bound", "source_pending", "source_failed"]);
+    expect(h.journal.records.at(-1)!.patch).toEqual({ settleStarted: false, outcome: "not_sent", reason: "approval_expired" });
+    expect([h.x402.settleCalls, h.budget.purchases]).toEqual([0, 0]);
     expectAllReleased(h);
   });
 
@@ -646,7 +655,7 @@ describe("違う credential と再送（設計 §5.1 の 2・§5.5）", () => {
       expect(viewOf(result).paymentId).toBe(o.paymentId);
     }
     expect({ rows: h.journal.records.length, calls: facilitatorCalls(h), discover: h.outbound.discoverCalls.length, check: h.x402.checkSignatureCalls }).toEqual(before);
-    expectAllReleased(h);
+    expectAllReleased(h, 1);
   });
 
   test("同時に届いた 2 つの違う credential のうち、結び付くのは 1 つ（もう一方は conflict。verify は 1 回）", async () => {
@@ -654,14 +663,14 @@ describe("違う credential と再送（設計 §5.1 の 2・§5.5）", () => {
     const o = await order(h);
     const other = presentedFor(o.offer, h.clock.now());
     const results = await Promise.all([buy(h, o.presented), buy(h, other)]);
-    expect(results.map((result) => result.kind)).toEqual(["paid_no_credential", "credential_conflict"]);
+    expect(results.map((result) => result.kind)).toEqual(["issued", "credential_conflict"]);
     expect(eventsOf(h).filter((event) => event === "source_credential_bound").length).toBe(1);
     expect([h.x402.verifyCalls, h.x402.settleCalls]).toEqual([1, 1]);
   });
 
   test("同じ credential の再送は今の状態を返す（verify・settle・読み直し・発行を起こさない）: 各終端", async () => {
     const cases: Array<{ readonly prepare: (h: Harness) => void; readonly kind: string }> = [
-      { prepare: () => {}, kind: "paid_no_credential" },
+      { prepare: () => {}, kind: "issued" },
       { prepare: (h) => (h.x402.verifyImpl = async () => ({ isValid: false })), kind: "payment_not_completed" },
       { prepare: (h) => (h.outbound.offers = []), kind: "payment_not_completed" },
       { prepare: (h) => (h.x402.settleImpl = async () => ({ outcome: "unknown", reason: "x" })), kind: "payment_unresolved" },
@@ -675,12 +684,12 @@ describe("違う credential と再送（設計 §5.1 の 2・§5.5）", () => {
       const first = await buy(h, o.presented, "usdc", ALICE, value);
       expect(first.kind).toBe(entry.kind);
       const before = { rows: h.journal.records.length, calls: facilitatorCalls(h), discover: h.outbound.discoverCalls.length, issued: issueEntered.length };
-      // 期限を過ぎた再送でも記録を読める（時刻の検査より先に同じ credential かを決める）。
-      h.clock.advance(10 * 60_000);
+      // 期限（`acceptBy`・`issueBy`）を過ぎた再送でも記録を読める（時刻の検査より先に同じ credential かを決める）。発行した署名の期限（10 分）の内。
+      h.clock.advance(5 * 60_000);
       const again = await buy(h, o.presented, "usdc", ALICE, value);
       expect(again).toEqual({ ...first, view: { ...viewOf(first) } });
       expect({ rows: h.journal.records.length, calls: facilitatorCalls(h), discover: h.outbound.discoverCalls.length, issued: issueEntered.length }).toEqual(before);
-      expectAllReleased(h);
+      expectAllReleased(h, entry.kind === "issued" ? 1 : 0);
       await h.close();
     }
   });
@@ -703,9 +712,9 @@ describe("USDC の注文どうし（設計 §5.3、要件 D-8）", () => {
     expect(b.offer.payTo).toBe(a.offer.payTo);
     const carried: HandoverPresented = { accepted: presentedFor(b.offer, h.clock.now()).accepted, authorization: a.presented.authorization, signature: a.presented.signature };
     const atB = await buy(h, carried, "usdc", BOB, ORDER_B);
-    expect(atB.kind).toBe("paid_no_credential");
+    expect(atB.kind).toBe("issued");
     expect(viewOf(atB).paymentId).toBe(b.paymentId);
-    expect(eventsOf(h, b.paymentId)).toEqual(SETTLED_ROWS);
+    expect(eventsOf(h, b.paymentId)).toEqual(ISSUED_ROWS);
     // その後 A に同じ署名を出す: 受信が成立するかは facilitator 次第（同じ支払いからの発行の一意性は発行の段 = T-6c）。
     const seen = new Set<string>();
     h.x402.verifyImpl = async (_offer, credential) => {
@@ -724,10 +733,11 @@ describe("USDC の注文どうし（設計 §5.3、要件 D-8）", () => {
     const a = await order(h, "usdc", ALICE, ORDER_A);
     const b = await order(h, "usdc", BOB, ORDER_B);
     const carried: HandoverPresented = { accepted: presentedFor(b.offer, h.clock.now()).accepted, authorization: a.presented.authorization, signature: a.presented.signature };
-    expect((await buy(h, carried, "usdc", BOB, ORDER_B)).kind).toBe("paid_no_credential");
+    expect((await buy(h, carried, "usdc", BOB, ORDER_B)).kind).toBe("issued");
+    // A も source_settled までは進む。同じ受信支払いからの 2 件目の発行は、発行の予約で止まる（`handover-core-issue.test.ts`）。
     expect((await buy(h, a.presented, "usdc", ALICE, ORDER_A)).kind).toBe("paid_no_credential");
-    expect(eventsOf(h, a.paymentId)).toEqual(SETTLED_ROWS);
-    expect(eventsOf(h, b.paymentId)).toEqual(SETTLED_ROWS);
+    expect(eventsOf(h, a.paymentId)).toEqual([...SETTLED_ROWS, "unknown"]);
+    expect(eventsOf(h, b.paymentId)).toEqual(ISSUED_ROWS);
   });
 
   test("額の違う注文には持ち込めない（手元の検査で落ち、外へ送らない）", async () => {
@@ -761,11 +771,11 @@ describe("停止点と再起動（設計 §5.5・§8、要件 FR-H11）", () => 
     expect(await h2.core.open({ principalId: ALICE, pay: "usdc", order: ORDER_A, url: URL_A })).toEqual({ kind: "order_open" });
     // 結び付いていないので、別の credential でも最初の credential として扱う。
     const other = presentedFor(o.offer, h2.clock.now());
-    expect((await buy(h2, other)).kind).toBe("paid_no_credential");
-    expect(eventsOf(h2)).toEqual(SETTLED_ROWS);
+    expect((await buy(h2, other)).kind).toBe("issued");
+    expect(eventsOf(h2)).toEqual(ISSUED_ROWS);
     expect(h2.journal.records[1]!.patch["digest"]).toBe(standardCredentialDigest(other));
     expect([h2.x402.checkSignatureCalls, h2.x402.verifyCalls, h2.x402.settleCalls]).toEqual([1, 1, 1]);
-    expectAllReleased(h2);
+    expectAllReleased(h2, 1);
   });
 
   test("昇格の created の直後に止まった注文: 手元の検査に落ちる credential は結び付かない（再起動なしでも）", async () => {
@@ -789,10 +799,11 @@ describe("停止点と再起動（設計 §5.5・§8、要件 FR-H11）", () => 
       expect([facilitatorCalls(h2), h2.outbound.discoverCalls.length]).toEqual([0, 0]);
       expect((await h2.core.retrieve({ principalId: ALICE, pay: "usdc", order: ORDER_A, url: URL_A })).kind).toBe("payment_unresolved");
       // 同じ credential: 読み直し（6）から続ける。署名の検査はやり直さず、結び付けも書き直さない。
-      expect((await buy(h2, o.presented)).kind).toBe("paid_no_credential");
-      expect(eventsOf(h2)).toEqual(SETTLED_ROWS);
-      expect([h2.x402.checkSignatureCalls, h2.outbound.discoverCalls.length, h2.x402.verifyCalls, h2.x402.settleCalls]).toEqual([0, 1, 1, 1]);
-      expectAllReleased(h2);
+      expect((await buy(h2, o.presented)).kind).toBe("issued");
+      expect(eventsOf(h2)).toEqual(ISSUED_ROWS);
+      // 上流の読み取りは、読み直し 1 回目と発行の直前の 2 回目。
+      expect([h2.x402.checkSignatureCalls, h2.outbound.discoverCalls.length, h2.x402.verifyCalls, h2.x402.settleCalls]).toEqual([0, 2, 1, 1]);
+      expectAllReleased(h2, 1);
     });
   }
 

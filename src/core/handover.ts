@@ -1,15 +1,16 @@
 /**
  * 上流用の支払いの署名を返す購入（credential handover）の core（設計 `docs/credential-handover-design.md` §4〜§8）。
  *
- * このファイルが今持つのは**注文の作成と検索**（§4・§4.1・§4.2・§4.3。タスク T-6a）と、**購入の受信レグ**（§5.1・§5.3・§5.5。タスク T-6b:
- * 最初の credential から `source_settled` まで、再送・再開）:
+ * 持つもの: **注文の作成と検索**（§4・§4.1・§4.2・§4.3）、**購入の受信レグ**（§5.1・§5.3・§5.5: 最初の credential から `source_settled` まで、再送・再開）、
+ * **発行**（§5.4・§6.4: release、読み直し 2 回目、発行の予約、署名、保管 → 記録、complete の報告）、**再起動の照合・期限の削除・取り直し**（§6.2・§6.3・§7・§8）:
  *
  * - 検索から記録までを注文の鍵（`"handover-order\0" + orderDigest`）で直列化する。同じ値への同時の最初の要求が作る注文は 1 つ
  * - 注文は journal（昇格した注文。永続）→ 控え（未払いの注文。期限まで）の順に引く。あれば offer を再び見せない
  * - 門（quote の受付）は I/O の前。上流の読み取りは宛先ホストの枠の中
  * - 未払いの注文は journal に書かない。控えに、昇格のときの `created` 行そのもの（`handoverCreatedPatch`）を置く
  *
- * 発行（§5.4・§6.4。T-6c）・再起動の照合と取り直し（§8。T-6d）は、印を付けた場所に足す。
+ * - 発行の予約（`handover_issuance_reserved`）の後の失敗は全て `unknown`（再署名・再 settle をしない）
+ * - 署名の値があるのは、発行側のメモリ・保管のファイル・`issued` の結果だけ（journal には sha256 と大きさだけ）
  *
  * **注文の値**は `orderDigestOf` に渡すだけで、変数にも記録にも残さない。
  */
@@ -18,8 +19,9 @@ import { createHash, randomBytes as cryptoRandomBytes, timingSafeEqual } from "n
 
 import { handoverAuthoritativeTermsOf, handoverProfileOf, type BudgetLimits, type DynamicProfile, type HandoverProfile } from "../config.js";
 import { parseUpstreamUrl } from "../net/upstream-url.js";
-import { InboundOfferError, OFFER_REFUSAL_DETAILS, type InboundOffer, type InboundVerifyResult, type OfferRefusalDetail, type PaymentCredential } from "../ports/inbound.js";
+import { COMPLETE_TRANSIENT_REASONS, COMPLETE_UNREPORTED_REASONS, InboundOfferError, OFFER_REFUSAL_DETAILS, type InboundOffer, type InboundVerifyResult, type OfferRefusalDetail, type PaymentCredential } from "../ports/inbound.js";
 import type { DestinationOffer } from "../ports/outbound.js";
+import type { IssuedCredential, PrivateDiscovery } from "../ports/private-outbound.js";
 import { HANDOVER_BUDGET_RESERVED_EVENT, type Budget, type DynamicReservation } from "./budget.js";
 import { priceOf } from "./dynamic.js";
 import type { GateLease, GateRejection } from "./dynamic-gate.js";
@@ -29,6 +31,7 @@ import type {
   HandoverDescription,
   HandoverDisclosure,
   HandoverInbound,
+  HandoverIssuedResult,
   HandoverNotAcceptedReason,
   HandoverOpenInput,
   HandoverOpenResult,
@@ -43,7 +46,9 @@ import type {
   HandoverRetrieveResult,
   HandoverStateResult,
   HandoverStopPoint,
+  HandoverUnavailable,
 } from "./handover-types.js";
+import { HANDOVER_MAX_HEADER_VALUE_BYTES } from "./handover-vault.js";
 import { fingerprintOf, handoverProjectionOf, stableJson, toPublicStatus, type Intent, type IntentHandover } from "./intent.js";
 import { standardCredentialDigest } from "./orchestrator.js";
 import { LedgerDuplicateError, LedgerLifetimeError, LedgerRecordTooLargeError, MAX_QUOTE_LIFETIME_MS, type LedgerQuote } from "./quote-ledger.js";
@@ -156,7 +161,13 @@ export function handoverBudgetCheck(limits: BudgetLimits, budget: Pick<Budget, "
   return undefined;
 }
 
-/** 後のタスクで足す口（T-6b・T-6d）を呼んだ。 */
+/** 発行する署名のヘッダ（設計 §5.4 の 7）: 名前は固定、値は 1..=3072 B の VCHAR。 */
+const ISSUED_HEADER_NAME = "PAYMENT-SIGNATURE";
+const ISSUED_HEADER_VALUE = /^[\x21-\x7e]+$/;
+/** `setTimeout` の上限（これより先の期限は、鳴ったときに測り直す）。 */
+const MAX_TIMER_MS = 2_147_483_647;
+
+/** 実装前の口を呼んだ（今は使わない。型の互換のために残す）。 */
 export class HandoverNotImplementedError extends Error {
   readonly code = "handover_not_implemented";
 
@@ -284,6 +295,32 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     await deps.hooksForTest?.stop?.(point, paymentId);
   }
 
+  /** 保管の値（設計 §6.3）。発行の記録の sha256・名前・期限と一致したときだけ返す。 */
+  function readStored(intent: Intent): { readonly headerName: string; readonly headerValue: string; readonly expiresAtMs: number } | undefined {
+    const issuance = intent.handover?.issuance;
+    if (issuance === undefined) return undefined;
+    try {
+      const got = vault.get(intent.paymentId, issuance.headerSha256);
+      if (!got.ok || got.credential.headerName !== issuance.headerName || got.credential.expiresAtMs !== issuance.expiresAtMs) return undefined;
+      return got.credential;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** 設計 §7 の 1 行目（署名の値が載る唯一の結果）。 */
+  function issuedResultOf(intent: Intent, headerName: string, headerValue: string, expiresAtMs: number): HandoverIssuedResult {
+    return {
+      kind: "issued",
+      paymentId: intent.paymentId,
+      upstream: { url: intent.handover?.url ?? "", method: "GET" },
+      header: { name: headerName, value: headerValue },
+      expiresAt: expiresAtMs,
+      view: handoverViewOf(intent, now()),
+      disclosures: handoverDisclosuresOf(intent.handover?.pay ?? "usdc"),
+    };
+  }
+
   /**
    * 昇格した注文の状態（設計 §7 の表。`open`・`retrieve`・購入の再送が同じ関数を通る）。
    */
@@ -294,9 +331,11 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     switch (intent.status) {
       case "credential_issued":
         if (view.handover === undefined || view.handover.artifact !== "stored") return { kind: "handover_credential_expired", view };
-        // T-6d: 取り直し（設計 §6.3・§7）。ここで保管を読み、sha256 が記録と一致すれば `issued`（署名の値を載せる唯一の結果）を返す。
-        // それまでは保管を読まず、fail closed（再署名はしない）。
-        return { kind: "handover_credential_unavailable", view };
+        // 取り直し（設計 §6.3・§7）: 保管を読み、sha256 が記録と一致したときだけ値を返す。無い・壊れている → 固定の応答（再署名しない）。
+        {
+          const stored = readStored(intent);
+          return stored === undefined ? { kind: "handover_credential_unavailable", view } : issuedResultOf(intent, stored.headerName, stored.headerValue, stored.expiresAtMs);
+        }
       case "created":
         // 結び付きの無い `created`（昇格の直後に止まった）は開いた注文（設計 §5.5）。結び付きがあれば進行中。
         return intent.boundCredential === undefined ? { kind: "order_open" } : { kind: "payment_unresolved", view, disclosures };
@@ -370,7 +409,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
   /** 新しい注文を作る（設計 §4 の 3〜8）。**注文の鍵の中で、その値に注文が無いことを確かめた後に呼ぶ。** */
   async function createOrder(input: HandoverOpenInput, orderDigest: string): Promise<HandoverOpenResult> {
     const refuse = (refusal: HandoverOrderRefusal): HandoverOrderRefusal => refusal;
-    // T-6d: 受付は再起動の照合（`reconcile`）が済むまで開かない（設計 §8）。照合の最後が保管の数え直しなので、その印で見る。
+    // 受付は再起動の照合（`reconcile`）が済むまで開かない（設計 §8）。保管の数え直しが済んだ印で見る。
     if (!vault.snapshot().reconciled) return refuse({ kind: "handover_unavailable", reason: "not_reconciled" });
     const profile = handoverProfileOf(handover, input.pay);
     if (profile === undefined) return refuse({ kind: "unknown_pay" });
@@ -549,7 +588,12 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     if (orderDigest === undefined) return { kind: "invalid_order" };
     return withOrder(orderDigest, async () => {
       if (closed) return { kind: "handover_unavailable", reason: "closed" };
-      const found = lookup(input.principalId, orderDigest);
+      let found = lookup(input.principalId, orderDigest);
+      if (found.kind === "promoted") {
+        const unavailable = await settleIssued(found.intent);
+        if (unavailable !== undefined) return unavailable;
+        found = lookup(input.principalId, orderDigest);
+      }
       if (found.kind !== "none") return stateOfExisting(found, input.pay, input.url);
       return createOrder(input, orderDigest);
     });
@@ -561,7 +605,12 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     if (orderDigest === undefined) return { kind: "invalid_order" };
     return withOrder(orderDigest, async () => {
       if (closed) return { kind: "handover_unavailable", reason: "closed" };
-      const found = lookup(input.principalId, orderDigest);
+      let found = lookup(input.principalId, orderDigest);
+      if (found.kind === "promoted") {
+        const unavailable = await settleIssued(found.intent);
+        if (unavailable !== undefined) return unavailable;
+        found = lookup(input.principalId, orderDigest);
+      }
       return found.kind === "none" ? { kind: "not_found" } : stateOfExisting(found, input.pay, input.url);
     });
   }
@@ -656,13 +705,335 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
 
   /**
    * 発行（設計 §5.4・§6.4）。`source_settled` の後、同じ注文の鍵の中で呼ばれる。
-   * `stored` = 署名を保管した（保管の枠を持ち続ける）。`false` なら呼び出し側が枠を返す。
+   * `stored` = 署名を保管した（保管の枠を持ち続ける。発行の記録が不明で保管を残す場合を含む）。`false` なら呼び出し側が枠を返す。
    */
-  async function issue(paymentId: string): Promise<{ readonly result: HandoverPurchaseResult; readonly stored: boolean }> {
+  async function issue(paymentId: string, recorded: IntentHandover, profile: HandoverProfile, inbound: HandoverInbound): Promise<{ readonly result: HandoverPurchaseResult; readonly stored: boolean }> {
     deps.hooksForTest?.issueEntered?.(paymentId);
-    // T-6c: ここに発行（release、読み直し 2 回目、`issueBy`、発行の予約、署名、保管 → 記録）を足す。
-    // それまでは何も書かない（終端の行も書かない）: 状態は `source_settled` のままで、応答は「払ったが署名は無い」。
-    return { result: stateNow(paymentId), stored: false };
+    const done = (): { readonly result: HandoverPurchaseResult; readonly stored: boolean } => ({ result: stateNow(paymentId), stored: false });
+    const settledIntent = store.byPaymentId(paymentId);
+    if (settledIntent === undefined || settledIntent.handover === undefined || settledIntent.status !== "source_settled") return done();
+    /** 発行の予約の前の失敗: 未発行が耐久に確定する（受信は成立済み）。zUSDC は complete に `failed` を報告する。 */
+    const undelivered = async (reason: string): Promise<{ readonly result: HandoverPurchaseResult; readonly stored: boolean }> => {
+      await journalAppend(paymentId, "paid_undelivered", { outcome: "not_sent", reason });
+      await reportComplete(paymentId);
+      return done();
+    };
+    /**
+     * 発行の予約から先の失敗は全て `unknown`（再署名・再 settle をしない。complete は報告しない）。
+     * 行が書けなければ、耐久だとは言わずに同じ内容の応答だけを返す（帰結は再起動の後、残った行で決まる）。
+     */
+    const unknown = async (reason: string, issuance: "none" | "reserved" = "reserved", stored = false): Promise<{ readonly result: HandoverPurchaseResult; readonly stored: boolean }> => {
+      try {
+        await store.append(paymentId, "unknown", { outcome: "unknown", reason });
+      } catch {
+        note?.(`handover journal write failed after the issuance step (paymentId=${paymentId}); the purchase stops here`);
+        return { result: unrecordedUnknown(paymentId, reason, issuance), stored };
+      }
+      return { result: stateNow(paymentId), stored };
+    };
+
+    // 1. zUSDC だけ: facilitator の release（今の `deliver()` の先頭と同じ呼び出し・同じ行）。`released` でなければ未発行。
+    if (profile.sourceRail === "subetha-exact" && settledIntent.source.release === undefined) {
+      let released: unknown;
+      try {
+        released =
+          typeof inbound.rail.release === "function"
+            ? await inbound.rail.release(settledIntent.source.offer, {
+                routeId: settledIntent.routeId,
+                deadlineMs: settledIntent.approvalDeadlineMs,
+                ...(settledIntent.source.txRef === undefined ? {} : { sourceTxRef: settledIntent.source.txRef }),
+              })
+            : { outcome: "unknown", reason: "source_release_unknown" };
+      } catch {
+        released = { outcome: "unknown", reason: "source_release_unknown" };
+      }
+      const releaseOutcome = isRecord(released) ? released["outcome"] : undefined;
+      const deliveryKey = isRecord(released) ? released["deliveryKey"] : undefined;
+      const releaseTxRef = isRecord(released) ? released["txRef"] : undefined;
+      const releaseEventId = isRecord(released) ? released["eventId"] : undefined;
+      if (
+        releaseOutcome === "released" &&
+        typeof deliveryKey === "string" && deliveryKey !== "" &&
+        typeof releaseTxRef === "string" && releaseTxRef === settledIntent.source.txRef &&
+        typeof releaseEventId === "string" && releaseEventId !== ""
+      ) {
+        await journalAppend(paymentId, "source_released", { deliveryKey, txRef: releaseTxRef, eventId: releaseEventId });
+      } else {
+        return undelivered(releaseOutcome === "refused" ? "source_release_refused" : "source_release_unknown");
+      }
+    }
+    await stop("issue_after_release", paymentId);
+
+    // 2. 上流の読み直し（2 回目）: 宛先ホストの枠 → `discover` → 保存した上流の offer と完全一致、`issueBy` の内、設定の指紋。
+    const parsed = parseUpstreamUrl(recorded.url, { denyHosts });
+    if (!parsed.ok) return undelivered("offer_unavailable");
+    const host = gate.admitHost(parsed.host);
+    if (!host.ok) {
+      note?.(`handover upstream re-read before issuance was not admitted by the destination gate (paymentId=${paymentId})`);
+      return undelivered("offer_unavailable");
+    }
+    const target = { url: parsed.url, method: "GET" } as const;
+    const discovered = await withLease(host.lease, async (): Promise<PrivateDiscovery | undefined> => {
+      try {
+        const found = await outbound.discover(profile.profileId, target);
+        return isRecord(found) && Array.isArray(found.offers) ? found : undefined;
+      } catch {
+        return undefined;
+      }
+    });
+    if (discovered === undefined) return undelivered("offer_unavailable");
+    const approved = stableJson(recorded.upstreamOffer);
+    if (!discovered.offers.some((candidate) => stableJson(candidate) === approved)) return undelivered("offer_changed");
+    if (!(recorded.issueBy > 0) || now() >= recorded.issueBy) return undelivered("approval_expired");
+    if (currentProfileOf(recorded) === undefined) return undelivered("quote_changed");
+    await stop("issue_after_reread", paymentId);
+
+    // 3. 受信支払いの識別子（秘匿購入と同じ形・同じ欄。集合は入口をまたいで共有する）。イベントの識別子が無ければ発行しない。
+    const source = store.byPaymentId(paymentId)?.source;
+    const txRef = source?.txRef;
+    const eventId = source?.eventId;
+    if (source === undefined || typeof txRef !== "string" || txRef === "" || typeof eventId !== "string" || eventId === "") return undelivered("handover_inbound_identity_missing");
+    const inboundIdentity = `${profile.sourceRail}|${source.network}|${txRef}|${eventId}`;
+
+    // 4. 発行の予約（注文ごと + 受信支払いごと。行を fsync してから署名へ）。ここから先の失敗は全て `unknown`。
+    const reserved = await store.reserveHandoverIssuance(paymentId, recorded.orderDigest, inboundIdentity);
+    if (reserved === "collision") return unknown("handover_issuance_duplicate", "none");
+    if (reserved !== "reserved") return unknown("handover_issuance_unknown");
+    await stop("issue_after_reservation", paymentId);
+
+    // 5. 署名の直前にもう一度、期限と指紋（1〜4 の待ちの後）。外れたら署名しない（予約は消費済み）。
+    if (now() >= recorded.issueBy || currentProfileOf(recorded) === undefined) return unknown("handover_issue_deadline");
+
+    // 6. 署名（送らない。transport に触れない）。
+    let issued: IssuedCredential;
+    try {
+      const outcome = await outbound.issueCredential({ profileId: profile.profileId, offer: recorded.upstreamOffer, target, challenge: discovered.challenge, deadlineMs: recorded.issueBy });
+      if (!isRecord(outcome) || outcome.ok !== true || !isRecord(outcome.issued)) return unknown("handover_issue_failed");
+      issued = outcome.issued;
+    } catch {
+      return unknown("handover_issue_failed");
+    }
+    await stop("issue_after_sign", paymentId);
+
+    // 7. ヘッダの検査と寿命。外れたら値を捨てる（保管にも応答にも出さない）。
+    if (
+      issued.name !== ISSUED_HEADER_NAME ||
+      typeof issued.value !== "string" ||
+      issued.value.length > HANDOVER_MAX_HEADER_VALUE_BYTES ||
+      !ISSUED_HEADER_VALUE.test(issued.value) ||
+      !Number.isSafeInteger(issued.expiresAtMs) ||
+      issued.expiresAtMs <= 0
+    ) {
+      return unknown("handover_header_invalid");
+    }
+    if (issued.expiresAtMs - now() < handover.minCredentialLifetimeMs) return unknown("handover_credential_lifetime");
+
+    // 8. 保管 → 記録の順（設計 §6.4）。保管に書けなければ値を捨てる（何も残さない）。
+    let put: { readonly headerSha256: string; readonly storedBytes: number };
+    try {
+      put = vault.put(paymentId, { headerName: issued.name, headerValue: issued.value, expiresAtMs: issued.expiresAtMs });
+    } catch {
+      return unknown("handover_store_failed");
+    }
+    await stop("issue_after_vault_put", paymentId);
+    let written: "recorded" | "unavailable" | "uncertain";
+    try {
+      written = await store.recordHandoverIssued(paymentId, { headerName: issued.name, headerSha256: put.headerSha256, expiresAtMs: issued.expiresAtMs, storedBytes: put.storedBytes });
+    } catch {
+      written = "uncertain";
+    }
+    if (written === "uncertain") {
+      // 行が disk に届いたかは分からない: **保管のファイルを消さない**。署名を返さず、実行を閉じる（帰結は再起動の照合が、残った行とファイルの組で決める）。
+      note?.(`handover issued row could not be confirmed (paymentId=${paymentId}); the stored credential is kept for the restart reconciliation`);
+      return { result: unrecordedUnknown(paymentId, "handover_issue_record_unknown", "reserved"), stored: true };
+    }
+    if (written !== "recorded") {
+      // 1 バイトも書いていない（前提が外れた）: 値を捨て、保管からも消す。
+      let kept = false;
+      try {
+        vault.remove(paymentId);
+      } catch {
+        kept = true;
+        note?.(`handover stored credential could not be removed (paymentId=${paymentId}); the restart reconciliation removes it`);
+      }
+      return unknown("handover_store_failed", "reserved", kept);
+    }
+    await stop("issue_after_recorded", paymentId);
+    scheduleExpiry(paymentId, issued.expiresAtMs);
+
+    // 9. zUSDC だけ: complete の報告（`delivered`）。応答は発行側のメモリの値から組む。
+    await reportComplete(paymentId);
+    const issuedIntent = store.byPaymentId(paymentId);
+    if (issuedIntent === undefined || issuedIntent.status !== "credential_issued") return { result: stateNow(paymentId), stored: true };
+    return { result: issuedResultOf(issuedIntent, issued.name, issued.value, issued.expiresAtMs), stored: true };
+  }
+
+  /** 行に書けなかった `unknown` の応答（耐久ではない。発行の予約は消費済みとして示す）。 */
+  function unrecordedUnknown(paymentId: string, reason: string, issuance: "none" | "reserved"): HandoverPurchaseResult {
+    const intent = store.byPaymentId(paymentId);
+    if (intent === undefined) return { kind: "handover_unavailable", reason: "journal_unavailable" };
+    const view = handoverViewOf(intent, now());
+    return {
+      kind: "paid_no_credential",
+      view: { ...view, status: "unknown", terminalReason: reason, legs: { source: view.legs.source, issuance: view.legs.issuance === "none" ? issuance : view.legs.issuance } },
+      disclosures: handoverDisclosuresOf(intent.handover?.pay ?? "usdc"),
+    };
+  }
+
+  /**
+   * zUSDC の complete の報告（設計 §5.6。今の `reportComplete` と同じ分け方）: `credential_issued` → `delivered`、未発行の終端 → `failed`、`unknown`・進行中 → 送らない。
+   * 値を返さず、例外も出さない。届かなければ行 `source_complete_unreported` を残す（起動時の掃き出しが再試行する）。**注文の鍵の中で呼ぶこと。**
+   */
+  async function reportComplete(paymentId: string): Promise<void> {
+    const intent = store.byPaymentId(paymentId);
+    const release = intent?.source.release;
+    if (intent === undefined || release === undefined || release.completed !== undefined) return;
+    if (intent.handover === undefined && intent.handoverInvalid !== true) return;
+    if (release.unreported !== undefined && !(COMPLETE_TRANSIENT_REASONS as ReadonlySet<string>).has(release.unreported.reason)) return;
+    const outcome: "delivered" | "failed" | undefined = intent.status === "credential_issued" ? "delivered" : intent.status === "paid_undelivered" ? "failed" : undefined;
+    if (outcome === undefined) return;
+    const rail = deps.inbound[intent.handover?.profileId ?? intent.routeId]?.rail;
+    if (rail === undefined || typeof rail.complete !== "function") return;
+    try {
+      let result: unknown;
+      try {
+        result = await rail.complete(intent.source.offer, release.deliveryKey, outcome, { routeId: intent.routeId });
+      } catch {
+        result = { outcome: "unreported", reason: "unavailable" };
+      }
+      const resultOutcome = isRecord(result) ? result["outcome"] : undefined;
+      if (resultOutcome === "none") return;
+      if (resultOutcome === "completed") {
+        await store.append(paymentId, "source_completed", { outcome });
+        return;
+      }
+      const reasonRaw = isRecord(result) && resultOutcome === "unreported" ? result["reason"] : undefined;
+      const reason = typeof reasonRaw === "string" && COMPLETE_UNREPORTED_REASONS.has(reasonRaw) ? reasonRaw : "unavailable";
+      await store.append(paymentId, "source_complete_unreported", { outcome, reason });
+    } catch {
+      note?.(`handover complete report could not be journaled (paymentId=${paymentId})`);
+    }
+  }
+
+  /* ──────────────────────────────────────────────────────────────────────────────
+   * 期限の削除（設計 §6.2）・再起動の照合（§8）
+   * ────────────────────────────────────────────────────────────────────────────── */
+
+  const timers = new Map<string, ReturnType<typeof setTimeout>>();
+  let sweeping: Promise<void> = Promise.resolve();
+
+  /**
+   * 期限を過ぎた保管を消す: **ファイルを削除してから**行 `handover_credential_expired`（状態は変えない）。消せなければ行を書かない。**注文の鍵の中で呼ぶこと。**
+   * 行だけが無い場合（削除の後・行の前に止まった）も、もう一度呼べば行が付く。
+   */
+  async function expireStored(paymentId: string): Promise<void> {
+    const recorded = store.byPaymentId(paymentId)?.handover;
+    const issuance = recorded?.issuance;
+    if (recorded === undefined || issuance === undefined) return;
+    if (recorded.expired !== true && now() < issuance.expiresAtMs) return;
+    try {
+      vault.remove(paymentId);
+    } catch {
+      note?.(`handover stored credential could not be removed at expiry (paymentId=${paymentId})`);
+      return;
+    }
+    if (recorded.expired === true) return;
+    try {
+      await store.recordHandoverCredentialExpired(paymentId);
+    } catch {
+      note?.(`handover expiry row could not be journaled (paymentId=${paymentId})`);
+    }
+  }
+
+  /** 期限の timer（プロセスを引き止めない）。鳴ったときに時計を測り直し、まだなら掛け直す。 */
+  function scheduleExpiry(paymentId: string, expiresAtMs: number): void {
+    const existing = timers.get(paymentId);
+    if (existing !== undefined) clearTimeout(existing);
+    timers.delete(paymentId);
+    if (closed) return;
+    const timer = setTimeout(
+      () => {
+        timers.delete(paymentId);
+        if (closed) return;
+        const recorded = store.byPaymentId(paymentId)?.handover;
+        if (recorded?.issuance === undefined || recorded.expired === true) return;
+        if (now() < recorded.issuance.expiresAtMs) {
+          scheduleExpiry(paymentId, recorded.issuance.expiresAtMs);
+          return;
+        }
+        void withOrder(recorded.orderDigest, () => (closed ? Promise.resolve() : expireStored(paymentId))).catch(() => undefined);
+      },
+      Math.min(Math.max(expiresAtMs - now(), 0), MAX_TIMER_MS),
+    );
+    timer.unref?.();
+    timers.set(paymentId, timer);
+  }
+
+  /**
+   * 発行済みの注文の状態を返す前の段: 照合の前は保管を読まない（503）。期限を過ぎていれば先に削除 → 行。**注文の鍵の中で呼ぶこと。**
+   */
+  async function settleIssued(intent: Intent): Promise<HandoverUnavailable | undefined> {
+    const issuance = intent.handover?.issuance;
+    if (intent.status !== "credential_issued" || issuance === undefined) return undefined;
+    if (!vault.snapshot().reconciled) return { kind: "handover_unavailable", reason: "not_reconciled" };
+    if (intent.handover?.expired !== true && now() >= issuance.expiresAtMs) await expireStored(intent.paymentId);
+    return undefined;
+  }
+
+  /**
+   * 再起動の照合（設計 §8 の表）: store が再生した行から導いた状態 × 保管のファイル。再 settle・再署名はしない。
+   * 残すのは「発行の記録があり、期限の行が無く、期限内で、sha256 が一致するファイル」だけ。ほかのファイル（一時ファイル・購入の無いファイル・
+   * 予約だけで記録の無い注文・未発行の終端・期限切れ・不一致）は全て消す。消せなければ投げ、受付は開かない。
+   */
+  async function reconcile(): Promise<void> {
+    if (closed) return;
+    const files = new Set(vault.scan().map((file) => file.paymentId));
+    const nowMs = now();
+    const keep = new Map<string, number>();
+    const expired: string[] = [];
+    for (const state of store.handoverIntents()) {
+      if (!state.issued || state.expiresAtMs === undefined) continue;
+      if (state.expiredRow || nowMs >= state.expiresAtMs) {
+        if (!state.expiredRow) expired.push(state.paymentId);
+        continue;
+      }
+      const intent = store.byPaymentId(state.paymentId);
+      // 無い・不一致のファイルは残さない（状態は `credential_issued` のまま。取り出しは 409）。
+      if (files.has(state.paymentId) && intent !== undefined && readStored(intent) !== undefined) keep.set(state.paymentId, state.expiresAtMs);
+    }
+    // 残さないファイルを消し、残したファイルから件数とバイト数を数え直す。ここで保管が開き、受付（`open`・`purchase`）が開く。
+    vault.recount(keep.keys());
+    // 期限の行は、ファイルが消えた後に書く（設計 §6.2）。
+    for (const paymentId of expired) {
+      try {
+        await store.recordHandoverCredentialExpired(paymentId);
+      } catch {
+        note?.(`handover expiry row could not be journaled (paymentId=${paymentId})`);
+      }
+    }
+    for (const [paymentId, expiresAtMs] of keep) scheduleExpiry(paymentId, expiresAtMs);
+
+    // zUSDC の complete の未報告の掃き出し（起動時に 1 回だけ snapshot する。背後で進み、`close` が待つ）。
+    const candidates = store.all().filter((intent) => {
+      if (intent.handover === undefined && intent.handoverInvalid !== true) return false;
+      const release = intent.source.release;
+      if (release === undefined || release.completed !== undefined) return false;
+      if (release.unreported !== undefined && !(COMPLETE_TRANSIENT_REASONS as ReadonlySet<string>).has(release.unreported.reason)) return false;
+      return intent.status === "credential_issued" || intent.status === "paid_undelivered";
+    });
+    const previous = sweeping;
+    sweeping = (async (): Promise<void> => {
+      await previous;
+      for (const candidate of candidates) {
+        if (closed) return;
+        try {
+          const report = (): Promise<void> => (closed ? Promise.resolve() : reportComplete(candidate.paymentId));
+          await (candidate.handover === undefined ? withKey(`handover-payment\u0000${candidate.paymentId}`, report) : withOrder(candidate.handover.orderDigest, report));
+        } catch {
+          note?.(`handover startup complete sweep failed (paymentId=${candidate.paymentId})`);
+        }
+      }
+    })();
   }
 
   /**
@@ -745,6 +1116,13 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
       return done();
     };
 
+    // 期限（設計 §5.1 の 10）は予算の予約の前にも見る: verify の間に切れた試行に予算を使わない。
+    const pastSettleDeadline = (): boolean => {
+      const at = now();
+      return at >= recorded.acceptBy || at >= offer.extra.expiresAt * 1000;
+    };
+    if (pastSettleDeadline()) return stoppedBeforeSettle("approval_expired");
+
     // 9. 予算の予約: 検査 → 行 `handover_budget_reserved` → 加算を同じ mutex の中で。資金の無い署名は verify で落ちるので、ここへ来ない。
     let reserved;
     try {
@@ -763,8 +1141,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     await stop("purchase_after_budget", paymentId);
 
     // 10. 期限（settle を呼ぶ直前）→ settle → `source_settled`。予約は戻さない（通算で回復しない）。
-    const settleAtMs = now();
-    if (settleAtMs >= recorded.acceptBy || settleAtMs >= offer.extra.expiresAt * 1000) return stoppedBeforeSettle("approval_expired");
+    if (pastSettleDeadline()) return stoppedBeforeSettle("approval_expired");
     let settled: unknown;
     try {
       settled = await inbound.rail.settle(offer, credential, { routeId: intent.routeId });
@@ -791,7 +1168,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
         return done();
       }
       await stop("purchase_after_settle", paymentId);
-      return issue(paymentId);
+      return issue(paymentId, recorded, profile, inbound);
     }
     // `unknown`・契約に無い outcome・証跡の無い `settled` は一律 `unknown`。
     await journalAppend(paymentId, "unknown", { outcome: "none", reason: "source_settle_unknown", ...precisePatch });
@@ -928,9 +1305,14 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     // 注文の鍵（注文の作成と同じ鍵）の中で、記録を読み直して判断する（鍵の前の写しで判断しない）。
     return withOrder(orderDigest, async (): Promise<HandoverPurchaseResult> => {
       if (closed) return { kind: "handover_unavailable", reason: "closed" };
-      // T-6d: 受付は再起動の照合が済むまで開かない（設計 §8）。
+      // 受付は再起動の照合が済むまで開かない（設計 §8）。
       if (!vault.snapshot().reconciled) return { kind: "handover_unavailable", reason: "not_reconciled" };
-      const found = lookup(input.principalId, orderDigest);
+      let found = lookup(input.principalId, orderDigest);
+      if (found.kind === "promoted") {
+        // 発行済みで期限を過ぎていれば、状態を返す前に保管を消す（§6.2）。
+        await settleIssued(found.intent);
+        found = lookup(input.principalId, orderDigest);
+      }
       if (found.kind === "none") return { kind: "not_found" };
       if (found.kind === "ambiguous") return stateOfExisting(found, input.pay, input.url);
       // 1. 購入の lease。取れなければ何も書かない。要求の終わりに必ず返す（成功でも失敗でも。保管の枠とは別）。
@@ -975,13 +1357,14 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     retrieve,
     ownsPayment,
     purchase,
-    // T-6d: 再起動の照合（設計 §8）。済んだ印は保管の数え直し（`vault.recount`）で、`createOrder` はそれを見て受付を開く。
-    async reconcile(): Promise<void> {
-      throw new HandoverNotImplementedError("T-6d");
-    },
+    // 再起動の照合（設計 §8）。済んだ印は保管の数え直し（`vault.recount`）で、`createOrder`・`purchase` はそれを見て受付を開く。
+    reconcile,
     async close(): Promise<void> {
       closed = true;
-      // 進行中の注文の作成が終わるのを待つ（新しい要求は `closed` で断る）。
+      for (const timer of timers.values()) clearTimeout(timer);
+      timers.clear();
+      // 進行中の要求・期限の削除・掃き出しが終わるのを待つ（新しい要求は `closed` で断る）。
+      await sweeping;
       await Promise.all([...locks.values()]);
     },
   };
