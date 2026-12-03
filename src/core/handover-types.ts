@@ -1,0 +1,351 @@
+/**
+ * 上流用の支払いの署名を返す購入（credential handover）の core の公開の型（設計 `docs/credential-handover-design.md` §4〜§8）。
+ *
+ * HTTP の口（`src/http/handover-entry.ts`）と core の実装（`handover.ts`）が同じ契約で書けるよう、型だけを分けて置く。
+ *
+ * **注文の値と署名の値**:
+ * - 買い手の注文の値（`order`）は入力の型にだけ現れる。core は受け取った直後に `orderDigest` に直し、以後は digest だけを使う。
+ *   結果の型・控え・journal・診断のどこにも注文の値の置き場は無い。
+ * - 上流用の署名の値（bearer）は、発行済みの結果（`kind: "issued"`）の `header.value` にだけ現れる。
+ */
+
+import type { HandoverConfig } from "../config.js";
+import type { InboundOffer, InboundRail, OfferRefusalDetail } from "../ports/inbound.js";
+import type { PrivateOutboundRail } from "../ports/private-outbound.js";
+import type { DiagnosticsSink } from "../shared/diagnostics.js";
+import type { Budget } from "./budget.js";
+import type { DynamicGate, GateRejection } from "./dynamic-gate.js";
+import type { HandoverVault } from "./handover-vault.js";
+import type { HandoverProjection, PublicStatus } from "./intent.js";
+import type { QuoteLedger } from "./quote-ledger.js";
+import type { IntentStore } from "./store.js";
+
+export type HandoverPay = "usdc" | "zusdc";
+
+/** 上流の要求（この口は GET だけ）。 */
+export interface HandoverUpstream {
+  readonly url: string;
+  readonly method: "GET";
+}
+
+/** 額（base units の 10 進文字列）。`converted + fee = total`。 */
+export interface HandoverPricing {
+  readonly upstreamAmount: string;
+  readonly converted: string;
+  readonly fee: string;
+  readonly total: string;
+}
+
+/** 開示の 1 項（設計 §8、要件 FR-H17）。`id` は固定の語、`text` は固定の文。 */
+export interface HandoverDisclosure {
+  readonly id: string;
+  readonly text: string;
+}
+
+/* ──────────────────────────────────────────────────────────────────────────────
+ * 入力
+ * ────────────────────────────────────────────────────────────────────────────── */
+
+/** 注文を指す入力（URL の 3 つの部分 + principal）。`order` は生の値で、core の外へは出ない。 */
+export interface HandoverOrderInput {
+  readonly principalId: string;
+  /** URL の `{pay}`。 */
+  readonly pay: string;
+  /** URL の `{order}`（小文字 hex 64 字。形の検査は HTTP の口が先に行い、core も同じ検査をする）。 */
+  readonly order: string;
+  /** `{target}` を復号した上流の URL（`parseUpstreamUrl` を通った文字列そのもの）。 */
+  readonly url: string;
+}
+
+/**
+ * 送信元の tag（16 hex。`sourceTagOf`）。門の送信元ごとの上限の鍵と、`subetha-exact` の受信 rail に渡す `requester.sourceTag` の両方に使う。
+ * 無ければ門の鍵は `principalId`、受信 rail には渡さない。
+ */
+export interface HandoverSourceInput {
+  readonly sourceTag?: string;
+}
+
+export interface HandoverOpenInput extends HandoverOrderInput, HandoverSourceInput {}
+
+/** 買い手が出した credential（標準入口の `StandardPresented` と同じ形。値は journal に書かない: digest だけ）。 */
+export interface HandoverPresented {
+  readonly accepted: Readonly<Record<string, unknown>>;
+  readonly authorization: { readonly from: string; readonly to: string; readonly value: string; readonly validAfter: string; readonly validBefore: string; readonly nonce: string };
+  readonly signature: string;
+}
+
+export interface HandoverPurchaseInput extends HandoverOrderInput, HandoverSourceInput {
+  readonly presented: HandoverPresented;
+}
+
+/* ──────────────────────────────────────────────────────────────────────────────
+ * 結果
+ * ────────────────────────────────────────────────────────────────────────────── */
+
+/**
+ * 購入の非秘密の写し（設計 §7 の「射影」）。署名の値・注文の値・その digest を含まない。
+ * `legs` は「どのレグが成立したか」: 受信（`source`）と発行（`issuance`）。
+ */
+export interface HandoverPaymentView {
+  readonly paymentId: string;
+  readonly status: PublicStatus;
+  readonly terminalReason?: string;
+  /** この口の射影。記録が読めない形（`handoverInvalid`）なら欄なし。 */
+  readonly handover?: HandoverProjection;
+  readonly legs: {
+    /** `not_settled` = Router は settle を成立させていない、`unresolved` = 進行中・不明、`settled` = 成立（`txRef` あり）。 */
+    readonly source: "not_settled" | "unresolved" | "settled";
+    /** `none` = 発行の予約なし、`reserved` = 予約は消費済みで発行の記録なし、`issued` = 発行の記録あり。 */
+    readonly issuance: "none" | "reserved" | "issued";
+  };
+  /** 受信の領収（`PAYMENT-RESPONSE` の材料）。受信が成立したときだけ。 */
+  readonly source?: { readonly network: string; readonly txRef: string; readonly payer?: string };
+  /** 「払われたかもしれない」上限（unix 秒。開示）。分かるときだけ。 */
+  readonly mayStillSettleUntil?: number;
+}
+
+/** 設計 §7 の 1 行目: 発行済みで保管が読めた（200）。**署名の値が載る唯一の結果。** */
+export interface HandoverIssuedResult {
+  readonly kind: "issued";
+  readonly paymentId: string;
+  readonly upstream: HandoverUpstream;
+  readonly header: { readonly name: string; readonly value: string };
+  /** 署名の期限（ms、絶対時刻）。 */
+  readonly expiresAt: number;
+  readonly view: HandoverPaymentView;
+  readonly disclosures: readonly HandoverDisclosure[];
+}
+
+/**
+ * 既にある注文の状態（設計 §7 の表）。**どれも 402 ではない**（offer を含まない）。
+ *
+ * | kind | status |
+ * |---|---|
+ * | `issued` | 200 |
+ * | `handover_credential_expired` | 410 |
+ * | `handover_credential_unavailable` | 409 |
+ * | `paid_no_credential` | 409 |
+ * | `payment_unresolved` | 409 |
+ * | `payment_not_completed` | 409 |
+ * | `order_open` | 409 |
+ * | `order_mismatch` | 409 |
+ * | `not_found` | 404 |
+ */
+export type HandoverStateResult =
+  | HandoverIssuedResult
+  | { readonly kind: "handover_credential_expired"; readonly view: HandoverPaymentView }
+  | { readonly kind: "handover_credential_unavailable"; readonly view: HandoverPaymentView }
+  | { readonly kind: "paid_no_credential"; readonly view: HandoverPaymentView; readonly disclosures: readonly HandoverDisclosure[] }
+  | { readonly kind: "payment_unresolved"; readonly view: HandoverPaymentView; readonly disclosures: readonly HandoverDisclosure[] }
+  | { readonly kind: "payment_not_completed"; readonly view: HandoverPaymentView; readonly reason?: string; readonly disclosures: readonly HandoverDisclosure[] }
+  /** 注文は未払いのまま（402 を見せた後の、支払いの無い再 GET）。offer は再び見せない。 */
+  | { readonly kind: "order_open" }
+  /** 値は同じで `pay`・上流が違う。 */
+  | { readonly kind: "order_mismatch" }
+  /** 引けない（無い・principal が違う・索引が曖昧）。 */
+  | { readonly kind: "not_found" };
+
+/** 門の拒否（429。I/O 無し）。 */
+export interface HandoverRateLimited {
+  readonly kind: "rate_limited";
+  readonly reason: GateRejection;
+  /** 再試行の目安（ms）。頻度の拒否は次の 1 分の窓まで、同時数の拒否は短い固定値。 */
+  readonly retryAfterMs: number;
+}
+
+/** 容量の拒否（503。402 にしない）。 */
+export interface HandoverCapacity {
+  readonly kind: "handover_capacity";
+  /** `outstanding_orders` = 未払いの注文の控えが満杯、`unsettled_promotions` = 未決済の昇格の 1 日の上限、`vault_full` = 保管の枠。 */
+  readonly reason: "outstanding_orders" | "unsettled_promotions" | "vault_full";
+}
+
+/** この口が今は使えない（503）。 */
+export interface HandoverUnavailable {
+  readonly kind: "handover_unavailable";
+  readonly reason:
+    | "closed"
+    | "not_reconciled"
+    | "ledger_unusable"
+    | "ledger_write_failed"
+    | "ledger_conflict"
+    | "budget_blocked"
+    | "deadline_exceeds_retention"
+    | "inbound_unavailable"
+    | "record_invalid"
+    | "journal_unavailable";
+}
+
+/** 注文の作成の拒否（設計 §4。どれも 402 ではなく、何も記録しない）。 */
+export type HandoverOrderRefusal =
+  /** 注文の値の形が違う（400）。 */
+  | { readonly kind: "invalid_order" }
+  /** 上流の URL が検査を通らない（400）。 */
+  | { readonly kind: "invalid_upstream_url"; readonly reason: string }
+  /** `pay` のプロファイルが無い（404）。 */
+  | { readonly kind: "unknown_pay" }
+  | HandoverRateLimited
+  | HandoverCapacity
+  | HandoverUnavailable
+  /** 上流の読み取りの失敗（502）。`offer_unavailable` = 読めない、`no_matching_offer` = 条件に合う offer が無い（`maxUpstreamAmount` 超過を含む）、`amount_unrepresentable` = 額が表せない。 */
+  | { readonly kind: "upstream_failed"; readonly reason: "offer_unavailable" | "no_matching_offer" | "amount_unrepresentable" }
+  /** 1 件の上限・予算の区分（503。予約はしていない）。 */
+  | { readonly kind: "over_limit"; readonly reason: "bucket_not_allowed" | "per_purchase_limit" | "bucket_limit" | "purchase_count_limit" | "invalid_budget_limit" }
+  /** 受信の offer を作れなかった（503。`order_exists`・`order_window_short` を含む）。 */
+  | { readonly kind: "source_offer_unavailable" | "source_offer_refused"; readonly reason?: OfferRefusalDetail; readonly retryAfterMs?: number }
+  /** 受信 rail が返した offer が要求と違う（503）。 */
+  | { readonly kind: "source_terms_mismatch" }
+  /** 控えの 1 行の上限を超える注文（503）。 */
+  | { readonly kind: "order_too_large" };
+
+/** 注文ができた（402 の材料）。`offer` は買い手が署名する受信の offer の全体（`accepts[0]` はその requirements の 8 項目）。 */
+export interface HandoverOrderCreated {
+  readonly kind: "created";
+  readonly paymentId: string;
+  readonly pay: HandoverPay;
+  readonly profileId: string;
+  /** `402` の `resource.url`（`<canonicalBaseUrl>/x402/v1/handover/{pay}`。注文の値と上流の URL を含まない）。 */
+  readonly resourceUrl: string;
+  readonly offer: InboundOffer;
+  readonly upstream: HandoverUpstream;
+  readonly pricing: HandoverPricing;
+  /** 3 つの絶対の期限（ms）。`acceptBy` = credential を受ける上限、`offerExpiresAt` = 受信の offer の期限（`validBefore` の上限）、`issueBy` = 署名を作ってよい上限。 */
+  readonly deadlines: { readonly acceptBy: number; readonly offerExpiresAt: number; readonly issueBy: number };
+  readonly disclosures: readonly HandoverDisclosure[];
+}
+
+/** `open()`（支払いヘッダの無い GET）の結果: 新しい注文（402）、既にある注文の状態（§7）、作成の拒否。 */
+export type HandoverOpenResult = HandoverOrderCreated | HandoverStateResult | HandoverOrderRefusal;
+
+/** `retrieve()`（既にある注文の値への支払いの無い GET）の結果。注文を作らない。 */
+export type HandoverRetrieveResult = HandoverStateResult | HandoverUnavailable | { readonly kind: "invalid_order" };
+
+/** 手元の検査に落ちた理由（設計 §5.1 の 3。固定の語だけ）。 */
+export type HandoverNotAcceptedReason =
+  | "signature_invalid"
+  | "accepted_mismatch"
+  | "preflight_failed"
+  | "offer_expired"
+  | "offer_mismatch"
+  | "route_binding_mismatch"
+  | "credential_mismatch"
+  | "order_expired"
+  | "quote_changed"
+  | "entry_mismatch"
+  | "order_unreadable";
+
+/**
+ * `purchase()`（`PAYMENT-SIGNATURE` 付きの GET）の結果（設計 §5・§7）。**どれも 402 ではない。**
+ *
+ * - `payment_not_accepted`（409）: 最初の credential が手元の検査に落ちた（結び付けていない）。`presentedValidBefore` は署名が本物のときだけ。
+ * - `credential_conflict`（409）: 別の credential が結び付いている。
+ * - `upstream_failed`（502）は昇格の前に上流が読めなかった場合だけ。昇格の後の不一致は `payment_not_completed`。
+ */
+export type HandoverPurchaseResult =
+  | HandoverStateResult
+  | { readonly kind: "payment_not_accepted"; readonly reason: HandoverNotAcceptedReason; readonly paymentId?: string; readonly presentedValidBefore?: number; readonly disclosures: readonly HandoverDisclosure[] }
+  | { readonly kind: "credential_conflict"; readonly view: HandoverPaymentView }
+  | { readonly kind: "invalid_order" }
+  | HandoverRateLimited
+  | HandoverCapacity
+  | HandoverUnavailable;
+
+/** 説明の応答（設計 §3。注文も offer も作らず、上流へも送らない）。 */
+export interface HandoverDescription {
+  readonly profiles: readonly {
+    readonly pay: HandoverPay;
+    readonly profileId: string;
+    readonly resourceUrl: string;
+    readonly sourceRail: "x402" | "subetha-exact";
+    readonly source: { readonly network: string; readonly asset: string; readonly decimals: number };
+    readonly destination: { readonly scheme: string; readonly network: string; readonly asset: string; readonly decimals: number };
+    readonly maxUpstreamAmount: string;
+    readonly fee: { readonly flat: string; readonly bps: number; readonly min: string };
+    readonly disclosures: readonly HandoverDisclosure[];
+  }[];
+  readonly acceptSeconds: number;
+  readonly issueGraceMs: number;
+  readonly minCredentialLifetimeMs: number;
+}
+
+/* ──────────────────────────────────────────────────────────────────────────────
+ * core
+ * ────────────────────────────────────────────────────────────────────────────── */
+
+export interface HandoverCore {
+  /** 説明の応答（`GET /x402/v1/handover`）。I/O 無し。 */
+  describe(): HandoverDescription;
+  /** 支払いヘッダの無い GET（設計 §4）。値に注文が無ければ作る（402）。あれば状態を返す（402 にしない）。 */
+  open(input: HandoverOpenInput): Promise<HandoverOpenResult>;
+  /** `PAYMENT-SIGNATURE` 付きの GET（設計 §5）。 */
+  purchase(input: HandoverPurchaseInput): Promise<HandoverPurchaseResult>;
+  /** 既にある注文の値の状態（発行済みなら取り直し。設計 §7）。注文を作らない。無ければ `not_found`。 */
+  retrieve(input: HandoverOrderInput): Promise<HandoverRetrieveResult>;
+  /**
+   * `GET /v1/purchases/{paymentId}` の持ち主の照合（設計 §7）: この口の購入で、principal が一致し、`order` の digest が記録と一致するときだけ `true`。
+   * 比較は一定時間。この口の購入でない・記録が読めない・値の形が違う → `false`（呼び出し側は今と同じ 404）。
+   */
+  ownsPayment(paymentId: string, principalId: string, order: unknown): boolean;
+  /** 起動時の照合（設計 §8）。済むまで受付を開かない。 */
+  reconcile(): Promise<void>;
+  close(): Promise<void>;
+}
+
+/** プロファイルごとの受信 rail。`maxTimeoutSeconds` は `sourceRail: "x402"` で必須（注文の受信の期限 = `acceptBy + maxTimeoutSeconds`。設計 §4.2）。 */
+export interface HandoverInbound {
+  readonly rail: InboundRail;
+  readonly maxTimeoutSeconds?: number;
+}
+
+/** **試験専用**の停止点（`stop` が投げると、その点でプロセスが止まったのと同じ: 後の段へ進まない）。 */
+export type HandoverStopPoint =
+  | "order_before_discover"
+  | "order_before_offer"
+  | "order_before_record"
+  | "order_after_record"
+  | "purchase_after_created"
+  | "purchase_after_bound"
+  | "purchase_after_reread"
+  | "purchase_after_source_pending"
+  | "purchase_after_verify"
+  | "purchase_after_budget"
+  | "purchase_after_settle"
+  | "issue_after_release"
+  | "issue_after_reread"
+  | "issue_after_reservation"
+  | "issue_after_sign"
+  | "issue_after_vault_put"
+  | "issue_after_recorded";
+
+export interface HandoverHooksForTest {
+  readonly stop?: (point: HandoverStopPoint, paymentId?: string) => void | Promise<void>;
+}
+
+export interface HandoverCoreDeps {
+  /** 設定の `handover` 節。 */
+  readonly handover: HandoverConfig;
+  /** 公開の base URL（末尾の `/` なし）。`resource.url` の組み立てに使う。 */
+  readonly canonicalBaseUrl: string;
+  readonly store: IntentStore;
+  /** **この口の**予算（`Budget.loadHandover`）。 */
+  readonly budget: Budget;
+  /** **この口の**未払いの注文の控え（`QuoteLedger` の専用の実体。動的の控えと directory を分ける）。 */
+  readonly ledger: QuoteLedger;
+  readonly vault: HandoverVault;
+  /** **この口の**門（`handover.limits` から作った `DynamicGate`）。 */
+  readonly gate: DynamicGate;
+  /** 受信 rail（`profileId` → rail）。 */
+  readonly inbound: Readonly<Record<string, HandoverInbound>>;
+  /** 送信 rail（`createHandoverX402Rail`: `discover`・`issueCredential`・`checkReceipt`）。 */
+  readonly outbound: PrivateOutboundRail;
+  readonly now: () => number;
+  readonly nextPaymentId: () => string;
+  /** 乱数（既定は `node:crypto`）。`gen`（16 bytes）に使う。 */
+  readonly randomBytes?: (size: number) => Uint8Array;
+  /** 上流の宛先にできないホスト名（既定は空）。 */
+  readonly denyHosts?: readonly string[];
+  /** 運用者向けの短い記録（注文の値・署名の値・URL を書かない）。 */
+  readonly note?: ((message: string) => void) | undefined;
+  readonly diagnostics?: DiagnosticsSink;
+  readonly hooksForTest?: HandoverHooksForTest | undefined;
+}

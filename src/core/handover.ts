@@ -1,0 +1,577 @@
+/**
+ * 上流用の支払いの署名を返す購入（credential handover）の core（設計 `docs/credential-handover-design.md` §4〜§8）。
+ *
+ * このファイルが今持つのは**注文の作成と検索**（§4・§4.1・§4.2・§4.3。タスク T-6a）:
+ *
+ * - 検索から記録までを注文の鍵（`"handover-order\0" + orderDigest`）で直列化する。同じ値への同時の最初の要求が作る注文は 1 つ
+ * - 注文は journal（昇格した注文。永続）→ 控え（未払いの注文。期限まで）の順に引く。あれば offer を再び見せない
+ * - 門（quote の受付）は I/O の前。上流の読み取りは宛先ホストの枠の中
+ * - 未払いの注文は journal に書かない。控えに、昇格のときの `created` 行そのもの（`handoverCreatedPatch`）を置く
+ *
+ * 購入（§5。T-6b）・発行（§5.4・§6.4。T-6c）・再起動の照合と取り直し（§8。T-6d）は、印を付けた場所に足す。
+ *
+ * **注文の値**は `orderDigestOf` に渡すだけで、変数にも記録にも残さない。
+ */
+
+import { createHash, randomBytes as cryptoRandomBytes, timingSafeEqual } from "node:crypto";
+
+import { handoverAuthoritativeTermsOf, handoverProfileOf, type BudgetLimits, type DynamicProfile, type HandoverProfile } from "../config.js";
+import { parseUpstreamUrl } from "../net/upstream-url.js";
+import { InboundOfferError, OFFER_REFUSAL_DETAILS, type InboundOffer, type OfferRefusalDetail } from "../ports/inbound.js";
+import type { DestinationOffer } from "../ports/outbound.js";
+import type { Budget, DynamicReservation } from "./budget.js";
+import { priceOf } from "./dynamic.js";
+import type { GateLease, GateRejection } from "./dynamic-gate.js";
+import type {
+  HandoverCore,
+  HandoverCoreDeps,
+  HandoverDescription,
+  HandoverDisclosure,
+  HandoverOpenInput,
+  HandoverOpenResult,
+  HandoverOrderInput,
+  HandoverOrderRefusal,
+  HandoverPay,
+  HandoverPaymentView,
+  HandoverPricing,
+  HandoverPurchaseInput,
+  HandoverPurchaseResult,
+  HandoverRetrieveResult,
+  HandoverStateResult,
+  HandoverStopPoint,
+} from "./handover-types.js";
+import { fingerprintOf, handoverProjectionOf, toPublicStatus, type Intent } from "./intent.js";
+import { LedgerDuplicateError, LedgerLifetimeError, LedgerRecordTooLargeError, MAX_QUOTE_LIFETIME_MS, type LedgerQuote } from "./quote-ledger.js";
+import { handoverBindingOf, handoverCreatedPatch, handoverFieldsOf } from "./store.js";
+
+export type * from "./handover-types.js";
+
+const ORDER_PATTERN = /^[0-9a-f]{64}$/;
+const AMOUNT_PATTERN = /^(0|[1-9][0-9]{0,29})$/;
+const SOURCE_TAG_PATTERN = /^[0-9a-f]{16}$/;
+const ORDER_DIGEST_TAG = "handover-order-v1";
+const HANDOVER_ENTRY = "handover";
+/** 門の頻度の窓（`dynamic-gate.ts` と同じ 1 分）。 */
+const GATE_WINDOW_MS = 60_000;
+/** 同時数の拒否の再試行の目安。 */
+const CONCURRENCY_RETRY_MS = 1_000;
+
+/**
+ * `orderDigest = sha256("handover-order-v1" ‖ principalId ‖ order)`（設計 §3）。小文字 hex 64 字。
+ *
+ * 連結は**長さを前に置く**: `tag 0x00 <principalId の UTF-8 のバイト数（10 進）> 0x00 principalId 0x00 order`。
+ * principal に区切りの文字が入っていても、別の `(principalId, order)` の組が同じ入力にならない。
+ * `order` が小文字 hex 64 字でなければ `undefined`（digest を作らない）。
+ */
+export function handoverOrderDigestOf(principalId: string, order: unknown): string | undefined {
+  if (typeof principalId !== "string" || typeof order !== "string" || !ORDER_PATTERN.test(order)) return undefined;
+  const hash = createHash("sha256");
+  hash.update(ORDER_DIGEST_TAG, "utf8");
+  hash.update("\u0000", "utf8");
+  hash.update(String(Buffer.byteLength(principalId, "utf8")), "utf8");
+  hash.update("\u0000", "utf8");
+  hash.update(principalId, "utf8");
+  hash.update("\u0000", "utf8");
+  hash.update(order, "utf8");
+  return hash.digest("hex");
+}
+
+/** 内部の requestId（設計 §4.1）: `ho:<orderDigest>:<gen>`。`created` 行の `requestId` と、`subetha-exact` の requester の digest の材料。 */
+export function handoverRequestIdOf(orderDigest: string, gen: string): string {
+  return `ho:${orderDigest}:${gen}`;
+}
+
+/**
+ * 控えの中で注文を引く鍵（控えの行の `requestId` の欄）: `ho:<orderDigest>`。`gen` を含めないので、digest だけで引ける
+ * （`QuoteLedger.byRequest(principalId, これ)`）。期限内の同じ鍵の 2 つ目は控えが拒む。
+ */
+export function handoverLedgerKeyOf(orderDigest: string): string {
+  return `ho:${orderDigest}`;
+}
+
+/** 開示の固定の文（設計 §8、要件 FR-H17）。説明の応答・402 の本文・200 の本文に同じ集合を載せる。 */
+export const HANDOVER_DISCLOSURES: readonly HandoverDisclosure[] = Object.freeze([
+  { id: "no_refund", text: "There are no refunds." },
+  { id: "may_pay_without_credential", text: "You may pay and still not receive a credential (for example when the upstream terms change, a deadline passes or the Router stops in between)." },
+  { id: "credential_expires", text: "The credential has an expiry. An expired credential is neither proof that nothing was paid nor a refund." },
+  { id: "binds_recipient_amount_deadline", text: "The credential fixes the recipient, the amount and the deadline. It does not fix the URL." },
+  { id: "issued_once_not_executed_once", text: "The credential is issued once, but that does not mean the upstream runs once: the Router cannot prevent copies of it or its use on another resource of the same recipient." },
+  { id: "router_does_not_see_upstream", text: "The Router does not see the upstream response and does not confirm delivery." },
+  { id: "payer_is_router_key", text: "You connect to the upstream yourself. The payer on the upstream receipt is the Router's sending key." },
+  { id: "order_value_is_secret", text: "Whoever holds the order value in this URL can retrieve the issued credential again. Do not share the URL." },
+].map((entry) => Object.freeze(entry)));
+
+/** USDC のプロファイルだけに足す開示（要件 FR-H4 の「保証しないこと」）。 */
+export const HANDOVER_USDC_DISCLOSURE: HandoverDisclosure = Object.freeze({
+  id: "usdc_not_bound_to_order",
+  text: "With USDC the payment signature is not cryptographically bound to this order: whoever holds it can present it to another USDC order of the same amount whose order value and principal they know.",
+});
+
+export function handoverDisclosuresOf(pay: HandoverPay): readonly HandoverDisclosure[] {
+  return pay === "usdc" ? [...HANDOVER_DISCLOSURES, HANDOVER_USDC_DISCLOSURE] : HANDOVER_DISCLOSURES;
+}
+
+/** `402` の `resource.url`（設計 §3）。注文の値と上流の URL を含まない。 */
+export function handoverResourceUrlOf(canonicalBaseUrl: string, pay: HandoverPay): string {
+  return `${canonicalBaseUrl.replace(/\/+$/, "")}/x402/v1/handover/${pay}`;
+}
+
+/** この口の予算の予約の区分（設計 §5.1 の 9。動的の `reservationOf` と同じ見方: 受信額と上流の元本）。 */
+export function handoverReservationOf(profile: HandoverProfile, pricing: HandoverPricing): DynamicReservation {
+  return {
+    legs: [
+      { network: profile.source.network, asset: profile.source.asset, amount: pricing.total },
+      { network: profile.destination.network, asset: profile.destination.asset, amount: pricing.upstreamAmount },
+    ],
+  };
+}
+
+type BudgetRefusal = "bucket_not_allowed" | "per_purchase_limit" | "bucket_limit" | "purchase_count_limit" | "invalid_budget_limit";
+
+/**
+ * 1 件の上限と予算の区分の検査（設計 §4 の 5）。**検査だけ**で、予約も行の追記もしない（予約は verify の後。§5.1 の 9）。
+ * 見方は `Budget` の昇格の検査と同じ（同じバケットに落ちる区分は合算）。
+ */
+export function handoverBudgetCheck(limits: BudgetLimits, budget: Pick<Budget, "purchases" | "spentOf">, reservation: DynamicReservation): BudgetRefusal | undefined {
+  if (budget.purchases + 1 > limits.maxPurchases) return "purchase_count_limit";
+  const requested = new Map<string, { network: string; asset: string; amount: bigint }>();
+  for (const leg of reservation.legs) {
+    const key = `${leg.network}\u0000${leg.asset}`;
+    const entry = requested.get(key) ?? { network: leg.network, asset: leg.asset, amount: 0n };
+    entry.amount += BigInt(leg.amount);
+    requested.set(key, entry);
+  }
+  for (const entry of requested.values()) {
+    const bucket = limits.buckets.find((candidate) => candidate.network === entry.network && candidate.asset === entry.asset);
+    if (bucket === undefined) return "bucket_not_allowed";
+    if (!AMOUNT_PATTERN.test(bucket.maxPerPurchase) || !AMOUNT_PATTERN.test(bucket.maxTotal)) return "invalid_budget_limit";
+    if (entry.amount > BigInt(bucket.maxPerPurchase)) return "per_purchase_limit";
+    if (BigInt(budget.spentOf(entry.network, entry.asset)) + entry.amount > BigInt(bucket.maxTotal)) return "bucket_limit";
+  }
+  return undefined;
+}
+
+/** 後のタスクで足す口（T-6b・T-6d）を呼んだ。 */
+export class HandoverNotImplementedError extends Error {
+  readonly code = "handover_not_implemented";
+
+  constructor(task: string) {
+    super(`handover core: not implemented in this task (${task})`);
+    this.name = "HandoverNotImplementedError";
+  }
+}
+
+// `priceOf` の引数の型は `DynamicProfile` だが、読むのは `source.decimals`・`destination.decimals`・`fee` だけ（`dynamic.ts`）。
+function pricingViewOf(profile: HandoverProfile): DynamicProfile {
+  return profile as unknown as DynamicProfile;
+}
+
+function retryAfterOf(reason: GateRejection, nowMs: number): number {
+  return reason.startsWith("rate_") ? GATE_WINDOW_MS - (((nowMs % GATE_WINDOW_MS) + GATE_WINDOW_MS) % GATE_WINDOW_MS) : CONCURRENCY_RETRY_MS;
+}
+
+/** 購入の非秘密の写し（設計 §7 の「射影」）。 */
+export function handoverViewOf(intent: Intent, nowMs: number): HandoverPaymentView {
+  const projection = handoverProjectionOf(intent, nowMs);
+  const txRef = intent.source.txRef;
+  const settled = typeof txRef === "string" && txRef !== "";
+  const bound = intent.boundCredential;
+  const sourceLeg: HandoverPaymentView["legs"]["source"] = settled
+    ? "settled"
+    : intent.status === "source_failed" || (intent.status === "created" && bound === undefined)
+      ? "not_settled"
+      : "unresolved";
+  const issuance: HandoverPaymentView["legs"]["issuance"] = projection === undefined ? "none" : projection.artifact !== "none" ? "issued" : projection.issuanceReserved ? "reserved" : "none";
+  const until = intent.source.mayStillSettleUntil ?? bound?.validBefore ?? intent.source.settleWindow;
+  return {
+    paymentId: intent.paymentId,
+    status: toPublicStatus(intent.status),
+    ...(intent.terminalReason === undefined ? {} : { terminalReason: intent.terminalReason }),
+    ...(projection === undefined ? {} : { handover: projection }),
+    legs: { source: sourceLeg, issuance },
+    ...(settled ? { source: { network: intent.source.network, txRef, ...(typeof bound?.payer === "string" ? { payer: bound.payer } : {}) } } : {}),
+    ...(typeof until === "number" && Number.isSafeInteger(until) && until > 0 ? { mayStillSettleUntil: until } : {}),
+  };
+}
+
+export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
+  const { handover, store, budget, ledger, vault, gate, outbound, now, note } = deps;
+  const randomBytes = deps.randomBytes ?? ((size: number): Uint8Array => cryptoRandomBytes(size));
+  const denyHosts = deps.denyHosts ?? [];
+  let closed = false;
+
+  // 構成の検査: プロファイルごとに受信 rail があること。x402 の受信は `maxTimeoutSeconds` が要る（注文の受信の期限。設計 §4.2）。
+  for (const profile of handover.profiles) {
+    const inbound = deps.inbound[profile.profileId];
+    if (inbound === undefined) throw new Error(`handover profile ${profile.profileId} has no inbound rail`);
+    if (profile.sourceRail === "x402" && !(Number.isSafeInteger(inbound.maxTimeoutSeconds) && (inbound.maxTimeoutSeconds as number) > 0)) {
+      throw new Error(`handover profile ${profile.profileId}: the x402 inbound rail needs maxTimeoutSeconds`);
+    }
+  }
+
+  /** キー単位の直列化（`orchestrator.ts` の `withKey` と同じ作り。あちらは closure の中で、外から使えない）。 */
+  const locks = new Map<string, Promise<void>>();
+  function withKey<T>(key: string, run: () => Promise<T>): Promise<T> {
+    const previous = locks.get(key) ?? Promise.resolve();
+    const started = previous.then(run, run);
+    const settled = started.then(
+      () => undefined,
+      () => undefined,
+    );
+    locks.set(key, settled);
+    void settled.then(() => {
+      if (locks.get(key) === settled) {
+        locks.delete(key);
+      }
+    });
+    return started;
+  }
+
+  /** 注文の鍵（設計 §4）。注文の作成・検索・購入（T-6b）が同じ鍵を取る。 */
+  function withOrder<T>(orderDigest: string, run: () => Promise<T>): Promise<T> {
+    return withKey(`handover-order\u0000${orderDigest}`, run);
+  }
+
+  async function withLease<T>(lease: GateLease, run: () => Promise<T>): Promise<T> {
+    try {
+      return await run();
+    } finally {
+      lease.release();
+    }
+  }
+
+  async function stop(point: HandoverStopPoint, paymentId?: string): Promise<void> {
+    await deps.hooksForTest?.stop?.(point, paymentId);
+  }
+
+  /**
+   * 昇格した注文の状態（設計 §7 の表。`open`・`retrieve`・購入の再送が同じ関数を通る）。
+   */
+  function stateOfPromoted(intent: Intent): HandoverStateResult {
+    const nowMs = now();
+    const view = handoverViewOf(intent, nowMs);
+    const disclosures = handoverDisclosuresOf(intent.handover?.pay ?? "usdc");
+    switch (intent.status) {
+      case "credential_issued":
+        if (view.handover === undefined || view.handover.artifact !== "stored") return { kind: "handover_credential_expired", view };
+        // T-6d: 取り直し（設計 §6.3・§7）。ここで保管を読み、sha256 が記録と一致すれば `issued`（署名の値を載せる唯一の結果）を返す。
+        // それまでは保管を読まず、fail closed（再署名はしない）。
+        return { kind: "handover_credential_unavailable", view };
+      case "created":
+        // 結び付きの無い `created`（昇格の直後に止まった）は開いた注文（設計 §5.5）。結び付きがあれば進行中。
+        return intent.boundCredential === undefined ? { kind: "order_open" } : { kind: "payment_unresolved", view, disclosures };
+      case "source_failed":
+        return { kind: "payment_not_completed", view, ...(intent.terminalReason === undefined ? {} : { reason: intent.terminalReason }), disclosures };
+      case "source_settled":
+      case "paid_undelivered":
+        return { kind: "paid_no_credential", view, disclosures };
+      case "unknown":
+        // 受信が成立した後の `unknown`（発行の側が不明）と、受信そのものが不明の `unknown` を分ける。
+        return view.legs.source === "settled" ? { kind: "paid_no_credential", view, disclosures } : { kind: "payment_unresolved", view, disclosures };
+      default:
+        // `source_pending` と、この口では起きない状態。分からないものは「未確定」（fail closed）。
+        return { kind: "payment_unresolved", view, disclosures };
+    }
+  }
+
+  type Lookup =
+    | { readonly kind: "none" }
+    | { readonly kind: "ambiguous" }
+    | { readonly kind: "promoted"; readonly intent: Intent }
+    | { readonly kind: "unpaid"; readonly quote: LedgerQuote };
+
+  /**
+   * `orderDigest` で注文を引く（設計 §4.1）。journal（昇格した注文）を先に見て、無ければ控え（未払いの注文）。**注文の鍵の中で呼ぶこと。**
+   * journal に同じ digest の記録が 2 つあれば曖昧（どちらも引かない）。期限の切れた未払いの注文は控えが落としているので `none`。
+   */
+  function lookup(principalId: string, orderDigest: string): Lookup {
+    const journaled = store.handoverByOrderDigest(orderDigest);
+    if (journaled.kind === "ambiguous") return { kind: "ambiguous" };
+    if (journaled.kind === "found") {
+      const intent = store.byPaymentId(journaled.paymentId);
+      // 索引にあるのに引けない・principal が違う（digest は principal を含むので起きない）→ 曖昧と同じ扱い（fail closed: 新しい注文も作らない）。
+      if (intent === undefined || intent.principalId !== principalId) return { kind: "ambiguous" };
+      return { kind: "promoted", intent };
+    }
+    const quote = ledger.byRequest(principalId, handoverLedgerKeyOf(orderDigest));
+    return quote === undefined ? { kind: "none" } : { kind: "unpaid", quote };
+  }
+
+  /** 既にある注文への、支払いの無い GET の応答（設計 §4 の 2・§4.1・§7）。**offer は返さない。** */
+  function stateOfExisting(found: Exclude<Lookup, { kind: "none" }>, pay: string, url: string): HandoverStateResult {
+    if (found.kind === "ambiguous") {
+      note?.("handover order index is ambiguous for a requested order; answering not_found");
+      return { kind: "not_found" };
+    }
+    if (found.kind === "promoted") {
+      const recorded = found.intent.handover;
+      // 記録が読めない（`handoverInvalid`）注文は `pay`・上流を照合できない。状態だけを返す（射影は付かない）。
+      if (recorded !== undefined && (recorded.pay !== pay || recorded.url !== url)) return { kind: "order_mismatch" };
+      return stateOfPromoted(found.intent);
+    }
+    const recorded = handoverFieldsOf(found.quote.record).handover;
+    // 控えの行が読めない: その値の注文は「ある」が使えない。期限で消えるまで開いたまま（新しい注文を重ねない）。
+    if (recorded === undefined) return { kind: "order_open" };
+    if (recorded.pay !== pay || recorded.url !== url) return { kind: "order_mismatch" };
+    return { kind: "order_open" };
+  }
+
+  function settleWindowOf(inboundRail: HandoverCoreDeps["inbound"][string]["rail"], offer: InboundOffer): number | undefined {
+    if (typeof inboundRail.settleWindowOf !== "function") return undefined;
+    let value: unknown;
+    try {
+      value = inboundRail.settleWindowOf(offer);
+    } catch {
+      return undefined;
+    }
+    return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+  }
+
+  /** 新しい注文を作る（設計 §4 の 3〜8）。**注文の鍵の中で、その値に注文が無いことを確かめた後に呼ぶ。** */
+  async function createOrder(input: HandoverOpenInput, orderDigest: string): Promise<HandoverOpenResult> {
+    const refuse = (refusal: HandoverOrderRefusal): HandoverOrderRefusal => refusal;
+    // T-6d: 受付は再起動の照合（`reconcile`）が済むまで開かない（設計 §8）。照合の最後が保管の数え直しなので、その印で見る。
+    if (!vault.snapshot().reconciled) return refuse({ kind: "handover_unavailable", reason: "not_reconciled" });
+    const profile = handoverProfileOf(handover, input.pay);
+    if (profile === undefined) return refuse({ kind: "unknown_pay" });
+    const parsed = parseUpstreamUrl(input.url, { denyHosts });
+    if (!parsed.ok) return refuse({ kind: "invalid_upstream_url", reason: parsed.reason });
+    // 期限の整合: 未払いの注文は `issueBy` まで控えに置く。控えが持てる寿命を超える設定では注文を作らない。
+    const lifetimeMs = handover.acceptSeconds * 1000 + handover.issueGraceMs;
+    if (!(Number.isSafeInteger(lifetimeMs) && lifetimeMs > 0 && lifetimeMs <= MAX_QUOTE_LIFETIME_MS)) {
+      return refuse({ kind: "handover_unavailable", reason: "deadline_exceeds_retention" });
+    }
+    if (ledger.unusable) return refuse({ kind: "handover_unavailable", reason: "ledger_unusable" });
+    if (budget.blocked !== undefined) return refuse({ kind: "handover_unavailable", reason: "budget_blocked" });
+    const inbound = deps.inbound[profile.profileId];
+    if (inbound === undefined) return refuse({ kind: "handover_unavailable", reason: "inbound_unavailable" });
+
+    // 門: quote の受付（送信元・全体の頻度と同時数、未払いの注文の数）。通らなければ I/O をしない（設計 §4 の 3）。
+    const sourceTag = typeof input.sourceTag === "string" && SOURCE_TAG_PATTERN.test(input.sourceTag) ? input.sourceTag : undefined;
+    const admitted = gate.admitQuote(sourceTag ?? input.principalId, ledger.outstanding());
+    if (!admitted.ok) {
+      return admitted.reason === "outstanding_quotes"
+        ? refuse({ kind: "handover_capacity", reason: "outstanding_orders" })
+        : refuse({ kind: "rate_limited", reason: admitted.reason, retryAfterMs: retryAfterOf(admitted.reason, now()) });
+    }
+    return withLease(admitted.lease, async (): Promise<HandoverOpenResult> => {
+      // 上流の読み取り（設計 §4 の 4）: 宛先ホストの枠を取ってから送り、読み終えたら返す。
+      const host = gate.admitHost(parsed.host);
+      if (!host.ok) return refuse({ kind: "rate_limited", reason: host.reason, retryAfterMs: retryAfterOf(host.reason, now()) });
+      const offers = await withLease(host.lease, async (): Promise<readonly DestinationOffer[] | undefined> => {
+        await stop("order_before_discover");
+        try {
+          const discovered = (await outbound.discover(profile.profileId, { url: parsed.url, method: "GET" })).offers;
+          return Array.isArray(discovered) ? discovered : undefined;
+        } catch {
+          return undefined;
+        }
+      });
+      if (offers === undefined) return refuse({ kind: "upstream_failed", reason: "offer_unavailable" });
+      // 動的と同じ規則（`dynamic.ts` の quote）: adapter が検査を通したものの先頭。支払いの欄だけもう一度見る。
+      const selected = offers.find(
+        (offer) =>
+          offer.scheme === profile.destination.scheme &&
+          offer.network === profile.destination.network &&
+          AMOUNT_PATTERN.test(offer.amount) &&
+          BigInt(offer.amount) <= BigInt(profile.maxUpstreamAmount) &&
+          offer.amount !== "0",
+      );
+      if (selected === undefined) return refuse({ kind: "upstream_failed", reason: "no_matching_offer" });
+
+      // 価格（設計 §4 の 5）と、1 件の上限・予算の区分（検査だけ）。
+      const priced = priceOf(pricingViewOf(profile), selected.amount);
+      if (priced === undefined) return refuse({ kind: "upstream_failed", reason: "amount_unrepresentable" });
+      const pricing: HandoverPricing = { upstreamAmount: priced.upstreamAmount, converted: priced.converted, fee: priced.fee, total: priced.total };
+      const overLimit = handoverBudgetCheck(handover.budget, budget, handoverReservationOf(profile, pricing));
+      if (overLimit !== undefined) return refuse({ kind: "over_limit", reason: overLimit });
+
+      // 作成の乱数と期限（設計 §4 の 6・§4.2）。どれも絶対時刻で、ここで決めた値を控えと（昇格のとき）journal に写す。
+      const gen = Buffer.from(randomBytes(16)).toString("hex");
+      if (!/^[0-9a-f]{32}$/.test(gen)) return refuse({ kind: "handover_unavailable", reason: "record_invalid" });
+      const binding = handoverBindingOf(profile.profileId, parsed.url, orderDigest, gen);
+      const requestId = handoverRequestIdOf(orderDigest, gen);
+      const issuedAtMs = now();
+      const acceptBy = issuedAtMs + handover.acceptSeconds * 1000;
+      const issueBy = acceptBy + handover.issueGraceMs;
+      // x402（USDC）: 受信の期限は core が決める（`acceptBy + maxTimeoutSeconds`）。subetha-exact（zUSDC）は facilitator の注文の期限。
+      const expiresAtSeconds = profile.sourceRail === "x402" ? Math.floor(acceptBy / 1000) + (inbound.maxTimeoutSeconds as number) : undefined;
+      await stop("order_before_offer");
+      let sourceOffer: InboundOffer;
+      try {
+        sourceOffer = await inbound.rail.createOffer({
+          routeId: profile.profileId,
+          amount: pricing.total,
+          asset: profile.source.asset,
+          network: profile.source.network,
+          routeBinding: binding,
+          nowMs: issuedAtMs,
+          requester: { principalId: input.principalId, requestId, ...(sourceTag === undefined ? {} : { sourceTag }) },
+          entry: HANDOVER_ENTRY,
+          ...(expiresAtSeconds === undefined ? {} : { expiresAtSeconds }),
+        });
+      } catch (error) {
+        // `order_exists`・`order_window_short` を含む（設計 §4.1・§4.2）。402 にしない。
+        if (error instanceof InboundOfferError) {
+          const reason: OfferRefusalDetail | undefined = OFFER_REFUSAL_DETAILS.has(error.detail) ? error.detail : undefined;
+          return refuse({ kind: error.code, ...(reason === undefined ? {} : { reason }), ...(error.retryAfterMs === undefined ? {} : { retryAfterMs: error.retryAfterMs }) });
+        }
+        return refuse({ kind: "source_offer_unavailable" });
+      }
+      const extra = (typeof sourceOffer === "object" && sourceOffer !== null ? sourceOffer.extra : undefined) as InboundOffer["extra"] | undefined;
+      const quoteId = extra?.challengeNonce;
+      const offerExpiresAtSeconds = extra?.expiresAt;
+      if (
+        extra === undefined ||
+        sourceOffer.amount !== pricing.total ||
+        sourceOffer.asset !== profile.source.asset ||
+        sourceOffer.network !== profile.source.network ||
+        extra.routeBinding !== binding ||
+        extra["entry"] !== HANDOVER_ENTRY ||
+        typeof quoteId !== "string" ||
+        quoteId === "" ||
+        typeof offerExpiresAtSeconds !== "number" ||
+        !Number.isSafeInteger(offerExpiresAtSeconds) ||
+        offerExpiresAtSeconds * 1000 <= issuedAtMs ||
+        typeof sourceOffer.payTo !== "string" ||
+        sourceOffer.payTo === "" ||
+        // USDC: 受取先はこの口に専用のアドレス、期限は core の決めた値そのもの。
+        (profile.source.payTo !== undefined && sourceOffer.payTo.toLowerCase() !== profile.source.payTo.toLowerCase()) ||
+        (expiresAtSeconds !== undefined && (offerExpiresAtSeconds !== expiresAtSeconds || sourceOffer.maxTimeoutSeconds !== inbound.maxTimeoutSeconds))
+      ) {
+        return refuse({ kind: "source_terms_mismatch" });
+      }
+      // journal の識別子と重なる quoteId は使わない（昇格の `created` が拒まれる）。
+      if (store.byQuoteId(quoteId) !== undefined) return refuse({ kind: "handover_unavailable", reason: "ledger_conflict" });
+
+      // 記録（設計 §4 の 7）: 控えに 1 行。中身は昇格のときの `created` 行そのもの（注文の値は無い。digest だけ）。
+      const paymentId = deps.nextPaymentId();
+      const settleWindow = settleWindowOf(inbound.rail, sourceOffer);
+      const record = handoverCreatedPatch({
+        quoteId,
+        principalId: input.principalId,
+        requestId,
+        source: { amount: pricing.total, asset: profile.source.asset, network: profile.source.network, offer: sourceOffer, ...(settleWindow === undefined ? {} : { settleWindow }) },
+        destination: { quoted: selected.amount, asset: selected.asset, network: selected.network },
+        quoteFingerprint: fingerprintOf(selected),
+        approvalDeadlineMs: acceptBy,
+        handover: {
+          orderDigest,
+          pay: profile.pay,
+          profileId: profile.profileId,
+          url: parsed.url,
+          gen,
+          upstreamOffer: selected,
+          pricing,
+          acceptBy,
+          issueBy,
+          termsFingerprint: fingerprintOf(handoverAuthoritativeTermsOf(profile, handover)),
+        },
+      });
+      // 書く前に、store の専用の復元が読める形であることを確かめる（読めない行を控えに置かない）。
+      if (handoverFieldsOf(JSON.parse(JSON.stringify(record)) as Record<string, unknown>).handover === undefined) {
+        return refuse({ kind: "handover_unavailable", reason: "record_invalid" });
+      }
+      await stop("order_before_record", paymentId);
+      try {
+        await ledger.put({ quoteId, paymentId, principalId: input.principalId, requestId: handoverLedgerKeyOf(orderDigest), deadlineMs: issueBy, record });
+      } catch (error) {
+        if (error instanceof LedgerRecordTooLargeError) return refuse({ kind: "order_too_large" });
+        if (error instanceof LedgerDuplicateError) return refuse({ kind: "handover_unavailable", reason: "ledger_conflict" });
+        if (error instanceof LedgerLifetimeError) return refuse({ kind: "handover_unavailable", reason: "deadline_exceeds_retention" });
+        // 書けたかどうか分からない控えは使わない（控えは以後 `unusable`）。
+        return refuse({ kind: "handover_unavailable", reason: "ledger_write_failed" });
+      }
+      const written = ledger.get(quoteId);
+      const stored = written === undefined ? undefined : handoverFieldsOf(written.record).handover;
+      if (written === undefined || stored === undefined) return refuse({ kind: "handover_unavailable", reason: "ledger_write_failed" });
+      await stop("order_after_record", paymentId);
+      // 応答（設計 §4 の 8）: 控えに書いた行を読み戻した値から組む。
+      const writtenOffer = (written.record["source"] as { readonly offer: InboundOffer }).offer;
+      return {
+        kind: "created",
+        paymentId: written.paymentId,
+        pay: stored.pay,
+        profileId: stored.profileId,
+        resourceUrl: handoverResourceUrlOf(deps.canonicalBaseUrl, stored.pay),
+        offer: writtenOffer,
+        upstream: { url: stored.url, method: "GET" },
+        pricing: stored.pricing,
+        deadlines: { acceptBy: stored.acceptBy, offerExpiresAt: writtenOffer.extra.expiresAt * 1000, issueBy: stored.issueBy },
+        disclosures: handoverDisclosuresOf(stored.pay),
+      };
+    });
+  }
+
+  async function open(input: HandoverOpenInput): Promise<HandoverOpenResult> {
+    if (closed) return { kind: "handover_unavailable", reason: "closed" };
+    const orderDigest = handoverOrderDigestOf(input.principalId, input.order);
+    if (orderDigest === undefined) return { kind: "invalid_order" };
+    return withOrder(orderDigest, async () => {
+      if (closed) return { kind: "handover_unavailable", reason: "closed" };
+      const found = lookup(input.principalId, orderDigest);
+      if (found.kind !== "none") return stateOfExisting(found, input.pay, input.url);
+      return createOrder(input, orderDigest);
+    });
+  }
+
+  async function retrieve(input: HandoverOrderInput): Promise<HandoverRetrieveResult> {
+    if (closed) return { kind: "handover_unavailable", reason: "closed" };
+    const orderDigest = handoverOrderDigestOf(input.principalId, input.order);
+    if (orderDigest === undefined) return { kind: "invalid_order" };
+    return withOrder(orderDigest, async () => {
+      if (closed) return { kind: "handover_unavailable", reason: "closed" };
+      const found = lookup(input.principalId, orderDigest);
+      return found.kind === "none" ? { kind: "not_found" } : stateOfExisting(found, input.pay, input.url);
+    });
+  }
+
+  function describe(): HandoverDescription {
+    return {
+      profiles: handover.profiles.map((profile) => ({
+        pay: profile.pay,
+        profileId: profile.profileId,
+        resourceUrl: handoverResourceUrlOf(deps.canonicalBaseUrl, profile.pay),
+        sourceRail: profile.sourceRail,
+        source: { network: profile.source.network, asset: profile.source.asset, decimals: profile.source.decimals },
+        destination: { scheme: profile.destination.scheme, network: profile.destination.network, asset: profile.destination.asset, decimals: profile.destination.decimals },
+        maxUpstreamAmount: profile.maxUpstreamAmount,
+        fee: { flat: profile.fee.flat, bps: profile.fee.bps, min: profile.fee.min },
+        disclosures: handoverDisclosuresOf(profile.pay),
+      })),
+      acceptSeconds: handover.acceptSeconds,
+      issueGraceMs: handover.issueGraceMs,
+      minCredentialLifetimeMs: handover.minCredentialLifetimeMs,
+    };
+  }
+
+  function ownsPayment(paymentId: string, principalId: string, order: unknown): boolean {
+    const recorded = store.byPaymentId(paymentId);
+    const digest = handoverOrderDigestOf(principalId, order);
+    if (recorded === undefined || recorded.handover === undefined || recorded.principalId !== principalId || digest === undefined) return false;
+    const a = Buffer.from(digest, "utf8");
+    const b = Buffer.from(recorded.handover.orderDigest, "utf8");
+    return a.length === b.length && timingSafeEqual(a, b);
+  }
+
+  return {
+    describe,
+    open,
+    retrieve,
+    ownsPayment,
+    // T-6b: 購入（設計 §5.1・§5.3・§5.5）。注文の鍵（`withOrder`）を取り、`lookup` で注文を引き、昇格は控えの行（`created` 行そのもの）を journal に写す。
+    // T-6c: 発行（設計 §5.4・§6.4）は `source_settled` の後、同じ鍵の中で続ける。
+    async purchase(_input: HandoverPurchaseInput): Promise<HandoverPurchaseResult> {
+      throw new HandoverNotImplementedError("T-6b");
+    },
+    // T-6d: 再起動の照合（設計 §8）。済んだ印は保管の数え直し（`vault.recount`）で、`createOrder` はそれを見て受付を開く。
+    async reconcile(): Promise<void> {
+      throw new HandoverNotImplementedError("T-6d");
+    },
+    async close(): Promise<void> {
+      closed = true;
+      // 進行中の注文の作成が終わるのを待つ（新しい要求は `closed` で断る）。
+      await Promise.all([...locks.values()]);
+    },
+  };
+}
