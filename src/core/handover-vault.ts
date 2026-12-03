@@ -1,6 +1,7 @@
 /**
  * 署名の値の保管（`docs/credential-handover-design.md` §6・§8、要件 FR-H15）: 1 購入 1 ファイル `<paymentId>.json`（0600）を 0700 のディレクトリに置く。
  * 一時ファイルを排他作成 → 書く → fsync → rename → ディレクトリを fsync。枠はプロセス内の 1 つの状態で同期的に判定し、`recount` が済むまで受付を開かない。
+ * 失敗の後に消せなかったファイル（一時ファイル・書きかけの `.json`）は覚えておき、消せるまでその購入の枠を返さない（残るファイルは上限の内に収まる）。
  * store・journal・HTTP には依存しない（core が駆動する）。値はエラーにもログにも出さない（エラーは固定の code だけ）。
  */
 
@@ -65,11 +66,14 @@ export interface HandoverVault {
   readonly dir: string;
   /** 枠を取る（同期）。取れた・既に持っているなら `true`。照合前・上限超過は `false`。 */
   reserve(paymentId: string): boolean;
-  /** 未使用の予約を返す。保管済みには効かない（`remove` を使う）。書きかけの `.json` が消せないときは枠を保って `false`。 */
+  /**
+   * 未使用の予約を返す。保管済みには効かない（`remove` を使う）。書きかけの `.json`・一時ファイルが消せないときは枠を保って `false`
+   * （もう一度呼べる。呼ばなくても、次の `reserve` が消し直し、消せたら枠を返す）。
+   */
   release(paymentId: string): boolean;
   put(paymentId: string, credential: StoredCredential): { readonly headerSha256: string; readonly storedBytes: number };
   get(paymentId: string, expectedSha256: string): VaultGetResult;
-  /** ファイルを消し（ディレクトリを fsync）、枠を返す。無くても成功。 */
+  /** ファイル（残った一時ファイルを含む）を消し（ディレクトリを fsync）、枠を返す。無くても成功。消せなければ枠を保って投げる。 */
   remove(paymentId: string): void;
   /** 期限を過ぎた保管の paymentId（消すのは呼び出し側が `remove` で行い、その後に行を書く。§6.2）。 */
   dueIds(): string[];
@@ -140,6 +144,10 @@ export function createHandoverVault(options: CreateHandoverVaultOptions): Handov
     expiresAtMs: number | undefined;
   }
   const entries = new Map<string, Entry>();
+  /** 消せたと確かめられていない一時ファイル（paymentId → パス）。残る間はその購入の枠（上限のまま）を返さない。 */
+  const leftovers = new Map<string, Set<string>>();
+  /** 返却・削除を頼まれたが掃除が済んでいない予約。`reserve` の頭で消し直し、消せたら枠を返す。 */
+  const pendingRelease = new Set<string>();
   let count = 0;
   let bytes = 0;
   let reconciled = false;
@@ -171,6 +179,47 @@ export function createHandoverVault(options: CreateHandoverVaultOptions): Handov
       unlinkSync(file);
     } catch (error) {
       if (!isMissing(error)) throw error;
+    }
+  };
+  /** その購入の残った一時ファイルを消し直す。全部消えた（無いと確かめた）ときだけ `true`。投げない。 */
+  const cleanTemps = (paymentId: string): boolean => {
+    const files = leftovers.get(paymentId);
+    if (files === undefined) return true;
+    for (const file of [...files]) {
+      try {
+        unlinkIfPresent(file);
+        files.delete(file);
+      } catch {
+        // 残す。
+      }
+    }
+    if (files.size > 0) return false;
+    leftovers.delete(paymentId);
+    return true;
+  };
+  /** 保管前の予約が残したもの（一時ファイル・書きかけの `.json`）を消す。消せたときだけ `true`。投げない。 */
+  const settle = (paymentId: string, entry: Entry): boolean => {
+    let clean = cleanTemps(paymentId);
+    if (entry.dirty) {
+      try {
+        unlinkIfPresent(jsonPath(paymentId));
+        syncDir();
+        entry.dirty = false;
+      } catch {
+        clean = false;
+      }
+    }
+    return clean;
+  };
+  /** 残った一時ファイルと、返却待ちの予約を消し直す（消せた返却待ちは枠を返す）。 */
+  const sweep = (): void => {
+    for (const paymentId of [...leftovers.keys()]) cleanTemps(paymentId);
+    for (const paymentId of [...pendingRelease]) {
+      const entry = entries.get(paymentId);
+      if (entry !== undefined && !entry.stored && !settle(paymentId, entry)) continue;
+      pendingRelease.delete(paymentId);
+      // 保管済みになったものは返さない（`remove` を使う）。
+      if (entry !== undefined && !entry.stored) drop(paymentId);
     }
   };
   /** 上限つきで読む。上限を超える・通常ファイルでない → `"oversized"`。 */
@@ -234,6 +283,8 @@ export function createHandoverVault(options: CreateHandoverVaultOptions): Handov
         removed = true;
       }
       if (removed) syncDir();
+      // 一時ファイルは全部消えた。
+      leftovers.clear();
       return found;
     } catch {
       throw new HandoverVaultError("scan_failed");
@@ -246,7 +297,12 @@ export function createHandoverVault(options: CreateHandoverVaultOptions): Handov
     reserve(paymentId) {
       checkId(paymentId);
       if (!reconciled) return false;
-      if (entries.has(paymentId)) return true;
+      if (leftovers.size > 0 || pendingRelease.size > 0) sweep();
+      if (entries.has(paymentId)) {
+        // 返却待ちだった予約を取り直した（残りは次の `put`・`release` が消す）。
+        pendingRelease.delete(paymentId);
+        return true;
+      }
       if (count + 1 > maxStoredCredentials) return false;
       if (bytes + allowance > maxStoredBytes) return false;
       entries.set(paymentId, { bytes: allowance, stored: false, dirty: false, expiresAtMs: undefined });
@@ -260,14 +316,12 @@ export function createHandoverVault(options: CreateHandoverVaultOptions): Handov
       const entry = entries.get(paymentId);
       if (entry === undefined) return true;
       if (entry.stored) return false;
-      if (entry.dirty) {
-        try {
-          unlinkIfPresent(jsonPath(paymentId));
-          syncDir();
-        } catch {
-          return false;
-        }
+      if (!settle(paymentId, entry)) {
+        // 消せるまで枠（上限のまま）を保つ。
+        pendingRelease.add(paymentId);
+        return false;
       }
+      pendingRelease.delete(paymentId);
       drop(paymentId);
       return true;
     },
@@ -281,6 +335,8 @@ export function createHandoverVault(options: CreateHandoverVaultOptions): Handov
       if (entry.stored) throw new HandoverVaultError("already_stored");
       const data = Buffer.from(JSON.stringify({ headerName: credential.headerName, headerValue: credential.headerValue, expiresAtMs: credential.expiresAtMs }), "utf8");
       if (data.length > allowance) throw new HandoverVaultError("invalid_credential");
+      // 前の試行の一時ファイルが残る間は新しく作らない（1 購入のファイルは高々 1 つ）。
+      if (!cleanTemps(paymentId)) throw new HandoverVaultError("write_failed");
       const target = jsonPath(paymentId);
       const temp = path.join(dir, `${paymentId}.tmp-${randomBytes(12).toString("hex")}`);
       let renamed = false;
@@ -303,23 +359,32 @@ export function createHandoverVault(options: CreateHandoverVaultOptions): Handov
         renamed = true;
         syncDir();
       } catch {
-        // 完全に書けたと言えないものは残さない。消せなければ dirty のまま（`release` がもう一度消す）。
+        // 完全に書けたと言えないものは残さない。消せなかったものは覚えておき、消せるまで枠を返さない
+        // （`release`・`remove`・`reserve` が消し直す。起動時は `scan`／`recount` が消す）。
         try {
-          rmSync(temp, { force: true });
-          if (renamed) {
-            entry.dirty = true;
-            rmSync(target, { force: true });
+          unlinkIfPresent(temp);
+        } catch {
+          const files = leftovers.get(paymentId) ?? new Set<string>();
+          files.add(temp);
+          leftovers.set(paymentId, files);
+        }
+        if (renamed) {
+          entry.dirty = true;
+          try {
+            unlinkIfPresent(target);
             entry.dirty = false;
             syncDir();
+          } catch {
+            // dirty のまま（消せたが fsync だけ失敗したときは、起動時の照合が消す）。
           }
-        } catch {
-          // 起動時の `scan`／`recount` が消す。
         }
         throw new HandoverVaultError("write_failed");
       }
       bytes += data.length - entry.bytes;
       entry.bytes = data.length;
       entry.stored = true;
+      entry.dirty = false;
+      pendingRelease.delete(paymentId);
       entry.expiresAtMs = credential.expiresAtMs;
       return { headerSha256: sha256Hex(credential.headerValue), storedBytes: data.length };
     },
@@ -339,13 +404,20 @@ export function createHandoverVault(options: CreateHandoverVaultOptions): Handov
 
     remove(paymentId) {
       checkId(paymentId);
+      let clean = cleanTemps(paymentId);
       try {
         unlinkIfPresent(jsonPath(paymentId));
         syncDir();
       } catch {
-        // 枠は返さない（もう一度呼べる）。
+        clean = false;
+      }
+      if (!clean) {
+        // 枠は返さない（もう一度呼べる）。保管前の予約は次の `reserve` も消し直す。
+        const entry = entries.get(paymentId);
+        if (entry !== undefined && !entry.stored) pendingRelease.add(paymentId);
         throw new HandoverVaultError("remove_failed");
       }
+      pendingRelease.delete(paymentId);
       drop(paymentId);
     },
 
@@ -383,7 +455,8 @@ export function createHandoverVault(options: CreateHandoverVaultOptions): Handov
         throw new HandoverVaultError("scan_failed");
       }
       // 保管前の予約（起動時には無い）は保ち、保管済みは残したファイルから作り直す。
-      for (const [paymentId, entry] of [...entries]) if (entry.stored || entry.dirty) drop(paymentId);
+      for (const [paymentId, entry] of [...entries]) if (entry.stored || entry.dirty || pendingRelease.has(paymentId)) drop(paymentId);
+      pendingRelease.clear();
       for (const file of kept) {
         drop(file.paymentId);
         // 期限は読めたときだけ持つ（sha256 の照合は `get` が行う）。

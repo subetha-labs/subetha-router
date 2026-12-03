@@ -131,15 +131,20 @@ v1 は Codex（`gpt-6-astra`、CLI、`.claude_workflow/local/ch-design-review1.m
   標準の facilitator（`@x402/evm` 2.28.0 の `exact`）は `permit2Authorization` を持つ payload を Permit2 として verify する（`node_modules/@x402/evm/dist/esm/exact/facilitator/index.mjs:814-861`）。
   つまり `authorization` の無い正当な credential（Permit2）が今は通り得る（`docs/base-sepolia-facilitator-requirements.md:87` も同じことを書いている）。v3.1 の「既存の正当な credential は必ず `to === offer.payTo`」は誤りだったので取り消す。
   この条件付きの検査で FR-H6 は保たれる: この口の authorization は必ず EIP-3009 の形（§5.1 の 3 (c) が `authorization` の全項目を要る）なので、既存の入口に載せ替えれば `payload.authorization.to` = この口の専用の受取先を持ち、手元で落ちる。
-  EIP-3009 の署名は Permit2 の署名として使えないので、`authorization` を外して持ち込んでも支払いにならない。
-  **変わるのは、`authorization` を持ち `to` が受取先と違う（または読めない）credential が、今は facilitator まで行って落ちるところを手元で落ちるようになること**だけ（結果の語と呼び出し回数が変わる。この差を既存の試験で確かめて記録する）。
+  EIP-3009 の署名は Permit2 の署名として使えないので、`authorization` を外して持ち込んでも支払いにならない（ただしその形の要求は手元では止まらず、今と同じく facilitator まで届いて断られる。「外への呼び出しの前に断る」が成り立つのは、authorization をそのまま保って載せ替えた場合）。
+  **変わること**: `authorization` を持ち `to` が受取先と違う（または読めない）credential が、今は facilitator まで行って落ちるところを手元で落ちる（結果の語と呼び出し回数が変わる）。
+  **もう 1 つ、今は通り得て以後は通らなくなる形がある**【事実】（実装レビュー 1 回目）: 標準の facilitator は `permit2Authorization` の有無だけで Permit2 を選ぶので、正しい Permit2 の payload に、使われない余分な `authorization`（中身が空・`to` が違う）が付いたものは今は通り得る。
+  この形は以後、手元で断られる。標準のクライアントはこの形を作らない。この差を既存の試験で確かめて記録する。
   秘匿購入・動的の実体は束縛が有効で、今も `to` を見ている。
 - **印**: core は `extra.entry === "handover"` の offer だけをこの口で扱い、既存の口は印のある offer を今の「入口をまたがない」検査で断る。
 - **設定の変更をまたぐ分離**【決定】: 「専用」は今の設定だけでなく**過去にも**成り立たせる。Router は、この口の USDC の受取先として使ったアドレスを journal の行
   `handover_recipient_registered {network, asset, payTo}` に残す（起動時、未登録なら 1 行。store が再生して集合を持つ）。起動時の検査は次の両方（どちらかに当たれば `ConfigError`）:
   (i) 今の静的 route・動的・秘匿の受取先が、**登録済みの（今または過去の）この口の受取先**と同じ network・資産で一致する;
   (ii) 今のこの口の受取先が、journal にある**この口でない購入**の受信の受取先（`source.payTo`）と同じ network・資産で一致する。
-  これで、受取先を付け替えても、古い authorization（期限内）が別の入口で `to` の検査を通ることは無い。(ii) は購入の記録のあるアドレスしか拾えないので、既存の入口に設定しただけで購入の無いアドレスをこの口に付け替える場合と、journal を捨てて作り直した場合は記録も消えるので、付け替えの前に全ての authorization の期限（最長でも注文の受信の期限）を待つことを運用の規則として手順書に書く。
+  これで、受取先を付け替えても、古い authorization（期限内）が別の入口で `to` の検査を通ることは無い。(ii) は購入の記録のあるアドレスしか拾えない。既存の入口に設定しただけで購入の無いアドレスをこの口に付け替える場合と、journal を捨てて作り直した場合は、Router には検出できない。
+  **運用の規則**【決定】（手順書に書く。実装レビュー 1 回目で訂正）: **一度どれかの入口の受取先に使ったアドレスを、もう一方の種類の入口（既存の入口 ⇔ この口）の受取先に使い回さない。この口の受取先には新しく作ったアドレスを使う。**
+  「期限を待てばよい」とはしない: nonce 束縛の無い既存の x402 受信は署名の `validBefore` を注文の期限で縛っておらず【事実】（その検査は束縛が有効なときだけ。`src/adapters/inbound/x402.ts` の `bindAuthorizationNonce` の分岐）、
+  facilitator も残り時間が足りることしか見ないので、古い authorization がいつ切れるかを Router は確かめられない。既存の検査は変えない。
   受取先・プロファイルを変えれば指紋が変わり、保持中の注文は `quote_changed` で止まる。
 - **USDC の注文どうし**（R D-8）: 同じ額の別の注文 B に、B の値・B の principal で出された A の署名は、B の手元の検査を全て満たせば B として通る。その支払いは §5.4 の集合で 1 回しか発行に使えない。
 

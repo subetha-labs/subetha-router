@@ -162,7 +162,8 @@ Router は上流の Provider の価格を確認し、手数料を足した価格
 - SR-H1【提案】既存の束縛（offer の完全一致、verify-before-settle、二重の一意性、`unknown` の永続化、固定の理由コード）を緩めない。
 - SR-H2【提案】既存の口の挙動・journal の形・config golden は不変。この口は設定で明示的に有効にしたときだけ存在する（無指定なら存在しない）。
   **明示の例外が 1 つ**（FR-H6 を両方の向きで外への呼び出しの前に満たすため。設計 §5.3）: x402（EVM）の受信は、EIP-3009 の `authorization` を持ち、その `to` が offer の受取先と違う（または読めない）credential を、facilitator へ送る前に手元で断る。
-  `authorization` を持たない payload（今の facilitator が受け得る Permit2 など）は今のまま通す。正当な credential の結果は変わらない。変わるのは、今は facilitator まで行って断られる credential が手元で断られること（結果の語と外への呼び出し回数）だけで、その差を既存の試験で確かめて記録する。
+  `authorization` を持たない payload（今の facilitator が受け得る Permit2 など）は今のまま通す。標準のクライアントが作る正当な credential の結果は変わらない
+  （Permit2 の payload に使われない余分な `authorization` を付けた形だけは、今は通り得て以後は断られる。設計 §5.3）。変わるのは、今は facilitator まで行って断られる credential が手元で断られること（結果の語と外への呼び出し回数）だけで、その差を既存の試験で確かめて記録する。
 - SR-H3【提案】Router は「上流が実行された」と主張しない。主張するのは「受信の支払いが成立し、注文に結び付けた上流の条件に対する署名を 1 件発行した」まで。
 
 ## 4. 未決定事項（オーナーの判断が要る）

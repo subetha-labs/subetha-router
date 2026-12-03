@@ -266,6 +266,158 @@ describe("注入した失敗", () => {
   });
 });
 
+describe("注入した失敗: 書き込みと後始末の両方が失敗する", () => {
+  const failingAtAll = (): { hooks: { before: (op: VaultFsOp) => void }; arm: (...ops: VaultFsOp[]) => void; disarm: () => void } => {
+    let armed: VaultFsOp[] = [];
+    return {
+      hooks: {
+        before: (op) => {
+          if (armed.includes(op)) throw new Error(`injected ${CANARY}`);
+        },
+      },
+      arm: (...ops) => {
+        armed = ops;
+      },
+      disarm: () => {
+        armed = [];
+      },
+    };
+  };
+  const failedPut = (v: HandoverVault, paymentId: string): void => {
+    let thrown: unknown;
+    try {
+      v.put(paymentId, cred());
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(HandoverVaultError);
+    expect((thrown as HandoverVaultError).code).toBe("write_failed");
+    expect(`${String(thrown)} ${JSON.stringify(thrown)} ${(thrown as Error).stack} ${String((thrown as { cause?: unknown }).cause)}`).not.toContain(CANARY);
+  };
+  const held = { count: 1, bytes: ALLOWANCE, reconciled: true };
+  const empty = { count: 0, bytes: 0, reconciled: true };
+
+  for (const op of ["write", "fsync", "rename"] as const) {
+    test(`${op} と unlink の失敗: 一時ファイルが残る間 release は false で枠を保ち、消せたら返す`, () => {
+      const inject = failingAtAll();
+      const { v, dir } = vault({ fsHooksForTest: inject.hooks });
+      v.reserve("p1");
+      inject.arm(op, "unlink");
+      failedPut(v, "p1");
+      const left = readdirSync(dir);
+      expect(left).toHaveLength(1);
+      expect(left[0]).toMatch(/^p1\.tmp-[0-9a-f]{24}$/);
+      expect(v.release("p1")).toBe(false);
+      expect(v.release("p1")).toBe(false);
+      expect(v.snapshot()).toEqual(held);
+      expect(readdirSync(dir)).toEqual(left);
+      inject.disarm();
+      expect(v.release("p1")).toBe(true);
+      expect(v.snapshot()).toEqual(empty);
+      expect(readdirSync(dir)).toEqual([]);
+    });
+
+    test(`${op} と unlink の失敗: remove も枠を保って失敗し、消せたら返す`, () => {
+      const inject = failingAtAll();
+      const { v, dir } = vault({ fsHooksForTest: inject.hooks });
+      v.reserve("p1");
+      inject.arm(op, "unlink");
+      failedPut(v, "p1");
+      expect(codeOf(() => v.remove("p1"))).toBe("remove_failed");
+      expect(v.snapshot()).toEqual(held);
+      expect(readdirSync(dir)).toHaveLength(1);
+      inject.disarm();
+      v.remove("p1");
+      expect(v.snapshot()).toEqual(empty);
+      expect(readdirSync(dir)).toEqual([]);
+    });
+
+    test(`${op} と unlink の失敗を繰り返しても、残るファイルは件数とバイト数の上限を超えない`, () => {
+      for (const limits of [
+        { maxStoredCredentials: 3, maxStoredBytes: 100 * ALLOWANCE, most: 3 },
+        { maxStoredCredentials: 100, maxStoredBytes: 2 * ALLOWANCE + 1, most: 2 },
+      ]) {
+        const inject = failingAtAll();
+        const { v, dir } = vault({ maxStoredCredentials: limits.maxStoredCredentials, maxStoredBytes: limits.maxStoredBytes, fsHooksForTest: inject.hooks });
+        let reserved = 0;
+        for (let i = 0; i < 12; i += 1) {
+          inject.disarm();
+          // 掃除も失敗し続ける（reserve の頭の消し直しを含む）。
+          inject.arm("unlink");
+          if (!v.reserve(`p${i}`)) continue;
+          reserved += 1;
+          inject.arm(op, "unlink");
+          // 同じ購入の put を繰り返しても一時ファイルは増えない。
+          failedPut(v, `p${i}`);
+          failedPut(v, `p${i}`);
+          expect(v.release(`p${i}`)).toBe(false);
+        }
+        expect(reserved).toBe(limits.most);
+        const files = readdirSync(dir);
+        expect(files).toHaveLength(limits.most);
+        expect(files.length).toBeLessThanOrEqual(limits.maxStoredCredentials);
+        expect(files.reduce((sum, name) => sum + statSync(path.join(dir, name)).size, 0)).toBeLessThanOrEqual(limits.maxStoredBytes);
+        expect(v.snapshot()).toEqual({ count: limits.most, bytes: limits.most * ALLOWANCE, reconciled: true });
+        // 消せるようになれば、次の reserve が消し直して枠を返す。
+        inject.disarm();
+        expect(v.reserve("fresh")).toBe(true);
+        expect(readdirSync(dir)).toEqual([]);
+        expect(v.snapshot()).toEqual(held);
+      }
+    });
+  }
+
+  test("一時ファイルが残った購入は、消せるまで put をやり直せない。消せたら保管できる", () => {
+    const inject = failingAtAll();
+    const { v, dir } = vault({ fsHooksForTest: inject.hooks });
+    v.reserve("p1");
+    inject.arm("fsync", "unlink");
+    failedPut(v, "p1");
+    inject.arm("unlink");
+    failedPut(v, "p1");
+    expect(readdirSync(dir)).toHaveLength(1);
+    inject.disarm();
+    expect(v.put("p1", cred()).headerSha256).toBe(sha(CANARY));
+    expect(readdirSync(dir)).toEqual(["p1.json"]);
+    v.remove("p1");
+    expect(v.snapshot()).toEqual(empty);
+  });
+
+  test("dirsync と unlink の失敗: 残った .json が消せる間まで release は false で枠を保つ", () => {
+    const inject = failingAtAll();
+    const { v, dir } = vault({ fsHooksForTest: inject.hooks });
+    v.reserve("p1");
+    inject.arm("dirsync", "unlink");
+    failedPut(v, "p1");
+    expect(readdirSync(dir)).toEqual(["p1.json"]);
+    expect(v.release("p1")).toBe(false);
+    expect(v.snapshot()).toEqual(held);
+    expect(readdirSync(dir)).toEqual(["p1.json"]);
+    // 返却待ちは reserve の消し直しでも返らない間は枠を占める。
+    const tight = v.reserve("p2") && v.reserve("p3");
+    expect(tight).toBe(true);
+    expect(v.reserve("p4")).toBe(false);
+    inject.disarm();
+    expect(v.reserve("p4")).toBe(true);
+    expect(readdirSync(dir)).toEqual([]);
+    expect(v.snapshot().count).toBe(3);
+    expect(v.release("p1")).toBe(true);
+  });
+
+  test("再起動の recount は残った一時ファイルを消し、枠を作り直す", () => {
+    const inject = failingAtAll();
+    const { v, dir } = vault({ fsHooksForTest: inject.hooks });
+    v.reserve("p1");
+    inject.arm("rename", "unlink");
+    failedPut(v, "p1");
+    expect(v.release("p1")).toBe(false);
+    inject.disarm();
+    expect(v.recount([])).toEqual({ count: 0, bytes: 0 });
+    expect(readdirSync(dir)).toEqual([]);
+    expect(v.snapshot()).toEqual(empty);
+  });
+});
+
 describe("paymentId の検査", () => {
   test("経路をさかのぼる id は fs を呼ぶ前に拒否する", () => {
     const calls: string[] = [];
