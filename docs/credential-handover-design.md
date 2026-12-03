@@ -162,7 +162,14 @@ v1 は Codex（`gpt-6-astra`、CLI、`.claude_workflow/local/ch-design-review1.m
 
 ### 5.6 facilitator への complete（zUSDC）
 - 【決定】`credential_issued` → `outcome: "delivered"`、未発行の終端（`paid_undelivered`）→ `"failed"`、`unknown` → 送らない（今の `reportComplete` と同じ分け方）。
-- 【未確認】facilitator 側で `delivered` が持つ意味（返金・集計・開示への影響）は protocol repo で確かめていない。実装の前に確かめ、違えば本節を直してレビューに戻す。
+- 【事実】（2026-12-04 に protocol `origin/main` `6ac6b09` で確認）complete を受けるのは **SubEtha Coordinator**（2026-11-27 より前の呼び名は「multi-Provider facilitator」。`docs/NAMES.md`）。
+  Coordinator は取引を送らず gas も払わない（それは x402 の facilitator = settle facilitator の役目）。本書の「facilitator の注文」「facilitator への complete」は Coordinator のこと。
+  complete は「Provider／Router からの配達結果の**報告**であり、ちょうど 1 回の物理的な配達の証明ではない」と定義されている（`packages/zerc20-v2-adapter/src/burn-sale-backend.ts:1820-1824`）。
+  Coordinator 側での効果は帳簿だけ: (a) その注文を終端として扱い、同じ requester・資源の新しい注文を妨げなくなる（`:760-767`）; (b) Provider の削除の可否（`:1059-1068`）;
+  (c) 運用者の一覧で「配達が不確か」から外れる（`:1868`）; (d) 状態の表示が `authorized` から `delivered`／`failed` になる（`:1798, 1913`）; (e) 以後の release は `already-delivered`／`already-failed`（`:1388`）。
+  返金・手数料・買い手への開示の判断には使われていない（`docs/FEES.md`・`docs/PROTOCOL.md` に complete の記述は無い）。
+  したがって、Router の定義（結果を保存し、持ち主が取り出せる状態にした = `delivered`）のまま「署名を引き渡せる状態にした」を `delivered` と報告してよい。
+  `unknown` で報告しない注文は、Coordinator の運用者の一覧に「配達が不確か」として残る（今の経路と同じ）。
 
 ## 6. 署名の値の保管（`src/core/handover-vault.ts`）
 
@@ -252,7 +259,6 @@ MCP・`@subetha/payer`・一覧の既存の項目は変えない（一覧に `ha
 
 ## 11. 残す危険・未確認
 
-- 【未確認】complete の `delivered` の意味（§5.6）。
 - 【未確認】USDC の専用の受取先を自前の facilitator の許可リストに足す運用（実購入の前のゲート）。
 - 本物の署名を持つ買い手は、資金が無くても、注文を昇格させて journal に行（`created`・結び付け・`source_pending`・verify の拒否）を残せる（昇格を verify の前に置くため。今の標準入口は 402 の時点で `created` を書くので、それより遅い）。
   これを、購入の lease・送信元ごとの頻度と、**未決済の昇格の 1 日の上限**（§5.1 の 4）で有界にする。予算は verify を通った購入だけが使う。
