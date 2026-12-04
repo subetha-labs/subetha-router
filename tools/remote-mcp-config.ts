@@ -297,6 +297,100 @@ export function hostedExactOf(env: Readonly<Record<string, string | undefined>>,
   const settleTokenFile = env[HOSTED_EXACT_SETTLE_TOKEN_FILE_ENV];
   return { facilitatorUrl, ...(settleFacilitatorUrl === undefined || settleFacilitatorUrl === "" ? {} : { settleFacilitatorUrl }), ...(settleTokenFile === undefined || settleTokenFile === "" ? {} : { settleTokenFile }), tokenFile, maxCommitted: rawCap === undefined || rawCap === "" ? HOSTED_EXACT.maxCommitted : Number(rawCap) };
 }
+/* ------------------------------------------------------------------ credential handover の hosted の有効化（`docs/handover-hosted-enable.md`） */
+
+/**
+ * hosted の credential handover（上流用の支払いの署名を返す購入。`docs/credential-handover-design.md`）の値。**オーナーが変える場所はここだけ。**
+ * hosted で出すのは **zUSDC で払うプロファイル 1 つだけ**（USDC で払うプロファイルは、この口に専用の受取先の鍵が要るので出さない）。
+ * - `enabled`: 公開の入口（`tools/remote-mcp.ts` の `start()`）がこの値を渡す。`false` なら生成物は今までと同じ（節も ingress の経路も無い）。
+ * - 受信は既存の `subetha-exact` の配線（tenant・settle 先・adapter の上限 `HOSTED_EXACT.limits`）をそのまま使う。注文の作成の枠は静的 route と共有する。
+ * - 送信は Base Sepolia USDC の x402（Router の送信鍵で署名するだけ。Router は上流へ有料の要求を送らない）。
+ * - `maxPurchases`: この口の購入（予算の予約に至ったもの）の通算の上限。Router の持ち出しの上限 = この数 × `maxUpstreamAmount`（40 × 0.01 = 0.4 USDC）。回復しない。
+ * - `fee`: 買い手が上流の額に足して払う固定の手数料（zUSDC の最小単位）。採算は問わない実証の値。
+ */
+export const HOSTED_HANDOVER = Object.freeze({
+  enabled: true,
+  profileId: "ho-zusdc",
+  maxUpstreamAmount: "10000",
+  fee: Object.freeze({ flat: "3000", bps: 0, min: "3000" }),
+  maxPurchases: 40,
+  /** 受信（zUSDC）の区分: 1 件の上限 = 上流の上限 + 手数料、総額 = 件数 × それ。 */
+  sourceMaxPerPurchase: "13000",
+  sourceMaxTotal: "520000",
+  /** 送信（Base Sepolia USDC）の区分: 1 件の上限 = 上流の上限、総額 = 件数 × それ。 */
+  destinationMaxPerPurchase: "10000",
+  destinationMaxTotal: "400000",
+  /** この口の門（動的の門とは別の実体）。作成の毎分の数は `HOSTED_EXACT.limits`（全体 12・送信元 3）より大きくしない。 */
+  limits: Object.freeze({
+    quotesPerMinuteGlobal: 12,
+    quotesPerMinutePerSource: 3,
+    purchasesPerMinuteGlobal: 12,
+    purchasesPerMinutePerSource: 3,
+    concurrentGlobal: 4,
+    concurrentPerSource: 2,
+    perHostPerMinute: 12,
+    perHostConcurrent: 2,
+    maxUnsettledPromotionsPerDay: 20,
+  }),
+  acceptSeconds: 120,
+  issueGraceMs: 120_000,
+  minCredentialLifetimeMs: 30_000,
+  /** 署名の値の保管（journal と同じ directory の下。永続のボリュームの中）。 */
+  vaultDirName: "handover-vault",
+  maxStoredCredentials: 64,
+  maxStoredBytes: 1_048_576,
+});
+/**
+ * host の env（任意）: この口を **image を作り直さずに** 止める・出すための口。`off` で節も ingress の経路も出さない（全てのパスが 404）。
+ * 無い・空・`on` は定数 `HOSTED_HANDOVER.enabled` のまま。それ以外の値は固定文で止める。有効化の入れ替えは、まず `off` で入れてから外す（`docs/handover-hosted-enable.md` §6）。
+ */
+export const HOSTED_HANDOVER_SWITCH_ENV = "SUBETHA_HANDOVER";
+/**
+ * この口を出すか。`requested`（入口が渡す。公開の入口は `HOSTED_HANDOVER.enabled`）が `false` なら env を読まずに `false`。
+ * 出すには受信レール `subetha-exact` が有効であること（無ければ固定文で止める: 黙って出さないと、有効にしたつもりの運用者が気付けない）。
+ */
+export function hostedHandoverOf(env: Readonly<Record<string, string | undefined>>, activation: RailsActivation, requested: boolean): boolean {
+  if (!requested) return false;
+  const raw = env[HOSTED_HANDOVER_SWITCH_ENV];
+  if (raw !== undefined && raw !== "" && raw !== "on" && raw !== "off") {
+    throw new Error(`${HOSTED_HANDOVER_SWITCH_ENV} must be "on" or "off" when present`);
+  }
+  if (raw === "off") return false;
+  if (!subethaExactOf(activation).inbound) {
+    throw new Error("the hosted credential handover needs the subetha-exact inbound rail");
+  }
+  return true;
+}
+/** hosted の `router.handover`（`vaultDir` は入口が journal の隣に決める）。形は `src/config.ts` の `parseHandover`。 */
+export function hostedHandoverConfigOf(vaultDir: string): Record<string, unknown> {
+  return {
+    profiles: [
+      {
+        id: HOSTED_HANDOVER.profileId,
+        pay: "zusdc",
+        sourceRail: "subetha-exact",
+        source: { network: HOSTED_EXACT.source.network, asset: HOSTED_EXACT.source.asset, decimals: HOSTED_EXACT.source.decimals },
+        destination: { scheme: "exact", network: OUTBOUND_X402.network, asset: OUTBOUND_X402.asset, decimals: 6, tokenDomain: { name: "USDC", version: "2" } },
+        maxUpstreamAmount: HOSTED_HANDOVER.maxUpstreamAmount,
+        fee: { ...HOSTED_HANDOVER.fee },
+      },
+    ],
+    budget: {
+      maxPurchases: HOSTED_HANDOVER.maxPurchases,
+      buckets: [
+        { network: HOSTED_EXACT.source.network, asset: HOSTED_EXACT.source.asset, maxTotal: HOSTED_HANDOVER.sourceMaxTotal, maxPerPurchase: HOSTED_HANDOVER.sourceMaxPerPurchase },
+        { network: OUTBOUND_X402.network, asset: OUTBOUND_X402.asset, maxTotal: HOSTED_HANDOVER.destinationMaxTotal, maxPerPurchase: HOSTED_HANDOVER.destinationMaxPerPurchase },
+      ],
+    },
+    limits: { ...HOSTED_HANDOVER.limits },
+    acceptSeconds: HOSTED_HANDOVER.acceptSeconds,
+    issueGraceMs: HOSTED_HANDOVER.issueGraceMs,
+    minCredentialLifetimeMs: HOSTED_HANDOVER.minCredentialLifetimeMs,
+    vaultDir,
+    maxStoredCredentials: HOSTED_HANDOVER.maxStoredCredentials,
+    maxStoredBytes: HOSTED_HANDOVER.maxStoredBytes,
+  };
+}
 /** `subetha` の既定（無ければ `false`）。 */
 export function subethaOf(activation: RailsActivation): { readonly inbound: boolean } {
   return activation.subetha ?? SUBETHA_OFF;
@@ -348,6 +442,11 @@ export interface RailsOptions {
   readonly providers?: RailProviders;
   /** 無ければ `RAIL_UPSTREAMS`（定数）。 */
   readonly upstreams?: RailUpstreams;
+  /**
+   * credential handover を出すとき（`hostedHandoverOf` が `true` のとき、入口が足す）: 署名の値の保管の場所。無ければ節を出さない（生成物は今までと同じ）。
+   * あるのに受信レール `subetha-exact` が無効なら、設定生成は固定文で止まる。
+   */
+  readonly handover?: { readonly vaultDir: string };
 }
 const RAIL_OFF: RailActivation = Object.freeze({ inbound: false, outbound: false });
 /** EVM testnet 3 つがすべて無効（`evm` の既定）。 */
@@ -770,6 +869,10 @@ export function routerConfigOf(env: Readonly<Record<string, string | undefined>>
   const subethaUrl = subethaFacilitatorUrlOf(env, rails.activation);
   // 受信レール `subetha-exact` の実証（`docs/hosted-exact-enable-design.md` §6）。無効なら何も足さない（生成物は今と同じ）。
   const hostedExact = hostedExactOf(env, rails.activation);
+  // credential handover（`docs/handover-hosted-enable.md`）: 入口が保管の場所を渡したときだけ。受信は `subetha-exact` の配線を使うので、それが無ければ止める。
+  if (rails.handover !== undefined && hostedExact === undefined) {
+    throw new Error("the hosted credential handover needs the subetha-exact inbound rail");
+  }
   const zusdcBucket = { network: INBOUND_ZUSDC.network, asset: INBOUND_ZUSDC.asset, maxTotal: env["SUBETHA_INBOUND_MAX_TOTAL"] ?? "1000000000", maxPerPurchase: INBOUND_ZUSDC.amount };
   return {
     router: {
@@ -1018,6 +1121,8 @@ export function routerConfigOf(env: Readonly<Record<string, string | undefined>>
               denyHosts: [PUBLIC_HOSTNAME, SUBETHA_FACILITATOR_HOSTNAME, ...(env["SUBETHA_DENY_HOSTS"] ?? "").split(",").map((host) => host.trim().toLowerCase()).filter((host) => host !== "")],
             },
           }),
+      // credential handover（zUSDC で払うプロファイル 1 つ。`docs/handover-hosted-enable.md` §2）。入口が保管の場所を渡したときだけ節を持つ。
+      ...(rails.handover === undefined ? {} : { handover: hostedHandoverConfigOf(rails.handover.vaultDir) }),
     },
     // 上流の節は rail に関係なく `x402` という名前（`src/config.ts`）。全 route 分が要る。
     x402: {

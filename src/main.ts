@@ -1084,7 +1084,7 @@ export function handoverOutboundOf(wiring: Pick<HandoverWiring, "config" | "rail
 
 /** `handoverCoreOptionsOf` に渡すもの（journal と store は core が開いたものを `attach` が受け取る）。 */
 export interface HandoverCoreWiringDeps {
-  /** 公開の base URL（`config.http.canonicalBaseUrl`。`resource.url` の組み立てに使う）。 */
+  /** 買い手に示す base URL（`config.http.x402EntryBaseUrl`、無ければ `config.http.canonicalBaseUrl`。`resource.url` の組み立てにだけ使う）。 */
   readonly canonicalBaseUrl: string;
   readonly journalPath: string;
   /** 運用者向けの短い記録（固定の語だけ）。 */
@@ -2141,7 +2141,8 @@ async function startRouterComposed(config: RuntimeConfig, capabilities: RouterCa
     rails.handover === undefined
       ? undefined
       : handoverCoreOptionsOf(rails.handover, {
-          canonicalBaseUrl: config.http.canonicalBaseUrl,
+          // 買い手に示す `resource.url` の基点: 標準の x402 入口と同じく、公開の入口の origin があればそれ（hosted では canonical は内部の URL。`docs/handover-hosted-enable.md` §3）。
+          canonicalBaseUrl: config.http.x402EntryBaseUrl ?? config.http.canonicalBaseUrl,
           journalPath: config.journalPath,
           note: (message) => process.stderr.write(`${message}\n`),
           ...(capabilities.diagnostics === undefined ? {} : { diagnostics: capabilities.diagnostics }),

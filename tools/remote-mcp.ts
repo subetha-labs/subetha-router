@@ -30,7 +30,7 @@ import { DRAIN_TIMEOUT_MS } from "../src/shared/drain.js";
 import { buildServer, sourceOfRequest } from "../src/mcp/server.js";
 import { startListening, type Listening } from "../tests/fixtures/loopback.js";
 import { diagnosticsChildEnvOf } from "./router-diagnostics.js";
-import { HOSTED_EXACT, HOSTED_EXACT_ETH_PRICE_AT_ENV, HOSTED_EXACT_ETH_PRICE_ENV, baseFacilitatorOf, subethaExactOf, hostedExactOf, INBOUND, OUTBOUND_X402, RAILS_ACTIVATION, routerConfigOf, subethaFacilitatorUrlOf, type RailsActivation, MAINNET_FIRST_ROUTE, mainnetFirstRouteConfigOf, RAILS_NONE, EVM_CHAINS_ENV, EVM_FACILITATOR_URL_ENV, EVM_PROVIDER_PAYTO_ENV, EVM_TESTNET_CHAINS, EVM_TESTNETS, evmOf, evmProviderUrlEnvOf, evmTestnetsConfigOf, HOSTED_EVM_CHAINS, type EvmTestnetChain, type HostedEvmChain, EVM_MATRIX_ACTIVATION } from "./remote-mcp-config.js";
+import { HOSTED_HANDOVER, hostedHandoverOf, HOSTED_EXACT, HOSTED_EXACT_ETH_PRICE_AT_ENV, HOSTED_EXACT_ETH_PRICE_ENV, baseFacilitatorOf, subethaExactOf, hostedExactOf, INBOUND, OUTBOUND_X402, RAILS_ACTIVATION, routerConfigOf, subethaFacilitatorUrlOf, type RailsActivation, MAINNET_FIRST_ROUTE, mainnetFirstRouteConfigOf, RAILS_NONE, EVM_CHAINS_ENV, EVM_FACILITATOR_URL_ENV, EVM_PROVIDER_PAYTO_ENV, EVM_TESTNET_CHAINS, EVM_TESTNETS, evmOf, evmProviderUrlEnvOf, evmTestnetsConfigOf, HOSTED_EVM_CHAINS, type EvmTestnetChain, type HostedEvmChain, EVM_MATRIX_ACTIVATION } from "./remote-mcp-config.js";
 import { railsChildEnvOf, railsOptionsOf, railsProvidersOf, railsReceiversOf } from "./rails-entry.js";
 
 function note(message: string): void {
@@ -87,6 +87,11 @@ export interface HostOptions {
    * **試験だけ**が渡す（固定の 8611 は並列の試験で衝突する）。本番の入口（`start`・`tools/rails-acceptance-run.ts`）は渡さない（静的検査で固定する）。
    */
   readonly evmFacilitatorPortForTest?: number;
+  /**
+   * credential handover（`docs/handover-hosted-enable.md`）を出すか。公開の入口は定数 `HOSTED_HANDOVER.enabled` を渡す。無ければ出さない（計画は今までと同じ）。
+   * `true` でも host の env `SUBETHA_HANDOVER=off` なら出さない（image を作り直さずに止める口）。出すには受信レール `subetha-exact` が有効であること。
+   */
+  readonly handover?: boolean;
 }
 
 /** 公開の子 process（既定の plan）。 */
@@ -130,6 +135,8 @@ export interface HostPlan {
   readonly facilitator?: EvmFacilitatorPlan;
   /** `subetha-exact` の実証が有効なときだけ: 公開の入口が標準の x402 の経路を受ける routeId（`docs/hosted-exact-enable-design.md` §5）。 */
   readonly x402EntryRouteIds?: readonly string[];
+  /** credential handover が有効なときだけ `true`: 公開の入口が `/x402/v1/handover` の経路も受ける（`docs/handover-hosted-enable.md` §4）。 */
+  readonly x402HandoverEntry?: true;
 }
 
 export interface RunningHost {
@@ -325,9 +332,16 @@ export function hostPlanOf(options: HostOptions, env: Readonly<Record<string, st
   } catch {
     throw new HostPlanError("env");
   }
+  // credential handover（`docs/handover-hosted-enable.md`）: 入口が求め、host の env が止めていないときだけ。保管の場所は journal の隣（永続のボリュームの中）。
+  let handover: boolean;
+  try {
+    handover = hostedHandoverOf(env, options.activation, options.handover === true);
+  } catch {
+    throw new HostPlanError("env");
+  }
   let config: Record<string, unknown>;
   try {
-    config = routerConfigOf(configEnv, receiver, mppInboundEnabled, rails);
+    config = routerConfigOf(configEnv, receiver, mppInboundEnabled, handover ? { ...rails, handover: { vaultDir: path.join(path.dirname(journalPath), HOSTED_HANDOVER.vaultDirName) } } : rails);
   } catch {
     throw new HostPlanError("config");
   }
@@ -386,6 +400,7 @@ export function hostPlanOf(options: HostOptions, env: Readonly<Record<string, st
     childScript: PUBLIC_ROUTER_PROCESS,
     ...(facilitator === undefined ? {} : { facilitator }),
     ...(hostedExact === undefined ? {} : { x402EntryRouteIds: [HOSTED_EXACT.routeId] }),
+    ...(handover ? { x402HandoverEntry: true as const } : {}),
   };
 }
 
@@ -737,7 +752,7 @@ export async function startHost(
   const x402Proxy =
     plan.x402EntryRouteIds === undefined
       ? undefined
-      : createX402Proxy({ routeIds: plan.x402EntryRouteIds, childBaseUrl: router.baseUrl, principalId: "judge", token: "public", sourceOf: (req) => sourceOfRequest(req.headers, req.socket.remoteAddress), note });
+      : createX402Proxy({ routeIds: plan.x402EntryRouteIds, ...(plan.x402HandoverEntry === true ? { handover: { pays: ["zusdc"] } } : {}), childBaseUrl: router.baseUrl, principalId: "judge", token: "public", sourceOf: (req) => sourceOfRequest(req.headers, req.socket.remoteAddress), note });
   const ingress = createMcpIngress({
     note,
     drain,
@@ -793,6 +808,8 @@ async function start(): Promise<void> {
     bind: "0.0.0.0",
     port: Number(process.env["PORT"] ?? "8787"),
     journalPath: publicJournalPathOf(process.env),
+    // credential handover（zUSDC で払うプロファイル 1 つ。`docs/handover-hosted-enable.md`）。止めるのは定数か、host の env `SUBETHA_HANDOVER=off`。
+    handover: HOSTED_HANDOVER.enabled,
   });
 }
 
