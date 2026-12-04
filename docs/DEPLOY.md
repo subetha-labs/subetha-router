@@ -1042,6 +1042,19 @@ site に `log` の指定は無く access log は出ていないが、それは�
 - **設定値を変えると、変更の前の quote では払えない**（指紋）。`maxPerDay`・`ethPriceMaxAgeDays`・ETH の価格の変更では変わらない。固定の額に戻すのは欄を消した image（発行済みの式の quote は払えなくなる: 先に受付を止めて未解決 0 を確かめる）。
   **式の記録（`source.pricing`）を持つ journal を、この変更より前の image に戻すときも同じ**（古い image は欄を無視し、指紋の違いで支払いを断る）。
 
+### 2j. credential handover（zUSDC で払い、上流用の署名を受け取る口）— **code は入った。本番への配備はまだ（記録なし）**
+
+要件と設計・値・手順: `docs/handover-hosted-enable.md`。出すのは zUSDC のプロファイル 1 つ（`ho-zusdc`）だけで、受信は §2i の配線（tenant `router-hosted`・自前の settle 先）をそのまま使う。host に足す秘密は無い。
+
+- 定数: `tools/remote-mcp-config.ts` の `HOSTED_HANDOVER`（`enabled: true`、上流の上限 10,000、手数料 3,000、購入の通算 40 件）。
+- **image を作り直さずに止める・出す**: host の env `SUBETHA_HANDOVER`（`off` で、この口の全てのパスが 404。行を消すと定数のまま）。変えた後は同じ image で container を作り直す。
+- **入れ替えは 2 段**（§2i と同じ理由）: まず `SUBETHA_HANDOVER=off` を入れた状態で image を入れ替え、確かめてから行を消して作り直す。
+- **第 2 段より後は、この口を知らない image（PR #232 より前）へ戻さない**。止めるのは `SUBETHA_HANDOVER=off`。
+- 注文の作成の総数（300）と未解決の枠（8）は §2i の静的 route と共有する。配備の前に inspect で残りを読む。
+- 保管: `/var/lib/subetha-router/handover-vault`（0700／0600、uid 10001）。署名の値はここにだけある。バックアップや共有の場所に置かない。
+
+**記録**: （配備した担当が書く: image の tag の前後、2 つの段の時刻と結果、実購入の `paymentId` と取引、確かめたこと・確かめていないこと、rollback の container。）
+
 ## 3. 動作確認
 
 ```sh
