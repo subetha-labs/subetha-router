@@ -1042,7 +1042,7 @@ site に `log` の指定は無く access log は出ていないが、それは�
 - **設定値を変えると、変更の前の quote では払えない**（指紋）。`maxPerDay`・`ethPriceMaxAgeDays`・ETH の価格の変更では変わらない。固定の額に戻すのは欄を消した image（発行済みの式の quote は払えなくなる: 先に受付を止めて未解決 0 を確かめる）。
   **式の記録（`source.pricing`）を持つ journal を、この変更より前の image に戻すときも同じ**（古い image は欄を無視し、指紋の違いで支払いを断る）。
 
-### 2j. credential handover（zUSDC で払い、上流用の署名を受け取る口）— **code は入った。本番への配備はまだ（記録なし）**
+### 2j. credential handover（zUSDC で払い、上流用の署名を受け取る口）— **本番で有効（2026-12-04 05:03Z から。`b-683f970`。下の記録）**
 
 要件と設計・値・手順: `docs/handover-hosted-enable.md`。出すのは zUSDC のプロファイル 1 つ（`ho-zusdc`）だけで、受信は §2i の配線（tenant `router-hosted`・自前の settle 先）をそのまま使う。host に足す秘密は無い。
 
@@ -1053,7 +1053,25 @@ site に `log` の指定は無く access log は出ていないが、それは�
 - 注文の作成の総数（300）と未解決の枠（8）は §2i の静的 route と共有する。配備の前に inspect で残りを読む。
 - 保管: `/var/lib/subetha-router/handover-vault`（0700／0600、uid 10001）。署名の値はここにだけある。バックアップや共有の場所に置かない。
 
-**記録**: （配備した担当が書く: image の tag の前後、2 つの段の時刻と結果、実購入の `paymentId` と取引、確かめたこと・確かめていないこと、rollback の container。）
+**記録（2026-12-04 05:02Z〜05:04Z。`b-0f4c617` → `b-683f970`。オーナーの「B. hosted の Router に配備して試す で進めましょう」と、PR #232・#233 の merge）**
+
+- **image**: main `683f970`（PR #233 の merge。tree は レビュー済みの `3194454` と同じ）を `git archive origin/main` から手元の arm64 で build し、`docker save`／`load` で host へ。layer の一覧の hash は手元と host で一致（`38f4a2db…f274`）。
+- **直前の確認（05:00Z。読み取りだけ）**: 公開は `b-0f4c617`（6 日、healthy）。inspect `--remote` は 27 件・未解決 0・不一致 0（注文の作成の残り 273）。Caddy の全体の `log default` に `request>uri delete` があり、既存の `http.log.error` の 4 行に `uri` は無い。公開の一覧（hosted MCP の `subetha_router_list_routes`）を控えた。
+- **ETH の価格の更新**: `SUBETHA_EXACT_ETH_PRICE_AT` が 2026-12-03T06:17:54Z に切れ、静的な zUSDC の route は 503 `pricing_unavailable` を返していた。第 1 段の env の変更で `SUBETHA_EXACT_ETH_PRICE=1572000000`（Coinbase 1,571.99・Kraken 1,571.67、05:01:59Z の読み。前は `1700000000`）と `SUBETHA_EXACT_ETH_PRICE_AT=2026-12-04T05:01:59Z` にした。次に切れるのは **2026-12-11T05:01:59Z**。
+- **第 1 段（止めたまま入れ替える）**: env の backup `/etc/subetha-router.env.bak-20261204T050210Z`。足した行は `SUBETHA_HANDOVER=off`、変えた行は上の 2 つ（計 27 行、root 600）。`swap-image.sh subetha-router:b-683f970`: 05:02:18Z〜05:02:30Z、exit 0。rollback は `subetha-router-prev-20261204T050218Z`（`b-0f4c617`）。
+  確かめたこと: `/healthz` ok、公開の一覧が入れ替えの前とバイト単位で同じ、`GET /x402/v1/handover` が 404、静的な zUSDC の route が 402（価格の更新が効いた。未払いの注文を 1 つ作った）、MPP → x402 の静的 route の quote が 1 件通る（支払いなし）、egress の検査が合格、`could not start` 0。
+- **第 2 段（開ける）**: env の backup `/etc/subetha-router.env.bak-20261204T050258Z`。`SUBETHA_HANDOVER` の行を消した（26 行）。同じ image で作り直し: 05:02:58Z〜05:03:10Z、exit 0。rollback の container は `subetha-router-prev-20261204T050258Z`（`b-683f970`、止めた状態の env で作られたもの）。
+  確かめたこと: `GET /x402/v1/handover` が 200（プロファイルは `zusdc` だけ、`resourceUrl` は公開の origin、上流の上限 10,000、手数料 3,000）、`usdc` のパスが 404、公開の一覧が入れ替えの前と同じ、`/var/lib/subetha-router/handover-vault` が 0700・uid 10001。
+- **公開が閉じていた時間**: 段ごとに約 12 秒（`swap-image.sh` の開始から終了まで）。進行中の購入は無かった。
+- **実購入 1 件（05:03:32Z〜05:03:39Z。手を加えていない `@x402/fetch` + `@x402/evm`、公開の URL）**: `paymentId` `dec7fe12-4331-4ef5-bc10-e0d3f4037ee5`。402 → 署名 1 回 → 200（計 4.5 秒）。額は 4,000 zUSDC（上流 1,000 + 手数料 3,000）、受取先は Coordinator が注文ごとに出したアドレス。
+  受信の settle の取引 `0x2f85409d47229157ac47c7c472fc9dc8185063975ed9a2c47037d164d4981df0`（自前の settle 先が送った。status success）。返ったヘッダで買い手が上流を自分で呼び、200 と領収（payer は Router の送信鍵のアドレス、取引 `0x77879a82e046384a23dc9d2ec00dd5c260a2a24633f003d73c9aede70db9194a`、status success）。
+  journal の行の順: `created` → `source_credential_bound` → `source_pending` → `handover_budget_reserved` → `source_settled` → `source_released` → `handover_issuance_reserved` → `handover_issued` → `source_completed`。
+  inspect `--remote`: この注文は settle `settled`・release `released`・complete `completed`（1 回）、不一致 0。同じ URL の素の GET は同じ値を返し、challenge は無い。
+  保管は 1 ファイル（0600、uid 10001）。署名の値があるのは host の runtime の中でそのファイルだけ（件数だけの照合）。注文の値は runtime の全ファイル・container の log・`journalctl -u caddy` のどこにも無い（0 件）。
+- **入れ替えの後**: `/healthz` ok、静的な zUSDC の route は 402。inspect は 29 件・未解決 1（第 1 段の確認で作った未払いの注文。期限で閉じる）・不一致 0。その後の確認でもう 1 件の未払いの注文を作ったので、注文の作成は 300 のうち 30。
+- **確かめていないこと**: 取引の finality、止める口（`SUBETHA_HANDOVER=off`）を開けた後に入れた場合の hosted での動き（試験でだけ確かめている）、発行した署名の期限の後の保管の削除、未払いの 2 件の注文が期限で閉じたこと。
+- **止め方・戻し方**: 止めるのは env に `SUBETHA_HANDOVER=off` を足して `swap-image.sh subetha-router:b-683f970`（同じ image）。journal にこの口の購入が入ったので、**`b-0f4c617` より前へは戻さない**（`subetha-router-prev-20261204T050218Z` は使わない）。
+- **手順から外れた点**: container の log の照合の 1 回で、注文の値を host の shell の変数経由で `grep` の引数に渡した（ファイルには書いていない。process の一覧に一瞬載り得た）。ほかの照合は stdin から渡した。
 
 ## 3. 動作確認
 
