@@ -467,7 +467,9 @@ credential 値・record 本体・`revealed_prefix`・`intentB64` は決して含
   `reservePrivateIssuance` の二重一意性（同時 2 件・再起動・成否不明）、attest の受付手順（重複・別 digest・期限・進行中・容量）、期限 3 種、`#resolveInterrupted` と作業ディレクトリの再構成
   （record の回収）、射影・journal・診断の canary、設定の検査、Verifier ランナー（偽バイナリ: 期待引数・環境・addr-file・timeout・出力の上限）、符号化長と復号長の境界、控えの復元。
 - wire（`tests/wire/private-x402.test.ts`）: `SUBETHA_ZKTLS_LAB_DIR`（lab のバイナリ `phase5/runner/target/release/delivery`、SRS、fixture CA `phase5/.local/upstream-tlsn/crates/
-  tls-server-fixture/src/{test_server.crt,test_server.key,root_ca.crt}`）が無ければ skip。**実合成**（`composeRails` + `createRouterCore` + `startHttpServer` をテストプロセス内で。
+  tls-server-fixture/src/{test_server.crt,test_server.key,root_ca.crt}`）が無ければ skip。
+  2026-12-05 から既定はこのリポジトリの `zktls/`（公開ソース。バイナリ `zktls/runner/target/release/delivery`、SRS `zktls/srs/bn254_g1.dat`、fixture CA
+  `zktls/third_party/tlsn/crates/tls-server-fixture/src/…`。`zktls/README.md`、`docs/zktls-public-import.md`）。lab の配置も `SUBETHA_ZKTLS_LAB_DIR` で引き続き使える。**実合成**（`composeRails` + `createRouterCore` + `startHttpServer` をテストプロセス内で。
   T14 `dynamic-integration.test.ts` と同じ）に試験の差し替えだけを足す: `dynamicTransportHooksForTest`/`transportHooksForTest` = 公開アドレスを返す lookup（`publicLookup`）+
   `dialTo({"test-server.io": providerPort, "facilitator.other.test": …})` + `tls.ca = [root_ca.crt]`、`privateTrustForTest: "lab-fixture-ca"`。
   fixture: `verifying-facilitator`（EIP-3009 の署名を検証）、**新 fixture `tests/fixtures/private/zktls-provider.ts`**（HTTPS、lab の fixture 証明書 `test-server.io`（RSA）、

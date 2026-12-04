@@ -4,6 +4,7 @@ dist
 coverage
 .git
 .claude_workflow
+zktls
 .env
 .env.*
 *.pem
