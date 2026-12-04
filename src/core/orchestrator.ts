@@ -1651,6 +1651,9 @@ export async function createRouterCore(options: RouterCoreOptions): Promise<Rout
 
   /** 起動時の掃き出しの候補（設計 §4.5）: release あり・completed 無し・unreported 無しか一時・状態が終端の 3 つ。起動時に 1 回だけ snapshot する。 */
   const sweepCandidates: readonly Intent[] = store.all().filter((intent) => {
+    // credential handover の購入の complete は、その口の core の掃き出しだけが報告する（ここで拾うと同じ報告が 2 回届く。`docs/credential-handover-design.md` §5.6・§8）。
+    // 条件はその掃き出しの候補と同じ（`handover` 欄がある、または読めなかった）。
+    if (intent.handover !== undefined || intent.handoverInvalid === true) return false;
     const release = intent.source.release;
     if (release === undefined || release.completed !== undefined) return false;
     if (release.unreported !== undefined && !(COMPLETE_TRANSIENT_REASONS as ReadonlySet<string>).has(release.unreported.reason)) return false;

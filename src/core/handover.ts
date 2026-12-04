@@ -740,7 +740,8 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
           typeof inbound.rail.release === "function"
             ? await inbound.rail.release(settledIntent.source.offer, {
                 routeId: settledIntent.routeId,
-                deadlineMs: settledIntent.approvalDeadlineMs,
+                // release の期限は発行の期限 `issueBy`（設計 §4.2）。`acceptBy` にすると、`acceptBy` の間際に settle が済んだ購入に release の時間が残らない（adapter は `deadlineMs - 5 秒`までを使う）。
+                deadlineMs: recorded.issueBy,
                 ...(settledIntent.source.txRef === undefined ? {} : { sourceTxRef: settledIntent.source.txRef }),
               })
             : { outcome: "unknown", reason: "source_release_unknown" };

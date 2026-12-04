@@ -314,7 +314,7 @@ describe("release（zUSDC。設計 §5.4 の 1）: released でなければ未�
     expectUndelivered(h, o, await buy(h, o.presented, "zusdc"), "source_release_unknown");
   });
 
-  test("release には保存した offer と settle の txRef を渡す", async () => {
+  test("release には保存した offer と settle の txRef を渡す。期限は発行の期限 `issueBy`（`acceptBy` ではない）", async () => {
     const h = await start();
     const o = await order(h, "zusdc");
     const calls: unknown[] = [];
@@ -323,7 +323,7 @@ describe("release（zUSDC。設計 §5.4 の 1）: released でなければ未�
       return { outcome: "released", deliveryKey: "dk-9", txRef: TX_REF, eventId: EVENT_ID };
     };
     expect((await buy(h, o.presented, "zusdc")).kind).toBe("issued");
-    expect(calls).toEqual([{ offer: o.offer, context: { routeId: ZUSDC_PROFILE_ID, deadlineMs: ACCEPT_BY, sourceTxRef: TX_REF } }]);
+    expect(calls).toEqual([{ offer: o.offer, context: { routeId: ZUSDC_PROFILE_ID, deadlineMs: ISSUE_BY, sourceTxRef: TX_REF } }]);
     expect(h.exact.completeCalls).toEqual([{ deliveryKey: "dk-9", outcome: "delivered" }]);
   });
 });
