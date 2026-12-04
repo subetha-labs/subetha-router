@@ -1,15 +1,18 @@
 /**
- * zkTLS lab（別リポジトリ・読み取り専用）の所在と、`delivery` バイナリの実行（試験基盤）。
+ * Where the zkTLS `delivery` binary and its fixtures are, and how tests run it (test support).
  *
- * - `SUBETHA_ZKTLS_LAB_DIR`（既定 `~/.worktrees/subetha-zktls-router/private-payment-binding-20261017`）: バイナリ `phase5/runner/target/release/delivery`、
- *   fixture CA `phase5/.local/upstream-tlsn/crates/tls-server-fixture/src/{root_ca.crt,test_server.crt,test_server.key}`。
- * - `SUBETHA_ZKTLS_SRS_DAT`（既定 `~/ghq/github.com/subetha-labs/subetha-zktls-router/tools/srs/bn254_g1.dat`）。
- * 無ければ wire は skip（skip は合格ではなく「未検証」）。
+ * - `SUBETHA_ZKTLS_LAB_DIR` (default: this repository's `zktls/`, built per `zktls/README.md`). Two layouts:
+ *   - `zktls/`: binary `runner/target/release/delivery`, fixture CA `third_party/tlsn/crates/tls-server-fixture/src/{root_ca.crt,test_server.crt,test_server.key}`
+ *     (written by `zktls/fetch-tlsn.sh`).
+ *   - the earlier private lab checkout: binary `phase5/runner/target/release/delivery`, fixture CA `phase5/.local/upstream-tlsn/crates/tls-server-fixture/src/…`.
+ * - `SUBETHA_ZKTLS_SRS_DAT` (default `zktls/srs/bn254_g1.dat`, written by `zktls/fetch-srs.sh`).
+ * Missing files skip the wire tests (a skip is "not verified", not a pass).
  */
 import { execFile } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import os from "node:os";
 import path from "node:path";
+
+import { defaultSrsPath, deliveryBinIn, REPO_ZKTLS_DIR } from "../../../tools/private-payer.js";
 
 export interface LabPaths {
   readonly available: boolean;
@@ -24,10 +27,11 @@ export interface LabPaths {
 }
 
 export function labPaths(): LabPaths {
-  const labDir = process.env["SUBETHA_ZKTLS_LAB_DIR"] ?? path.join(os.homedir(), ".worktrees/subetha-zktls-router/private-payment-binding-20261017");
-  const bin = path.join(labDir, "phase5/runner/target/release/delivery");
-  const srs = process.env["SUBETHA_ZKTLS_SRS_DAT"] ?? path.join(os.homedir(), "ghq/github.com/subetha-labs/subetha-zktls-router/tools/srs/bn254_g1.dat");
-  const caDir = path.join(labDir, "phase5/.local/upstream-tlsn/crates/tls-server-fixture/src");
+  const labDir = process.env["SUBETHA_ZKTLS_LAB_DIR"] ?? REPO_ZKTLS_DIR;
+  const bin = deliveryBinIn(labDir);
+  const srs = defaultSrsPath();
+  const publicLayout = existsSync(path.join(labDir, "runner/Cargo.toml"));
+  const caDir = path.join(labDir, publicLayout ? "third_party/tlsn/crates/tls-server-fixture/src" : "phase5/.local/upstream-tlsn/crates/tls-server-fixture/src");
   const rootCa = path.join(caDir, "root_ca.crt");
   const serverCert = path.join(caDir, "test_server.crt");
   const serverKey = path.join(caDir, "test_server.key");

@@ -14,6 +14,11 @@ coverage/
 runtime/
 .env.local
 
+# zkTLS delivery binary (zktls/): fetched upstream tlsn, the SRS download and Cargo build output
+zktls/third_party/
+zktls/srs/
+zktls/runner/target/
+
 # Cloudflare Workers の Provider（providers/x402-workers）: wrangler の作業領域と手元の secret
 providers/x402-workers/.wrangler/
 providers/x402-workers/.dev.vars*

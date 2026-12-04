@@ -1,0 +1,74 @@
+{
+  "role": "verifier",
+  "pid": 4242,
+  "listen_addr": "127.0.0.1:50001",
+  "peer_addr": "127.0.0.1:50002",
+  "order_id": "0000000000000000000000000000000000000000000000000000000000000000",
+  "target": {
+    "host": "test-server.io",
+    "port": 443,
+    "path": "/select"
+  },
+  "trust": "lab-fixture-ca",
+  "external_gate": false,
+  "server_name": "test-server.io",
+  "committed_hash_hex": "abababababababababababababababababababababababababababababababab",
+  "hash_alg": "SHA256",
+  "committed_range": [
+    120,
+    511
+  ],
+  "body_len": 391,
+  "len_sent": 300,
+  "len_received": 511,
+  "revealed_recv_headers": "HTTP/1.1 200 OK\r\nContent-Length: 391\r\n\r\n",
+  "http_framing": "content-length-identity-single-response",
+  "content_length": 391,
+  "mpc_tls_ms": 9876,
+  "session_wall_ms": 10001,
+  "order_digest": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+  "order_fixed_unix_ms": 1700000000000,
+  "tls_accept_unix_ms": 1700000001000,
+  "request": {
+    "framing": "phase5-post-json-canonical-v1",
+    "spec": {
+      "framing": "phase5-post-json-canonical-v1",
+      "method": "POST",
+      "content_type": "application/json",
+      "body_len": 88,
+      "body_commitment_hex": "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "executor_header": "X-Lab-Credential",
+      "max_executor_value_len": 64,
+      "payment_header": {
+        "name": "PAYMENT-SIGNATURE",
+        "value": "abc"
+      }
+    },
+    "revealed_prefix": "POST /select HTTP/1.1\r\nHost: test-server.io\r\n",
+    "prefix_range": [
+      0,
+      170
+    ],
+    "cred_range": [
+      170,
+      209
+    ],
+    "sep_range": [
+      209,
+      213
+    ],
+    "body_range": [
+      213,
+      300
+    ],
+    "cred_len": 39,
+    "sent_cred_hash_hex": "1212121212121212121212121212121212121212121212121212121212121212",
+    "sent_body_hash_hex": "3434343434343434343434343434343434343434343434343434343434343434"
+  },
+  "intent_binding": {
+    "intent_sha256": "5656565656565656565656565656565656565656565656565656565656565656",
+    "release_sha256": "7878787878787878787878787878787878787878787878787878787878787878",
+    "header_sha256": "9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a",
+    "inbound_tx": "0xbc"
+  }
+}

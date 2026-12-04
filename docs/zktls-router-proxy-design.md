@@ -242,6 +242,7 @@ Router が新たに得るのは TLS の暗号文（復号できない）・方�
 ## 17. lab との突き合わせ（T-X10）と実バイナリの wire（T-X11）、2026-10-26
 - lab の実装: worktree `subetha-zktls-router/private-payment-binding-20261017` の local commit `2e51fbb`（lab の担当セッションが実装。Codex レビュー 6 回目で APPROVE）。
   バイナリ `phase5/runner/target/release/delivery` の sha256 `610c7bca5b3154ab86da721f18ed3dd5b1cc0d297da96996d8530c8b2a50e15f`（作者が照合）。
+  2026-12-05: 同じソースを `zktls/` に公開（`docs/zktls-public-import.md`）。そこからのビルドはパスが違うのでハッシュも違う（macOS arm64 の値は同文書）。
 - 契約の照合（Codex の照合の表は `.claude_workflow/local/proxy-impl-review3.md`）: `capabilities` は `{"tls_modes":["mpc","proxy"]}`（末尾の改行は JSON の解析で問題なし。Router の `readCapabilities` で実バイナリを読んで確認）、
   `verifier-serve` の proxy の 4 つの引数・`executor-session --tls-mode proxy`（`--connect` は拒否）・record の `tls_mode`/`provider_addr`（接続した socket の peer = Router の `dialAddr` と同じ表記）・
   `failure.json` の 3 語は §3・§5・§6・§7 の名前のとおり。**名前の差し替えは無い。**

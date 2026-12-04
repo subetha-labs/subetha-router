@@ -1,0 +1,50 @@
+[package]
+edition = "2024"
+# Imported from a private SubEtha Labs research repository, commit 2e51fbb: phase5/runner/Cargo.toml + phase3/runner/src.
+# Only the tlsn path dependencies and the bin path differ (layout); Cargo.lock is unchanged.
+name = "zktls-delivery-phase3"
+publish = false
+version = "0.0.0"
+
+[workspace]
+
+[dependencies]
+# Upstream tlsn (MIT OR Apache-2.0), unmodified, pinned at commit 5f67389de3f8962227fddffd71d78a852acc9b01,
+# fetched into ../third_party/tlsn by the fetch script (not vendored).
+tlsn = { path = "../third_party/tlsn/crates/tlsn", features = ["mozilla-certs"] }
+tls-server-fixture = { path = "../third_party/tlsn/crates/tls-server-fixture" }
+tlsn-server-fixture = { path = "../third_party/tlsn/crates/server-fixture/server" }
+tlsn-server-fixture-certs = { path = "../third_party/tlsn/crates/server-fixture/certs" }
+futures-rustls = "0.25"
+spansy = { git = "https://github.com/tlsnotary/tlsn-utils", rev = "64722f7" }
+
+noir = { git = "https://github.com/zkmopro/noir-rs", tag = "v1.0.0-beta.19", features = [
+  "barretenberg",
+] }
+
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc", "block-padding"] }
+sha2 = "0.10"
+ark-bn254 = { version = "0.5", default-features = false, features = ["curve"] }
+ark-grumpkin = { version = "0.5", default-features = false }
+ark-ec = { version = "0.5", default-features = false }
+ark-ff = { version = "0.5", default-features = false }
+ark-std = { version = "0.5", default-features = false }
+rand = "0.8"
+
+anyhow = "1.0"
+futures = "0.3"
+hex = "0.4"
+http-body-util = "0.1"
+hyper = { version = "1.1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.38", features = ["rt", "rt-multi-thread", "macros", "net", "io-std", "fs"] }
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+[[bin]]
+name = "delivery"
+path = "src/main.rs"

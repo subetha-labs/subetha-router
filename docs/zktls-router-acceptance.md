@@ -14,7 +14,7 @@
 
 | 項目 | 値・確認 |
 |---|---|
-| lab | `SUBETHA_ZKTLS_LAB_DIR`（既定 `~/.worktrees/subetha-zktls-router/private-payment-binding-20261017`）。バイナリ `phase5/runner/target/release/delivery`（sha256 `1b3180c8…f18f` = MPC 型だけの旧版。proxy 型に対応した版は `610c7bca…e15f`、lab の main `2e51fbb`）、SRS `SUBETHA_ZKTLS_SRS_DAT`（既定 `~/ghq/github.com/subetha-labs/subetha-zktls-router/tools/srs/bn254_g1.dat`、sha256 `7eaff854…fb25`）。Router は起動時に両方の sha256 を設定値と照合し、違えば起動しない |
+| lab | `SUBETHA_ZKTLS_LAB_DIR`（既定 `~/.worktrees/subetha-zktls-router/private-payment-binding-20261017`）。バイナリ `phase5/runner/target/release/delivery`（sha256 `1b3180c8…f18f` = MPC 型だけの旧版。proxy 型に対応した版は `610c7bca…e15f`、lab の main `2e51fbb`）、SRS `SUBETHA_ZKTLS_SRS_DAT`（既定 `~/ghq/github.com/subetha-labs/subetha-zktls-router/tools/srs/bn254_g1.dat`、sha256 `7eaff854…fb25`）。Router は起動時に両方の sha256 を設定値と照合し、違えば起動しない。**2026-12-05 から**: 既定はこのリポジトリの `zktls/`（同じソースの公開版。`zktls/README.md` の手順でビルドし、バイナリ `zktls/runner/target/release/delivery`、SRS `zktls/srs/bn254_g1.dat`。payer tool は `SUBETHA_ZKTLS_DELIVERY_BIN` も受ける）。新しいバイナリの sha256 は `docs/zktls-public-import.md` |
 | Router と Payer | **同一ホスト**（Verifier は loopback にしか listen しない。設計 §12） |
 | 受信レグ | Base Sepolia USDC（`eip155:84532`、`0x036C…CF7e`）。facilitator は公式 `https://www.x402.org/facilitator`（`ROUTER_X402_INBOUND_FACILITATOR_URL`） |
 | 送信レグの鍵 | Router の運用者鍵: x402 は `SUBETHA_OUTBOUND_X402_KEY`、Tempo は `SUBETHA_OUTBOUND_MPP_KEY`（+ `SUBETHA_TEMPO_RPC_URL`、認証付きを推奨）。`tools/remote-router-process.ts` が env から読んで能力として注入する（`src/**` は env から鍵を読まない） |

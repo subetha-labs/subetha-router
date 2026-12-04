@@ -32,9 +32,8 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { decodeEventLog, encodeFunctionData, parseAbi } from "viem";
 
@@ -213,11 +212,29 @@ interface Checkpoint {
   progress?: { paymentId?: string; purchaseAttempted?: boolean; handedOver?: boolean; sessionDone?: boolean; attested?: boolean; payerAddress?: string; /** subetha 受信: credential に載せた burn の tx hash（小文字）。 */ burnTxHash?: string };
 }
 
+/** This repository's `zktls/` directory (the public source of the `delivery` binary, `zktls/README.md`). */
+export const REPO_ZKTLS_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "zktls");
+
+/** Default directory that holds the `delivery` binary: `SUBETHA_ZKTLS_LAB_DIR`, else this repository's `zktls/`. */
 export function defaultLabDir(): string {
-  return process.env["SUBETHA_ZKTLS_LAB_DIR"] ?? path.join(os.homedir(), ".worktrees/subetha-zktls-router/private-payment-binding-20261017");
+  return process.env["SUBETHA_ZKTLS_LAB_DIR"] ?? REPO_ZKTLS_DIR;
 }
+/** Default SRS: `SUBETHA_ZKTLS_SRS_DAT`, else `zktls/srs/bn254_g1.dat` (written by `zktls/fetch-srs.sh`). */
 export function defaultSrsPath(): string {
-  return process.env["SUBETHA_ZKTLS_SRS_DAT"] ?? path.join(os.homedir(), "ghq/github.com/subetha-labs/subetha-zktls-router/tools/srs/bn254_g1.dat");
+  return process.env["SUBETHA_ZKTLS_SRS_DAT"] ?? path.join(REPO_ZKTLS_DIR, "srs/bn254_g1.dat");
+}
+/**
+ * The `delivery` binary inside a directory. Two layouts: this repository's `zktls/` (`runner/Cargo.toml` present →
+ * `runner/target/release/delivery`) and the earlier private lab checkout (`phase5/runner/target/release/delivery`).
+ */
+export function deliveryBinIn(dir: string): string {
+  return existsSync(path.join(dir, "runner/Cargo.toml")) ? path.join(dir, "runner/target/release/delivery") : path.join(dir, "phase5/runner/target/release/delivery");
+}
+/** The binary to run: an explicit directory (`--lab-dir` / option) wins; else `SUBETHA_ZKTLS_DELIVERY_BIN`; else the default directory. */
+export function resolveDeliveryBin(labDir: string | undefined): string {
+  if (labDir !== undefined) return deliveryBinIn(labDir);
+  const bin = process.env["SUBETHA_ZKTLS_DELIVERY_BIN"];
+  return bin !== undefined && bin !== "" ? bin : deliveryBinIn(defaultLabDir());
 }
 
 function sha256Hex(bytes: Buffer | string): string {
@@ -468,8 +485,7 @@ function argsOf(options: PrivatePayerOptions, inbound: NonNullable<PrivatePayerO
 export async function runPrivatePayer(options: PrivatePayerOptions): Promise<PrivatePayerRun> {
   const log = options.log ?? ((line: string) => process.stderr.write(`${line}\n`));
   const now = options.now ?? Date.now;
-  const labDir = options.labDir ?? defaultLabDir();
-  const bin = path.join(labDir, "phase5/runner/target/release/delivery");
+  const bin = resolveDeliveryBin(options.labDir);
   const srs = options.srsPath ?? defaultSrsPath();
   const inbound = options.inbound ?? { network: PRIVATE_INBOUND_NETWORK, asset: PRIVATE_INBOUND_ASSET, maxTotal: String(BigInt(options.outbound.maxAmount) + 1000n) };
   mkdirSync(options.outDir, { recursive: true, mode: 0o700 });
@@ -489,7 +505,7 @@ export async function runPrivatePayer(options: PrivatePayerOptions): Promise<Pri
   };
 
   // 0. 前提: バイナリ・SRS、支払い範囲の記録（実 Provider）。
-  if (!existsSync(bin) || !existsSync(srs)) return fail("prerequisites", "lab delivery binary or SRS not found (SUBETHA_ZKTLS_LAB_DIR / SUBETHA_ZKTLS_SRS_DAT)");
+  if (!existsSync(bin) || !existsSync(srs)) return fail("prerequisites", "delivery binary or SRS not found (zktls/README.md; SUBETHA_ZKTLS_DELIVERY_BIN / SUBETHA_ZKTLS_LAB_DIR / SUBETHA_ZKTLS_SRS_DAT)");
   if (options.trust === "mozilla") {
     if (options.connect !== undefined) return fail("prerequisites", "--connect is a fixture-only option and cannot be used with --trust mozilla");
     if (options.scopeFile === undefined || !existsSync(options.scopeFile)) return fail("prerequisites", "a payment scope record (--scope-file) is required before any live payment (AGENTS.md)");
@@ -1304,8 +1320,7 @@ export async function recoverPrivatePayer(options: PrivatePayerRecoverOptions): 
     writePrivate(recordFile, recordBytes);
     const bundleFile = path.join(options.outDir, "bundle.json");
     const orderFinal = path.join(options.outDir, "order_final.json");
-    const labDir = options.labDir ?? defaultLabDir();
-    const bin = path.join(labDir, "phase5/runner/target/release/delivery");
+    const bin = resolveDeliveryBin(options.labDir);
     const srs = options.srsPath ?? defaultSrsPath();
     if (options.decryptForTest !== undefined || (existsSync(bundleFile) && existsSync(orderFinal) && existsSync(bin) && existsSync(srs))) {
       const result = options.decryptForTest !== undefined ? await options.decryptForTest() : await decryptLocally(bin, srs, { host: checkpoint.args.host, path: checkpoint.args.path }, path.join(options.outDir, "keys"), orderFinal, recordFile, bundleFile, path.join(options.outDir, "intent.json"), path.join(options.outDir, "release.json"));

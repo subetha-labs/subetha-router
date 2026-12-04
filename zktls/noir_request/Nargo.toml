@@ -1,0 +1,9 @@
+[package]
+name = "request_binding"
+type = "bin"
+authors = ["subetha-zktls-delivery-spike phase3"]
+compiler_version = ">=1.0.0"
+
+[dependencies]
+# Same pinned SHA-256 library as the delivery circuit and upstream tlsn crates/examples-zk/noir.
+sha256 = { tag = "v0.3.0", git = "https://github.com/noir-lang/sha256" }
