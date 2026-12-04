@@ -33,3 +33,65 @@ v1 は Codex（`gpt-6-astra`、CLI、`.claude_workflow/local/ch-tasks-review1.md
 | must: 単独の合成の完了条件が無い | T-7（起動と照合）と T-8（両方の資産の wire）に追加 |
 | should: T-4 の回帰の表 | 束縛の有無ごとに、一致は通り不一致は外への呼び出しの前に断る |
 | should: T-6 が大きい | T-6a〜T-6d に分けた |
+
+## 実施の記録（2026-12-04）
+
+冒頭の「実購入（testnet）、push、PR、hosted への配備は含まない」は、オーナーの 2026-12-04 の指示（ハッカソンの期間中は、testnet と秘密鍵を使う操作・検証を確認なしで進めてよい）で置き換わった: **testnet の実購入と task branch の push は範囲に入った。merge は入っていない**（オーナーの明示の指示が要る）。hosted への配備はしていない。
+
+### タスクごとの commit（`5b0aef4..HEAD`、branch `task/credential-handover`）
+
+| タスク | commit | 内容 |
+|---|---|---|
+| T-0 | なし | 基準の記録（`.claude_workflow/local/`、git の外） |
+| T-1 | `71c2039` | 設定。単体 100 件 |
+| T-2 | `2d7fa0b` | store・intent・budget。単体 29 件 |
+| T-3 | `a6bb3f2` | 保管。単体 23 件 |
+| T-5 | `f1e55b8` | 送信 rail の切り出し。単体 10 件 |
+| T-4 | `d9851c5` | 受信 adapter と `to` の検査。単体 20 件。設計 §5.3・SR-H2 の訂正（`authorization` の無い payload はこれまでどおり通す） |
+| レビューの反映 | `dc50606`、`c84e77c` | Codex 実装レビュー 1 回目（REVISE、must 3）: 保管の一時ファイルと枠、受取先を入口の種類をまたいで使い回さない規則、受信の資産の組の制約 |
+| T-6a | `2f85d91` | core の契約と注文の作成。単体 62 件 |
+| T-7b | `e040a98` | HTTP の入口。単体 145 件 |
+| T-7a | `15e0ce2` | 合成の土台と受取先の登録・起動時の検査。単体 23 件 |
+| T-6b | `d44b0ab` | 購入から settle まで。単体 50 件 |
+| T-6c・T-6d | `66cc57d` | 発行、照合と報告。単体 85 件 |
+| T-7c | `5b85734` | 配線。wire 12 件 |
+| T-8 | `3806b39` | 実物のクライアントの wire と再起動。wire 35 件。後追いの修正 2 件 |
+| T-9 | この記録を含む commit と、その直前の「レビュー 2 回目の反映」の commit | README の節、`docs/credential-handover-acceptance.md`、本記録 |
+
+### T-8 の結果
+
+- `tests/wire/handover-client.test.ts` 20 件、`tests/wire/handover-restart.test.ts` 15 件。計 35 件が通る（続けて 3 回）。`npm run types` は通る。
+- 全体（`npm test`、1 回）: **失敗 6、成功 4853、skip 33**。失敗の内訳:
+  - `tests/wire/guarded-transport.test.ts` の T-A5・T-A6・T-A8（3 件）: T-0 の基準にある失敗（`EADDRNOTAVAIL 127.0.0.2`。この機械の loopback の設定）。
+  - `tests/unit/diagnostics-sink.test.ts` の p99 の計時（3 件）: 負荷による揺れ。単独では 45 件すべて通る。
+  - この作業による失敗は無い。
+- sabotage: 印の無い x402 の preflight の `to` の検査を外すと、この口の credential が静的 route の facilitator まで届く試験が落ちる。印のある preflight の検査を外すと、逆向きの試験が落ちる。どちらも戻した。
+
+### T-8 で見つけて直したこと（`3806b39`）
+
+| 件 | 直す前 | 直した後 |
+|---|---|---|
+| 起動時の complete の掃き出し（`src/core/orchestrator.ts`） | 既存の掃き出しがこの口の購入も拾い、再起動の後に Coordinator への complete の報告が 2 回届いた | この口の購入（`handover` 欄がある、または読めなかった）を既存の掃き出しから外した。報告は 1 回で、さらに再起動しても増えない |
+| zUSDC の release の期限（`src/core/handover.ts`） | `acceptBy` を渡していた。`acceptBy` の間際に settle が済んだ購入は release の時間が残らず、`paid_data_unavailable` になった | 発行の期限 `issueBy` を渡す（設計 §4.2 のとおり）。同じ場面で 200 |
+
+### タスクの記述からの差
+
+- **T-8 の完了条件「`src/` が `@x402/fetch` を import していない」は、基準の commit の時点で成り立っていなかった**（送信 adapter の 4 ファイルが import している）。試験は、その 4 ファイルの集合を固定し、この口のファイルがそこに入っていないことを確かめる形にした。
+- **「`dynamic`・`private` の設定の無い構成」にも静的 route が 1 本は要る**（`router.routes` は空にできない）。最小の構成は、x402 の USDC の静的 route 1 本 + `handover`。
+- **zUSDC の注文は、`subetha-exact` の adapter の未解決の注文の上限（既定 3）を静的 route と共有する**。4 つ目の未払いの注文は 503。分けるかどうかは設計 §11 の未決の項目で、**オーナーの判断待ち**（試験の harness は上限を広げている）。
+- ほかの principal の支払いなしの GET は 404 ではなく 402（その principal の新しい注文になり、先の注文については何も分からない。設計 §4・§7 のとおり）。404 になるのは、credential つきの GET と状態の読み取り。
+- `validBefore` が offer の期限を越える credential の拒否の理由は `credential_mismatch`（`offer_expired` ではない）。試験は実際の値を固定した。
+- 「照合が済むまで受付を開かない」は間接に確かめている（実物の入口は照合の後にしか listen しない。listen の時点で照合の行があり、残り物のファイルが消えていること）。
+
+### 残っていること
+
+- **Codex の実装の最終レビュー（T-6〜T-8 の差分。`gpt-6-astra`、CLI、`.claude_workflow/local/ch-impl-review2.md`）: REVISE**（must 2、should 1）。
+  - must: 設定から `handover` の節を外して受取先を既存の入口に付け替えると、過去の受取先との照合を通らずに起動する → **反映**。照合は `handover` の設定の有無によらず必ず行う。
+  - must: 上流の URL が journal と 409 の本文に入る → **反映しない**。要件が秘密にするのは注文の値だけ（FR-H14）で、URL を journal に残すのは設計どおり。409 は、その URL を自分で送った相手に返る。レビューの依頼文が要件より厳しく書いていた。URL のクエリに秘密を持つ上流の扱いは、ハッカソンの後の整理（要件 §6）に加える。
+  - should: 別々の注文を同時に出すと未決済の昇格の上限を超える → **反映**。処理中の昇格を同期して数える。
+  - 指摘が無かった範囲: settle の前に署名しないこと、予算の予約、発行の一意性、再起動で verify・settle を送り直さないこと、支払いヘッダ付きの応答に challenge が無いこと。
+  - 反映の差分の再レビューは行っていない。
+- **testnet の実購入（2026-12-04）**: USDC は通過、zUSDC は未実施（Coordinator の tenant の登録が要る）。`docs/credential-handover-acceptance.md` §6。
+- testnet の実購入（USDC・zUSDC）: `docs/credential-handover-acceptance.md` §6 に記録する。
+- 再起動の試験は子プロセスを約 30 回起動する（約 22 秒）。停止点の検出は 20 秒の上限つきの待ちで、強い負荷の下では揺れる可能性がある。
+- 上流の fixture は署名を自分では検証しない（試験が、記録された支払いを後から検証する）。

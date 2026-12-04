@@ -443,6 +443,38 @@ What is different from the quote-first entry, and what to know before using it:
 - Keep the `X-Router-Payment-Id` response header (or `paymentId` in the body) to read the result later with `GET /v1/purchases/{paymentId}`.
 - x402 v1 (`X-PAYMENT`) is refused with 400. `@subetha/payer` does not list or pay this route.
 
+## Credential handover: the Router returns a payment header, the buyer calls the upstream (`GET /x402/v1/handover/...`, local, testnet)
+
+On every entry above the Router pays the upstream provider and returns the body. On this entry it does **not** call the provider
+with a payment: the buyer pays the Router, the Router signs an x402 `exact` (EIP-3009) payment for the upstream with its own outbound
+key, and returns that **header** to the buyer, who then sends the request to the upstream directly. The Router reads the upstream's
+price (unpaid requests only) and never sees the paid response. Off unless `router.handover` is in the config; it works without
+`router.dynamic` and `router.private`. Not on the hosted Router. Upstream: x402 on an EVM network, `GET` only.
+
+```
+GET /x402/v1/handover                                  description: profiles, fee rule, deadlines, disclosures
+GET /x402/v1/handover/{usdc|zusdc}/{order}/{target}    the order
+```
+
+- `usdc` is paid with Base Sepolia USDC (standard x402), `zusdc` with Base Sepolia zUSDC (`subetha-exact`, SubEtha v2).
+- `order` is 64 lowercase hex characters **created by the buyer** (random, one per purchase). It is the only thing that lets someone
+  read the result later, so treat it like a secret. `target` is the upstream URL in base64url.
+- A standard x402 v2 client (`@x402/fetch`) works unchanged: the first `GET` answers **402** with one `exact` requirement
+  (upstream price + the Router's fee), the client signs and resends the same URL, and the answer is **200** with
+  `{ paymentId, status: "credential_issued", upstream: { url, method }, header: { name, value }, expiresAt }`.
+  Send `header` to `upstream.url` yourself before `expiresAt`. zUSDC needs `spendControls.allowedAssets` as in the example above.
+- A plain `GET` of the same URL afterwards returns the same header again (no new payment, no new signature) until it expires
+  (**410** `handover_credential_expired`). Nothing is refunded if the upstream refuses the header or it expires unused.
+- A response to a request that carries `PAYMENT-SIGNATURE` is never a 402. Anything other than an issued header is **409** with the
+  public status; `payment_unresolved` and `payment_not_completed` are **not proof that nothing was paid**.
+- The returned header is a bearer value: the Router keeps it only in a private directory (`handover.vaultDir`, 0600 files) until it
+  expires, and never writes it, or the `order` value, to the journal or logs.
+- **Operators: never reuse a recipient address across entry kinds.** The USDC profile's `source.payTo` must be an address that no
+  route or dynamic profile receives at, now or in the past; the Router refuses to start otherwise.
+
+Config, local steps, the response table and the operating rule: `docs/credential-handover-acceptance.md`. Requirements and design:
+`docs/credential-handover-requirements.md`, `docs/credential-handover-design.md`.
+
 ## Where the detail went
 
 This file is the entry point. The working records live next to it:
@@ -457,6 +489,7 @@ This file is the entry point. The working records live next to it:
 | [`docs/zktls-router-thirdparty.md`](docs/zktls-router-thirdparty.md) | Private purchases against a third-party public-GET x402 Provider: compatibility conditions, unpaid pre-check tool (`tools/private-provider-precheck.ts`), `--provider-file` input path, owner gate (Japanese) |
 | [`docs/zktls-router-v2-inbound.md`](docs/zktls-router-v2-inbound.md) | Private purchases paid over the SubEtha V2 burn-sale inbound (`sourceRail: subetha`, settle `eventId` as the issuance identity, payer tool `--burn-tx-hash`, V2 zUSDC table row, joint live records §11/§12) (Japanese) |
 | [`docs/zktls-router-open-items.md`](docs/zktls-router-open-items.md) | Open items with the zkTLS lab (704 B payload cap, framing; lab's answers §A-4) and the V2 facilitator boundary (§B, agreements and joint-run outcomes) (Japanese) |
+| [`docs/credential-handover-requirements.md`](docs/credential-handover-requirements.md), [`docs/credential-handover-design.md`](docs/credential-handover-design.md), [`docs/credential-handover-tasks.md`](docs/credential-handover-tasks.md), [`docs/credential-handover-acceptance.md`](docs/credential-handover-acceptance.md) | Credential handover (the Router returns an upstream x402 payment header instead of calling the provider): requirements, design, task record, local steps and operating rule (Japanese) |
 | [`docs/`](docs/) | Requirements and design per phase (Japanese) |
 
 ## Sources and license
