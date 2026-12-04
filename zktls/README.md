@@ -31,6 +31,8 @@ zktls/
   noir_request/      request-binding circuit (Noir, with Noir tests) and target/request_binding.json
   fetch-tlsn.sh      fetches github.com/tlsnotary/tlsn at the pinned commit into third_party/tlsn (git-ignored)
   fetch-srs.sh       downloads the BN254 SRS into srs/bn254_g1.dat (git-ignored) and checks its sha256
+  fetch-libcxx.sh    Linux arm64 only: static LLVM libc++/libc++abi into third_party/libcxx (git-ignored), sha256-checked
+  cc-libcxx.sh       Linux arm64 only: linker wrapper that links them (set by build.sh)
   build.sh           cargo build/test --release --locked, remapping Rust source paths (--remap-path-prefix)
   third_party_licenses.py   writes THIRD_PARTY_LICENSES for a built binary
   licenses/          licence texts of the third-party Noir source embedded in the compiled circuits
@@ -65,9 +67,36 @@ built or downloaded by build scripts are outside it. Check the result with `stri
 `docs/zktls-public-import.md` had no home-directory path). A plain `cargo build --release --locked` in `runner/` also
 works, but embeds those paths.
 
-Linux arm64: the same sources have been built on Linux arm64 for a demo host, but **a build from this layout on Linux
-has not been verified yet**. The prebuilt Barretenberg library needs libc++ there (a static `libc++.a`/`libc++abi.a`
-and a linker wrapper); a recipe is not part of this directory yet.
+## Build (Linux arm64; verified on Amazon Linux 2023)
+
+The prebuilt Barretenberg library is compiled against LLVM libc++, which Amazon Linux 2023 (and most glibc
+distributions) do not ship. `fetch-libcxx.sh` takes the static `libc++.a` and `libc++abi.a` from the official LLVM
+20.1.8 release archive for Linux arm64 (`LLVM-20.1.8-Linux-ARM64.tar.xz`, 1,859,437,192 bytes, sha256
+`b855cc17d935fdd83da82206b7a7cfc680095efd1e9e8182c4a05e761958bef8`) into `third_party/libcxx/` (git-ignored; the
+archive itself is not kept; set `LLVM_ARCHIVE` to the path of a copy you already have). On Linux, `build.sh` then sets
+`cc-libcxx.sh` as the Cargo linker for `aarch64-unknown-linux-gnu` (unless `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER`
+is already set), which links them statically by absolute path. Other Linux architectures are refused (not verified).
+Cargo does not track the wrapper, the two archives or `ZKTLS_LINK_CC` (another C driver for the wrapper): after
+changing any of them, `touch runner/src/main.rs` before `./build.sh` so that the binary is linked again.
+
+Requirements (Amazon Linux 2023 arm64): `dnf install clang cmake pkgconf-pkg-config openssl-devel gcc gcc-c++ make git
+xz tar python3`, and `rustup` (the toolchain comes from `rust-toolchain.toml`). The same network access as on macOS,
+plus the LLVM archive download.
+
+```sh
+cd zktls
+./fetch-tlsn.sh
+./fetch-srs.sh
+./fetch-libcxx.sh        # -> third_party/libcxx/{libc++.a,libc++abi.a} (checks the archive sha256)
+./build.sh               # links with cc-libcxx.sh
+DELIVERY_SRS_DAT="$PWD/srs/bn254_g1.dat" ./build.sh test     # 69 Rust tests; add -- --test-threads=1 below ~4 GiB RAM
+runner/target/release/delivery capabilities
+python3 third_party_licenses.py                              # adds the libc++/libc++abi notices on Linux
+sha256sum runner/target/release/delivery
+```
+
+The binary's dynamic dependencies are only the system `libstdc++`, `libgcc_s`, `libm` and `libc` (libc++ is
+static). The verified build (container `amazonlinux:2023`, arm64) is recorded in `docs/zktls-public-import.md`.
 
 The binary is not bit-for-bit reproducible across machines (linker and toolchain differences). Pin the hash of the
 file you actually run (below).
