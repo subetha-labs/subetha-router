@@ -111,6 +111,11 @@ export interface IntentSource {
   readonly txRef?: string;
   /** 受信 settle の支払いイベントの識別子（x402 受信: authorization の nonce。秘匿購入の二重一意性 FR-Z06 (b) の材料）。 */
   readonly eventId?: string;
+  /**
+   * The inbound payer of a private purchase (`source_settled` row; EIP-3009 `from` of the settled authorization, EIP-55). Only
+   * private purchases paid over x402 on an EVM network carry it; rows written before `docs/witness-facts.md` do not. Never projected.
+   */
+  readonly payer?: string;
   readonly outcome?: string;
   /**
    * quote のときの「標準の署名が実行可能でいられる上限」（unix 秒。`created` の行。rail の `settleWindowOf`。`docs/subetha-exact-inbound-design.md` §4.2）。

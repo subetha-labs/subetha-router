@@ -167,6 +167,17 @@ describe("スイッチと定数", () => {
       expect(bad(() => undefined, { ...env, ROUTER_X402_ENTRY_BASE_URL: origin }), origin).toThrow("ROUTER_X402_ENTRY_BASE_URL");
     }
   });
+
+  test("ROUTER_PRIVATE_FACTS_PORT (`docs/witness-facts.md` §3): absent unless set; a port other than the main one; anything else stops start-up", () => {
+    const document = routerConfigOf(ENV_ON, RECEIVER, true, ON);
+    const env = { ROUTER_SUBETHA_EXACT_FACILITATOR_URL: TENANT, ROUTER_SUBETHA_EXACT_TOKEN_FILE: TOKEN_FILE };
+    expect(loadAsProduction(document, env).http).not.toHaveProperty("privateFactsPort");
+    expect(loadAsProduction(document, { ...env, ROUTER_PRIVATE_FACTS_PORT: "" }).http).not.toHaveProperty("privateFactsPort");
+    expect(loadAsProduction(document, { ...env, ROUTER_PRIVATE_FACTS_PORT: "8501" }).http.privateFactsPort).toBe(8501);
+    for (const value of ["0", "8500", "65536", "on", "-1", "85.1", " 8501"]) {
+      expect(() => loadAsProduction(document, { ...env, ROUTER_PRIVATE_FACTS_PORT: value }), value).toThrow("ROUTER_PRIVATE_FACTS_PORT must be");
+    }
+  });
 });
 
 describe("ホストの起動の計画", () => {
@@ -178,6 +189,8 @@ describe("ホストの起動の計画", () => {
     expect(plan.childEnv).toMatchObject({ ROUTER_SUBETHA_EXACT_FACILITATOR_URL: TENANT, ROUTER_SUBETHA_EXACT_TOKEN_FILE: TOKEN_FILE, ROUTER_X402_ENTRY_BASE_URL: "https://router.subethalabs.com" });
     expect(plan.x402EntryRouteIds).toEqual([HOSTED_EXACT.routeId]);
     expect(Object.keys((plan.config["router"] as { routes: Record<string, unknown> }).routes)).toContain(HOSTED_EXACT.routeId);
+    // The witness facts listener (`docs/witness-facts.md` §3) is never part of the hosted child's environment.
+    expect(Object.keys(plan.childEnv).filter((key) => key.startsWith("ROUTER_PRIVATE_FACTS"))).toEqual([]);
   });
 
   test("有効で env が無ければ計画を作らない（固定の理由 `env`）", () => {

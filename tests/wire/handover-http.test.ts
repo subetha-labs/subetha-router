@@ -142,6 +142,7 @@ function fakeRouterCore(calls: string[], status?: Projection): RouterCore {
     privateQuote: async () => seen("privateQuote", { ok: false, code: "private_disabled" }),
     privateAttest: async () => seen("privateAttest", { ok: false, code: "not_found" }),
     privateRecord: () => seen("privateRecord", { ok: false, code: "not_found" }),
+    privateFacts: () => seen("privateFacts", { ok: false, code: "not_found" }),
     close: async () => undefined,
   };
 }

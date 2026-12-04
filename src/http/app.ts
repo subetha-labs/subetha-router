@@ -45,6 +45,12 @@ export interface AppOptions {
    * （注文の値と上流の URL を書かない。設計 §3、要件 FR-H14）。
    */
   readonly note?: (message: string) => void;
+  /**
+   * A facts-only listener (`docs/witness-facts.md` §3; env `ROUTER_PRIVATE_FACTS_PORT`). It serves only
+   * `GET /internal/v1/private/purchases/{id}/facts` and answers 404 to everything else; the main listener never serves the facts
+   * route. `main.ts` binds this listener to 127.0.0.1 on its own port, so a proxy that forwards to the main port cannot reach it.
+   */
+  readonly factsOnly?: boolean;
 }
 
 /** R2 の body 上限。これを超える要求は読み切らずに切る。 */
@@ -316,6 +322,12 @@ export function createRequestListener(options: AppOptions): http.RequestListener
     // canonical は設定値。`Host` ヘッダからは導かないのでダミーの基点で解析する。
     const url = new URL(request.url ?? "/", "http://router.invalid");
     const segments = url.pathname.split("/").filter((segment) => segment !== "");
+
+    // The facts-only listener (`docs/witness-facts.md` §3) serves nothing else; its gate runs before authentication.
+    if (options.factsOnly === true) {
+      handleFacts(request, response, segments, url.search);
+      return;
+    }
 
     // クエリ付きは受け付けない（canonical はクエリ不可）。
     if (url.search !== "") {
@@ -647,6 +659,43 @@ export function createRequestListener(options: AppOptions): http.RequestListener
     return parsed as Record<string, unknown>;
   }
 
+  /**
+   * GET /internal/v1/private/purchases/{id}/facts (`docs/witness-facts.md` §3), on the facts-only listener. Defence in depth on top
+   * of that listener's own loopback bind: served only to a direct loopback peer that carries no forwarding header. Every refusal
+   * before authentication is the same 404 as an unknown path. The answer can hold the bearer final order: nothing is logged.
+   */
+  function handleFacts(request: http.IncomingMessage, response: http.ServerResponse, segments: readonly string[], search: string): void {
+    const paymentId = segments[4] ?? "";
+    const rawPath = request.url ?? "";
+    const shaped =
+      search === "" && segments.length === 6 && segments[0] === "internal" && segments[1] === "v1" && segments[2] === "private" && segments[3] === "purchases" && segments[5] === "facts" &&
+      /^[A-Za-z0-9._-]{1,64}$/.test(paymentId) && rawPath === `/internal/v1/private/purchases/${paymentId}/facts`;
+    if (!shaped || !isDirectLoopback(request)) {
+      sendError(response, 404, "not_found");
+      return;
+    }
+    if (request.method !== "GET") {
+      sendError(response, 405, "method_not_allowed", {}, { allow: "GET" });
+      return;
+    }
+    const auth = authenticate(request.headers, options.principals);
+    if (!auth.ok) {
+      sendError(response, 401, "unauthenticated", {}, { "www-authenticate": "Bearer" });
+      return;
+    }
+    const principalId = auth.principalId;
+    if (options.config.private === undefined) {
+      sendError(response, 404, "not_found");
+      return;
+    }
+    const outcome = options.core.privateFacts(paymentId, principalId, singleHeader(request.headers, "x-router-owner-key"));
+    if (!outcome.ok) {
+      sendError(response, outcome.code === "not_found" ? 404 : 409, outcome.code);
+      return;
+    }
+    sendJson(response, 200, outcome.facts);
+  }
+
   /** 送信元の識別（門の鍵）。MCP 層が必ず上書きするヘッダ。無ければ principal。 */
   function sourceOf(request: http.IncomingMessage, principalId: string): string {
     const source = singleHeader(request.headers, "x-router-source");
@@ -795,6 +844,16 @@ export function createRequestListener(options: AppOptions): http.RequestListener
     }
     sendError(response, status, code, extra);
   }
+}
+
+/** Headers a forwarding proxy adds; their presence means the request did not come straight from a loopback client. */
+const FORWARDING_HEADERS = ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "x-router-source", "via"] as const;
+
+/** A direct loopback connection (`docs/witness-facts.md` §3): the socket peer is loopback and no forwarding header is present. */
+export function isDirectLoopback(request: http.IncomingMessage): boolean {
+  const peer = request.socket.remoteAddress ?? "";
+  const loopback = peer === "::1" || /^(::ffff:)?127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(peer);
+  return loopback && FORWARDING_HEADERS.every((name) => request.headers[name] === undefined);
 }
 
 /** 入口の受信期限（設計 §7.1）。ヘッダと本文の受信に明示する。 */

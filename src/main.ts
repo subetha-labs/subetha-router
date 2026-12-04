@@ -2203,10 +2203,23 @@ async function startRouterComposed(config: RuntimeConfig, capabilities: RouterCa
     ...(handoverCore === undefined ? {} : { handover: handoverCore, note: (message: string) => process.stderr.write(`${message}\n`) }),
   });
 
+  // The facts-only listener for the witness gateway (`docs/witness-facts.md` §3): only when configured, always on 127.0.0.1, its own
+  // port (a proxy that forwards to the main port cannot reach it). If it cannot listen, start-up fails like the main listener.
+  let factsServer: Awaited<ReturnType<typeof startHttpServer>> | undefined;
+  if (config.http.privateFactsPort !== undefined) {
+    try {
+      factsServer = await startHttpServer({ drain, core, config: config.router, canonicalBaseUrl: config.http.canonicalBaseUrl, principals: config.principals, host: "127.0.0.1", port: config.http.privateFactsPort, factsOnly: true });
+    } catch (error) {
+      server.stopListening();
+      throw error;
+    }
+  }
+
   process.stdout.write(
     `${JSON.stringify({
       event: "listening",
       port: server.port,
+      ...(factsServer === undefined ? {} : { factsPort: factsServer.port }),
       host: config.http.host,
       mode: config.adapterMode,
       // どの証拠ラベルで走っているかを起動ログに残す（実決済を主張しない）。
@@ -2230,6 +2243,7 @@ async function startRouterComposed(config: RuntimeConfig, capabilities: RouterCa
     void (async () => {
       drain.close();
       server.stopListening();
+      factsServer?.stopListening();
       if (!(await drain.idle(drainTimeoutMs))) {
         // 診断の書き出しは短い上限つき（best effort。`router drain: timeout` の行と exit code は今のまま）。
         await closeDiagnosticsWithin(capabilities.diagnostics);
