@@ -90,7 +90,8 @@ v1 は Codex（`gpt-6-astra`、CLI、`.claude_workflow/local/ch-tasks-review1.md
   - must: 上流の URL が journal と 409 の本文に入る → **反映しない**。要件が秘密にするのは注文の値だけ（FR-H14）で、URL を journal に残すのは設計どおり。409 は、その URL を自分で送った相手に返る。レビューの依頼文が要件より厳しく書いていた。URL のクエリに秘密を持つ上流の扱いは、ハッカソンの後の整理（要件 §6）に加える。
   - should: 別々の注文を同時に出すと未決済の昇格の上限を超える → **反映**。処理中の昇格を同期して数える。
   - 指摘が無かった範囲: settle の前に署名しないこと、予算の予約、発行の一意性、再起動で verify・settle を送り直さないこと、支払いヘッダ付きの応答に challenge が無いこと。
-  - 反映の差分の再レビューは行っていない。
+  - **反映の差分の再レビュー（3 回目、`.claude_workflow/local/ch-impl-review3.md`）: REVISE**（should 2）。受取先の照合の修正は指摘なし。昇格の上限の数え方に 2 件: 保管の枠の確保が投げると数が残る、`created` が store に入った直後に二重に数える。**どちらも反映**（途中の購入を paymentId の集合で持ち、store にまだ無いものだけを数える。枠の確保を `try/finally` の中に入れる）。二重に数える側は、順序を固定して再現する試験は書けておらず、上限に余裕がある同時の購入が断られないことの試験だけを足した。この反映の再レビューは行っていない。
+  - 反映の後の全体の試験（`npm test`）: 6 件が失敗、4857 件が通過。失敗は基準の 3 件（`guarded-transport` T-A5・A6・A8）、負荷で揺れる `diagnostics-sink` の p99 の 2 件、`multirail-compose` の 1 件（単独では通過）。この口の変更によるものは無い。
 - **testnet の実購入（2026-12-04）**: USDC は通過、zUSDC は未実施（Coordinator の tenant の登録が要る）。`docs/credential-handover-acceptance.md` §6。
 - testnet の実購入（USDC・zUSDC）: `docs/credential-handover-acceptance.md` §6 に記録する。
 - 再起動の試験は子プロセスを約 30 回起動する（約 22 秒）。停止点の検出は 20 秒の上限つきの待ちで、強い負荷の下では揺れる可能性がある。

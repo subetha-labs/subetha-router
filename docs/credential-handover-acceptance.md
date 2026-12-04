@@ -206,8 +206,13 @@ Router は起動時に次を調べ、当たれば起動しない（`src/main.ts`
 
 設定で気を付ける点: USDC で受けて USDC で払うと、受信の合計と上流の額が同じ予算の区分に数えられる。`maxPerPurchase` は両方の合計（この購入では 3,000）以上にする。足りないと支払いの前に `per_purchase_limit` で断られる。
 
-証跡: 提出用リポジトリ `subetha-delegate` の `evidence/testnet-20261204-handover.json`。
+証跡: 提出用リポジトリ `subetha-labs/subetha-proof-of-call` の `evidence/testnet-20261204-handover.json`。
 
 ### 2026-12-04 zUSDC: 未実施
 
-Router は署名の前に 503 `source_offer_refused`（`unknown_tenant`）を返した。ローカルの Router 用の Coordinator の tenant が testnet の Coordinator から消えており、登録し直しが要る。zUSDC の経路は、合成の Coordinator を使う wire の試験（`tests/wire/handover-client.test.ts`、`tests/wire/handover-restart.test.ts`）でだけ確かめている。
+Router は署名の前に 503 `source_offer_refused`（`unknown_tenant`）を返した。理由は 2 つあり、どちらも運用者の側の作業が要る。
+
+- ローカルの Router 用の tenant `router-local` は、予定どおり Coordinator から削除されている（`docs/exact-settle-facilitator-requirements.md`）。新しい tenant には、運用者の招待の発行（Coordinator の host での操作）、Provider 専用の wallet、probe、activate が要る。
+- settle 先が無い。既定の x402.org の Base Sepolia の signer は gas が無い（2026-12-04 の時点で約 1.1e-7 ETH）。自前の settle facilitator は、呼び出し側 `router`・tenant `router-hosted` だけを受け付ける。
+
+zUSDC の経路は、合成の Coordinator を使う wire の試験（`tests/wire/handover-client.test.ts`、`tests/wire/handover-restart.test.ts`）でだけ確かめている。実購入は、hosted の Router（tenant `router-hosted`）に配備すれば試せる。

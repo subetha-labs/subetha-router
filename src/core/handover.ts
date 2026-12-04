@@ -250,8 +250,16 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
   const randomBytes = deps.randomBytes ?? ((size: number): Uint8Array => cryptoRandomBytes(size));
   const denyHosts = deps.denyHosts ?? [];
   let closed = false;
-  /** 上限の検査を通り、昇格の `created` がまだ store に入っていない購入の数（未決済の昇格の上限に足して比べる）。 */
-  let promotionsInFlight = 0;
+  /**
+   * 上限の検査を通り、昇格の途中にある購入の paymentId。未決済の昇格の上限には、このうち **まだ store に無いもの** だけを足して比べる
+   *（`created` が store に入った後は store の数が数えるので、二重に数えない）。
+   */
+  const promotionsInFlight = new Set<string>();
+  const promotionsNotYetStored = (): number => {
+    let count = 0;
+    for (const id of promotionsInFlight) if (store.byPaymentId(id) === undefined) count += 1;
+    return count;
+  };
 
   // 構成の検査: プロファイルごとに受信 rail があること。x402 の受信は `maxTimeoutSeconds` が要る（注文の受信の期限。設計 §4.2）。
   for (const profile of handover.profiles) {
@@ -1264,23 +1272,17 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
       // 4. 未決済の昇格の 1 日の上限（新しく昇格させるときだけ数える）と、保管の枠。足りなければ何も書かない。
       // 別々の注文の同時の購入が、どちらも `created` が store に入る前の数を読んで上限を越えないよう、昇格の途中の数を足して比べる
       //（検査と加算の間に await を置かない。Codex 実装レビュー 2 回目の should）。
-      if (promoted === undefined && store.unsettledHandoverPromotions(now()) + promotionsInFlight >= handover.limits.maxUnsettledPromotionsPerDay) {
+      if (promoted === undefined && store.unsettledHandoverPromotions(now()) + promotionsNotYetStored() >= handover.limits.maxUnsettledPromotionsPerDay) {
         return { kind: "handover_capacity", reason: "unsettled_promotions" };
       }
-      let inFlight = promoted === undefined;
-      if (inFlight) promotionsInFlight += 1;
-      /** 途中の数から外す（`created` が store に入った後、または昇格に至らない出口で。1 回だけ）。 */
-      const leaveFlight = (): void => {
-        if (!inFlight) return;
-        inFlight = false;
-        promotionsInFlight -= 1;
-      };
-      if (!vault.reserve(paymentId)) {
-        leaveFlight();
-        return { kind: "handover_capacity", reason: "vault_full" };
-      }
+      const inFlight = promoted === undefined;
+      if (inFlight) promotionsInFlight.add(paymentId);
       let stored = false;
+      let vaultReserved = false;
+      // 以後の全ての出口（保管の枠の確保が投げる場合を含む）で、途中の集合から外す。
       try {
+        if (!vault.reserve(paymentId)) return { kind: "handover_capacity", reason: "vault_full" };
+        vaultReserved = true;
         // 5. 昇格と結び付け（どちらも fsync を待つ）。予算の予約はまだ書かない。
         if (unpaid !== undefined) {
           // 直前の再確認（設計 §4.1）: journal の索引にこの digest が無いこと。
@@ -1290,8 +1292,6 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
           await journalAppend(paymentId, "created", unpaid.record);
           const created = store.byPaymentId(paymentId);
           if (created === undefined || created.handover === undefined || created.handover.orderDigest !== orderDigest || created.status !== "created") throw new JournalWriteError();
-          // `created` は store に入った（以後は `unsettledHandoverPromotions` が数える）。
-          leaveFlight();
           ledger.markPromoted(unpaid.quoteId);
           await stop("purchase_after_created", paymentId);
         }
@@ -1303,9 +1303,9 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
         stored = settledLeg.stored;
         return settledLeg.result;
       } finally {
-        leaveFlight();
-        // 発行に至らない全ての出口で保管の枠を返す。
-        if (!stored) releaseVault(paymentId);
+        if (inFlight) promotionsInFlight.delete(paymentId);
+        // 発行に至らない全ての出口で保管の枠を返す（枠を取れていたときだけ）。
+        if (vaultReserved && !stored) releaseVault(paymentId);
       }
     } catch (error) {
       if (!(error instanceof JournalWriteError)) throw error;

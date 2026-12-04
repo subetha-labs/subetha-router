@@ -473,6 +473,33 @@ describe("上限（設計 §5.1 の 1・4、要件 FR-H18・AC-10）: 外部接�
     expect((await buy(h, o.presented)).kind).toBe("payment_not_completed");
   });
 
+  test("保管の枠の確保が投げても、昇格の途中の数を残さない（Codex 実装レビュー 3 回目）", async () => {
+    const h = await start({ clock: new FakeClock(Math.floor(Date.now() / 1000) * 1000), limits: { maxUnsettledPromotionsPerDay: 1 } });
+    const o = await order(h);
+    const vault = h.vault as { reserve: (paymentId: string) => boolean };
+    const original = vault.reserve;
+    vault.reserve = () => {
+      throw new Error("reserve failed");
+    };
+    await buy(h, o.presented).catch(() => undefined);
+    vault.reserve = original;
+    expect(h.journal.records.length).toBe(0);
+    // 上限 1 のまま、同じ注文が昇格できる（数が残っていれば unsettled_promotions で断られる）。
+    h.x402.verifyImpl = async () => ({ isValid: false });
+    expect((await buy(h, o.presented)).kind).toBe("payment_not_completed");
+  });
+
+  test("上限に余裕があれば、別々の注文の同時の購入はどれも断られない（store に入った昇格を二重に数えない）", async () => {
+    const h = await start({ clock: new FakeClock(Math.floor(Date.now() / 1000) * 1000), limits: { maxUnsettledPromotionsPerDay: 2 } });
+    const a = await order(h);
+    const b = await order(h, "usdc", ALICE, ORDER_B, URL_B);
+    h.x402.verifyImpl = async () => ({ isValid: false });
+    const results = await Promise.all([buy(h, a.presented), buy(h, b.presented, "usdc", ALICE, ORDER_B, URL_B)]);
+    expect(results.map((result) => result.kind)).toEqual(["payment_not_completed", "payment_not_completed"]);
+    expect(h.x402.verifyCalls).toBe(2);
+    expect(h.store.unsettledHandoverPromotions(h.clock.now())).toBe(2);
+  });
+
   test("settle に至った昇格は未決済の数に入らない", async () => {
     const h = await start({ clock: new FakeClock(Math.floor(Date.now() / 1000) * 1000), limits: { maxUnsettledPromotionsPerDay: 1 } });
     const a = await order(h);
