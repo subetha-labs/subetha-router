@@ -58,6 +58,21 @@ export function eip3009AuthorizationOf(payload: unknown): Eip3009Authorization |
   return { from: out["from"]!, to: out["to"]!, value: out["value"]!, validAfter: out["validAfter"]!, validBefore: out["validBefore"]!, nonce: out["nonce"]!, signature };
 }
 
+/**
+ * The EIP-3009 `from` of a credential payload, in EIP-55 form (`docs/witness-facts.md` §2). `undefined` when the payload does not
+ * have the authorization shape or `from` is not an address. Reads only; it does not check the signature (the caller records it
+ * only for an authorization the rail already verified and settled).
+ */
+export function eip3009PayerOf(payload: unknown): string | undefined {
+  const authorization = eip3009AuthorizationOf(payload);
+  if (authorization === undefined || !/^0x[0-9a-fA-F]{40}$/.test(authorization.from)) return undefined;
+  try {
+    return getAddress(authorization.from);
+  } catch {
+    return undefined;
+  }
+}
+
 /** 手元の署名の検査（純粋）。復元した address が `from` と一致するか。例外は全て false。 */
 export async function eip3009LocallySigned(domain: Eip3009Domain, authorization: Eip3009Authorization): Promise<boolean> {
   try {

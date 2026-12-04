@@ -84,6 +84,7 @@ async function serve(script: Script) {
     privateQuote: async () => ({ ok: false, code: "private_disabled" }),
     privateAttest: async () => ({ ok: false, code: "not_found" }),
     privateRecord: () => ({ ok: false, code: "not_found" }),
+    privateFacts: () => ({ ok: false, code: "not_found" }),
     close: async () => undefined,
   };
   const server = http.createServer(createRequestListener({ core, config: CONFIG, canonicalBaseUrl: "http://router.invalid", principals: new Map([["alice", "tok"]]) }));

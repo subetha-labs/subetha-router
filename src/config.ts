@@ -627,6 +627,11 @@ export interface HttpConfig {
    * 一覧の `x402Url` と 402 の `resource.url` に使う。無ければ `canonicalBaseUrl`。
    */
   readonly x402EntryBaseUrl?: string;
+  /**
+   * The port of the facts-only listener for the witness gateway (env `ROUTER_PRIVATE_FACTS_PORT`; `docs/witness-facts.md` §3),
+   * always bound to 127.0.0.1. Absent (unset or empty) = no such listener. Must be 1..65535 and differ from the main port.
+   */
+  readonly privateFactsPort?: number;
 }
 
 /**
@@ -2058,6 +2063,18 @@ export function loadRuntimeConfig(
     x402EntryBaseUrl = parsedEntry.origin;
   }
 
+  // The facts-only listener (`docs/witness-facts.md` §3): opt-in, its own loopback port.
+  const httpPort = parsePort(env["ROUTER_HTTP_PORT"], 8500);
+  const factsRaw = env["ROUTER_PRIVATE_FACTS_PORT"];
+  let privateFactsPort: number | undefined;
+  if (factsRaw !== undefined && factsRaw !== "") {
+    const port = /^[0-9]{1,5}$/.test(factsRaw) ? Number(factsRaw) : Number.NaN;
+    if (!Number.isInteger(port) || port < 1 || port > 65_535 || port === httpPort) {
+      throw new ConfigError("ROUTER_PRIVATE_FACTS_PORT must be an integer in 1..65535 other than ROUTER_HTTP_PORT");
+    }
+    privateFactsPort = port;
+  }
+
   const rails = mode === "synthetic"
     ? { synthetic: parseSynthetic(document["synthetic"], router) }
     : { real: parseReal(document["x402"], router, env, networks, document["subethaExact"]) };
@@ -2072,9 +2089,10 @@ export function loadRuntimeConfig(
     router: tabled,
     http: {
       host: env["ROUTER_HTTP_HOST"] ?? "127.0.0.1",
-      port: parsePort(env["ROUTER_HTTP_PORT"], 8500),
+      port: httpPort,
       canonicalBaseUrl,
       ...(x402EntryBaseUrl === undefined ? {} : { x402EntryBaseUrl }),
+      ...(privateFactsPort === undefined ? {} : { privateFactsPort }),
     },
     journalPath: env["ROUTER_JOURNAL_PATH"] ?? "runtime/journal.ndjson",
     principals: parsePrincipals(env["ROUTER_PRINCIPAL_TOKENS"]),

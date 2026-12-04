@@ -23,6 +23,7 @@ import { fingerprintOf, isTerminal, stableJson, toPublicStatus, type Intent } fr
 import { credentialDigestOf, LedgerDuplicateError, LedgerRecordTooLargeError, type LedgerQuote, type QuoteLedger } from "./quote-ledger.js";
 import { capCoversFee, IntentCollisionError, intentFromCreated, type IntentStore } from "./store.js";
 import { classifyTransportError } from "../net/guarded-fetch.js";
+import { eip3009PayerOf } from "../shared/eip3009.js";
 import type { DiagnosticsSink } from "../shared/diagnostics.js";
 import { withPurchaseDiagnostics, type PurchaseDiagnostics } from "./purchase-diagnostics.js";
 import type { CapacityLease } from "./private-capacity.js";
@@ -836,7 +837,10 @@ export function createDynamicCore(options: DynamicCoreOptions): DynamicCore {
       try {
         // 支払いイベントの識別子は**秘匿購入だけ**に写す（FR-Z06 (b) の材料。通常の動的購入の journal の形は不変）。
         const isPrivateIntent = options.private !== undefined && options.private.isPrivate(intent);
-        await store.append(paymentId, "source_settled", { txRef, ...(isPrivateIntent && typeof eventId === "string" && eventId !== "" ? { eventId } : {}) });
+        // The inbound payer (EIP-3009 `from` of the authorization just verified and settled) for private purchases paid over x402 on
+        // an EVM network only (`docs/witness-facts.md` §2). Other rails and ordinary dynamic purchases keep the row as it was.
+        const payer = isPrivateIntent && profile.sourceRail === "x402" && profile.source.network.startsWith("eip155:") ? eip3009PayerOf(credential.payload) : undefined;
+        await store.append(paymentId, "source_settled", { txRef, ...(isPrivateIntent && typeof eventId === "string" && eventId !== "" ? { eventId } : {}), ...(payer === undefined ? {} : { payer }) });
       } catch {
         // 静的と同じ（`orchestrator.ts` の settle）: 記録できなければ `unknown` を返し、別の行を書かず、送信を始めない。
         note?.(`source_settled could not be journaled (paymentId=${paymentId}); answering unknown`);

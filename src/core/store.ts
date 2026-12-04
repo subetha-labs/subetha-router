@@ -620,10 +620,12 @@ function reduce(current: Intent, event: string, patch: Patch, at: string): Inten
       return { ...base, status: "source_pending" };
     case "source_settled": {
       const eventId = patch["eventId"];
+      // Inbound payer of a private purchase (`docs/witness-facts.md` §2). A malformed value is dropped (the facts read then refuses).
+      const payer = patch["payer"];
       return {
         ...base,
         status: "source_settled",
-        source: { ...current.source, txRef: asString(patch["txRef"]), outcome: "settled", ...(typeof eventId === "string" && eventId !== "" ? { eventId } : {}) },
+        source: { ...current.source, txRef: asString(patch["txRef"]), outcome: "settled", ...(typeof eventId === "string" && eventId !== "" ? { eventId } : {}), ...(typeof payer === "string" && /^0x[0-9a-fA-F]{40}$/.test(payer) ? { payer } : {}) },
       };
     }
     /*

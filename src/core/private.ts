@@ -27,7 +27,7 @@ import { releaseBytesOf } from "../private/release.js";
 import { readBounded, type Child, type VerifierRunner } from "../private/verifier.js";
 import type { DynamicGate, GateLease } from "./dynamic-gate.js";
 import { capOf, ownerKeyHashOf, ownerKeyMatches, perPurchaseLimitOf, priceOf, reservationOf, type DynamicPricing, type DynamicPurchaseOutcome } from "./dynamic.js";
-import { fingerprintOf, stableJson, type Intent, type IntentPrivate } from "./intent.js";
+import { fingerprintOf, stableJson, toPublicStatus, type Intent, type IntentPrivate } from "./intent.js";
 import { LedgerDuplicateError, LedgerRecordTooLargeError, type QuoteLedger } from "./quote-ledger.js";
 import { PrivateCapacity, purchaseAllowanceOf, RECORD_FILE, type CapacityLease } from "./private-capacity.js";
 import type { PurchaseDiagnostics } from "./purchase-diagnostics.js";
@@ -43,6 +43,8 @@ const RELEASE_FILE = "release.json";
 const ORDER_FINAL_FILE = "order_final.json";
 const BUNDLE_FILE = "bundle.json";
 const READY_WAIT_MS = 5_000;
+/** Upper bound for reading the final order back in the facts read (a header value is at most 16 KiB; the rest is small). */
+const FINAL_ORDER_MAX_BYTES = 64 * 1024;
 
 export type StopPoint =
   | "afterReserve"
@@ -97,6 +99,31 @@ export type RecordOutcome =
   | { readonly ok: true; readonly recordB64: string; readonly releaseB64: string; readonly recordAvailableUntil: number }
   | { readonly ok: false; readonly code: "not_found" | "record_not_available" | "record_expired" | "record_corrupt" };
 
+/**
+ * The facts of one private purchase for the witness gateway (`docs/witness-facts.md` §3). `finalOrderB64` holds the bearer
+ * header: it is returned only to the loopback facts read and never logged, journalled or projected.
+ */
+export interface PurchaseFacts {
+  readonly paymentId: string;
+  readonly status: string;
+  readonly orderId: string;
+  readonly intentSha256: string;
+  readonly headerSha256: string;
+  readonly finalOrderB64?: string;
+  readonly target: { readonly host: string; readonly port: 443; readonly path: string; readonly method: "GET" | "POST" };
+  readonly tlsMode: "proxy" | "mpc";
+  readonly verifierAddress: string;
+  readonly payer: string;
+  readonly profileId: string;
+  readonly requestId: string;
+  readonly attest?: { readonly bundleSha256: string; readonly result: "delivered_private" | "unknown" };
+  readonly deadlines: { readonly credentialExpiresAt: number; readonly sessionBy: number };
+}
+
+export type FactsOutcome =
+  | { readonly ok: true; readonly facts: PurchaseFacts }
+  | { readonly ok: false; readonly code: "not_found" | "facts_not_available" | "payer_unrecorded" };
+
 export interface OutboundRead {
   readChallenge(profileId: string, target: UpstreamTarget): Promise<readonly DestinationOffer[]>;
   estimateFee?(profileId: string, offer: DestinationOffer, target: UpstreamTarget): Promise<FeeEstimate>;
@@ -146,6 +173,8 @@ export interface PrivateCore {
   };
   attest(paymentId: string, principalId: string, ownerKey: string | undefined, bundleB64: string): Promise<AttestOutcome>;
   record(paymentId: string, principalId: string, ownerKey: string | undefined): RecordOutcome;
+  /** The loopback facts read (`docs/witness-facts.md` §3). Same ownership check as `record`. */
+  facts(paymentId: string, principalId: string, ownerKey: string | undefined): FactsOutcome;
   /** 直近の handover の応答（purchase の応答に載せる。値は保持しない: 応答に写した後に捨てる）。 */
   takeHandover(paymentId: string): HandoverView | undefined;
   close(): Promise<void>;
@@ -1172,6 +1201,89 @@ function sameAsset(a: string, b: string): boolean {
     return { ok: true, recordB64: read.bytes.toString("base64"), releaseB64: priv.issuance.releaseB64, recordAvailableUntil: priv.record.recordAvailableUntil };
   }
 
+  /* ------------------------------------------------------------------ facts read (`docs/witness-facts.md` §3) */
+
+  /**
+   * The purchase facts for the loopback facts read. Ownership is the same check as `record` (principal and owner key; unknown and
+   * unauthorized give the same `not_found`). `finalOrderB64` is present only while the purchase is `awaiting_session` and the work
+   * directory's final order passes both checks of §3.2; otherwise the field is absent (the caller fails closed). Nothing here is
+   * logged: the final order holds the bearer header.
+   */
+  function facts(paymentId: string, principalId: string, ownerKey: string | undefined): FactsOutcome {
+    const intent = store.byPaymentId(paymentId);
+    if (intent === undefined || intent.private === undefined || intent.dynamic === undefined || intent.principalId !== principalId || !ownerKeyMatches(ownerKey, intent.dynamic.ownerKeyHash)) {
+      return { ok: false, code: "not_found" };
+    }
+    const priv = intent.private;
+    if (priv.issuance === undefined || priv.handover === undefined) return { ok: false, code: "facts_not_available" };
+    const payer = intent.source.payer;
+    if (payer === undefined) return { ok: false, code: "payer_unrecorded" };
+    const status = toPublicStatus(intent.status);
+    const finalOrderB64 = status === "awaiting_session" ? checkedFinalOrderOf(paymentId, priv) : undefined;
+    return {
+      ok: true,
+      facts: {
+        paymentId,
+        status,
+        orderId: priv.orderId,
+        intentSha256: priv.intentSha256,
+        headerSha256: priv.issuance.headerSha256,
+        ...(finalOrderB64 === undefined ? {} : { finalOrderB64 }),
+        target: { host: priv.target.host, port: priv.target.port, path: priv.target.path, method: priv.method },
+        tlsMode: priv.tlsMode === "proxy" ? "proxy" : "mpc",
+        verifierAddress: priv.handover.verifierAddress,
+        payer,
+        profileId: intent.routeId,
+        requestId: intent.requestId,
+        ...(priv.attest === undefined ? {} : { attest: { bundleSha256: priv.attest.bundleSha256, result: priv.attest.result } }),
+        deadlines: { credentialExpiresAt: priv.issuance.expiresAtMs, sessionBy: priv.issuance.sessionBy },
+      },
+    };
+  }
+
+  /**
+   * The final-order bytes the Verifier was started with (§3.2), base64, or `undefined` when the file is gone or a check fails:
+   * (a) the header in the file has the journalled name and hashes to the journalled `headerSha256`;
+   * (b) the bytes equal the Router's own derivation from the journalled intent bytes (re-parsed, digest checked) and that header,
+   *     and from the journalled order fields.
+   */
+  function checkedFinalOrderOf(paymentId: string, priv: IntentPrivate): string | undefined {
+    const issuance = priv.issuance;
+    if (issuance === undefined) return undefined;
+    let read: ReturnType<typeof readBounded>;
+    try {
+      // The file can be removed concurrently (session end, attest): any read failure is "not available".
+      read = readBounded(path.join(dirOf(paymentId), ORDER_FINAL_FILE), FINAL_ORDER_MAX_BYTES);
+    } catch {
+      return undefined;
+    }
+    if (!read.ok) return undefined;
+    let header: { name: string; value: string };
+    try {
+      const order = JSON.parse(read.bytes.toString("utf8")) as { request?: { payment_header?: { name?: unknown; value?: unknown } } };
+      const name = order.request?.payment_header?.name;
+      const value = order.request?.payment_header?.value;
+      if (typeof name !== "string" || typeof value !== "string") return failed();
+      header = { name, value };
+    } catch {
+      return failed();
+    }
+    if (header.name !== issuance.headerName || sha256Hex(header.value) !== issuance.headerSha256) return failed();
+    const intentBytes = Buffer.from(priv.intentB64, "base64");
+    if (sha256Hex(intentBytes) !== priv.intentSha256) return failed();
+    const parsed = parseIntent(intentBytes, { maxBytes: priv.limits.maxIntentBytes });
+    if (!parsed.ok) return failed();
+    const fromIntent = finalOrderBytesOf(parsed.intent.order, header);
+    const fromJournal = finalOrderBytesOf(orderOf(priv), header);
+    if (!read.bytes.equals(fromIntent) || !read.bytes.equals(fromJournal)) return failed();
+    return read.bytes.toString("base64");
+    function failed(): undefined {
+      // Fixed text only: no payment id, path or value (the file holds the bearer header).
+      note?.("private: facts read refused the work-directory final order (check failed)");
+      return undefined;
+    }
+  }
+
   /* ------------------------------------------------------------------ 再構成（§3.6） */
 
   async function start(): Promise<void> {
@@ -1325,6 +1437,7 @@ function sameAsset(a: string, b: string): boolean {
     },
     attest,
     record,
+    facts,
     takeHandover: (paymentId) => {
       const view = handovers.get(paymentId);
       handovers.delete(paymentId);

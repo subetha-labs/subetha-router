@@ -37,7 +37,7 @@ import { openJournal, type Journal } from "./journal.js";
 import { classifyTransportError } from "../net/guarded-fetch.js";
 import type { DiagnosticsSink } from "../shared/diagnostics.js";
 import { DISABLED_PURCHASE_DIAGNOSTICS, withPurchaseDiagnostics, type PurchaseDiagnostics } from "./purchase-diagnostics.js";
-import { createPrivateCore, type AttestOutcome, type HandoverView, type PrivateCore, type PrivateCoreOptions, type PrivateHooksForTest, type PrivateQuoteFields, type RecordOutcome } from "./private.js";
+import { createPrivateCore, type AttestOutcome, type FactsOutcome, type HandoverView, type PrivateCore, type PrivateCoreOptions, type PrivateHooksForTest, type PrivateQuoteFields, type RecordOutcome } from "./private.js";
 import type { PrivateOutboundRail } from "../ports/private-outbound.js";
 import type { VerifierRunner } from "../private/verifier.js";
 import { IntentCollisionError, IntentStore, type HandoverRecipient } from "./store.js";
@@ -347,6 +347,11 @@ export interface RouterCore {
   privateQuote(request: { readonly principalId: string; readonly requestId: string; readonly profileId: string; readonly intentB64: string; readonly source?: string }): Promise<PrivateQuoteOutcome>;
   privateAttest(paymentId: string, principalId: string, ownerKey: string | undefined, bundleB64: string): Promise<AttestOutcome>;
   privateRecord(paymentId: string, principalId: string, ownerKey: string | undefined): RecordOutcome;
+  /**
+   * The loopback facts read (`docs/witness-facts.md` §3). The Router's own purchase-read authorization (`status`) runs first; only
+   * a purchase that read authorizes reaches the private core, which checks principal and owner key again.
+   */
+  privateFacts(paymentId: string, principalId: string, ownerKey: string | undefined): FactsOutcome;
   close(): Promise<void>;
 }
 
@@ -1835,6 +1840,11 @@ export async function createRouterCore(options: RouterCoreOptions): Promise<Rout
     privateRecord(paymentId, principalId, ownerKey): RecordOutcome {
       if (privateCore === undefined) return { ok: false, code: "not_found" };
       return privateCore.record(paymentId, principalId, ownerKey);
+    },
+    privateFacts(paymentId, principalId, ownerKey): FactsOutcome {
+      if (privateCore === undefined) return { ok: false, code: "not_found" };
+      if (readable(store.byPaymentId(paymentId), principalId, ownerKey) === undefined) return { ok: false, code: "not_found" };
+      return privateCore.facts(paymentId, principalId, ownerKey);
     },
     async close(): Promise<void> {
       if (sweepTimer !== undefined) clearInterval(sweepTimer);

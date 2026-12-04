@@ -3,6 +3,9 @@
  * 各段の失敗の終端、容量、attest の受付手順、再起動の再構成、canary の行列を確かめる。資金は動かない。
  */
 import { createHash } from "node:crypto";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import { createRequestListener, isDirectLoopback } from "../../src/http/app.js";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
@@ -1032,3 +1035,226 @@ describe("Codex 実装レビュー 3 回目の指摘（timer の上限）", () =
   });
 });
 
+describe("witness facts read (`docs/witness-facts.md`): payer on the settle row, loopback facts read, final order checks", () => {
+  const PAYER = "0x5B38Da6a701c568545dCfcB03FcB875f56beddC4";
+  /** An EIP-3009-shaped credential (lowercase `from`; the synthetic rail does not check the signature). */
+  function eip3009Credential(offer: InboundOffer, from = PAYER.toLowerCase()): PaymentCredential {
+    return {
+      x402Version: 2,
+      accepted: offer,
+      payload: {
+        challengeNonce: offer.extra.challengeNonce,
+        authorization: { from, to: "0x00000000000000000000000000000000000000b0", value: offer.amount, validAfter: "0", validBefore: "9999999999", nonce: `0x${"ab".repeat(32)}` },
+        signature: `0x${"11".repeat(65)}`,
+      },
+    };
+  }
+  async function hangingPurchase(core: RouterCore, requestId = "r1", credential?: (offer: InboundOffer) => PaymentCredential) {
+    const env = envelopeFor();
+    const q = await quote(core, requestId, env.b64);
+    const result = await core.purchase({ principalId: "alice", requestId, quoteId: q.quoteId, approval: q.quoteId, credential: (credential ?? eip3009Credential)(q.source.offer), ownerKey: q.ownerKey });
+    expect(result.status).toBe("awaiting_session");
+    return { env, q };
+  }
+  function settleRow(): Record<string, unknown> {
+    const line = readFileSync(journalPath, "utf8").split("\n").filter((l) => l !== "").map((l) => JSON.parse(l) as { event: string; patch?: Record<string, unknown> } & Record<string, unknown>).find((row) => row.event === "source_settled");
+    if (line === undefined) throw new Error("no source_settled row");
+    return line;
+  }
+
+  test("the settle row records the EIP-55 payer; the facts read returns every fact and the exact final-order bytes; the projection is unchanged", async () => {
+    control({ mode: "hang" });
+    const core = await boot();
+    const { env, q } = await hangingPurchase(core);
+    expect(JSON.stringify(settleRow())).toContain(`"payer":"${PAYER}"`);
+    const facts = core.privateFacts(q.paymentId, "alice", q.ownerKey);
+    if (!facts.ok) throw new Error(facts.code);
+    const orderFile = readFileSync(path.join(privateDir, q.paymentId, "order_final.json"));
+    expect(facts.facts).toEqual({
+      paymentId: q.paymentId,
+      status: "awaiting_session",
+      orderId: env.order["order_id"],
+      intentSha256: env.sha,
+      headerSha256: createHash("sha256").update(HEADER_VALUE).digest("hex"),
+      finalOrderB64: orderFile.toString("base64"),
+      target: { host: (env.order["target"] as { host: string }).host, port: 443, path: (env.order["target"] as { path: string }).path, method: "POST" },
+      tlsMode: "mpc",
+      verifierAddress: "127.0.0.1:40001",
+      payer: PAYER,
+      profileId: PROFILE_ID,
+      requestId: "r1",
+      deadlines: { credentialExpiresAt: expect.any(Number), sessionBy: expect.any(Number) },
+    });
+    // The bytes are the compact final order (no whitespace) and carry the bearer header.
+    expect(Buffer.from(facts.facts.finalOrderB64!, "base64").toString("utf8")).toBe(JSON.stringify(JSON.parse(orderFile.toString("utf8"))));
+    // The public projection carries neither the payer nor the final order (C3: no change).
+    const projection = JSON.stringify(core.status(q.paymentId, "alice", q.ownerKey));
+    expect(projection).not.toContain(PAYER);
+    expect(projection).not.toContain(PAYER.toLowerCase());
+    expect(projection).not.toContain(HEADER_VALUE);
+    expect(projection).not.toContain("finalOrder");
+    expect(readFileSync(journalPath, "utf8")).not.toContain(HEADER_VALUE);
+  });
+
+  test("ownership: another principal, a missing or wrong owner key and an unknown id all give not_found", async () => {
+    control({ mode: "hang" });
+    const core = await boot();
+    const { q } = await hangingPurchase(core);
+    expect(core.privateFacts(q.paymentId, "bob", q.ownerKey)).toEqual({ ok: false, code: "not_found" });
+    expect(core.privateFacts(q.paymentId, "alice", undefined)).toEqual({ ok: false, code: "not_found" });
+    expect(core.privateFacts(q.paymentId, "alice", `${q.ownerKey}x`)).toEqual({ ok: false, code: "not_found" });
+    expect(core.privateFacts("pay-unknown", "alice", q.ownerKey)).toEqual({ ok: false, code: "not_found" });
+  });
+
+  test("a purchase without a recorded payer (bought before this change, or a credential without an EIP-3009 from) is refused", async () => {
+    control({ mode: "hang" });
+    const core = await boot();
+    const { q } = await hangingPurchase(core, "r1", (offer) => inbound.credentialFor(offer));
+    expect(JSON.stringify(settleRow())).not.toContain("payer");
+    expect(core.privateFacts(q.paymentId, "alice", q.ownerKey)).toEqual({ ok: false, code: "payer_unrecorded" });
+  });
+
+  test("fail closed: a tampered or missing work-directory final order gives facts without finalOrderB64", async () => {
+    control({ mode: "hang" });
+    const core = await boot();
+    const { q } = await hangingPurchase(core);
+    const file = path.join(privateDir, q.paymentId, "order_final.json");
+    const original = readFileSync(file);
+    // (a) another header value (its sha256 differs from the journalled one).
+    writeFileSync(file, original.toString("utf8").replace(HEADER_VALUE, `${HEADER_VALUE}A`));
+    let facts = core.privateFacts(q.paymentId, "alice", q.ownerKey);
+    expect(facts.ok && facts.facts.finalOrderB64 === undefined).toBe(true);
+    // (b) same header, but bytes that differ from the Router's derivation: pretty-printed, another header name, another order id,
+    // another target path, a duplicated key; then a malformed and an oversized file.
+    const parsedOriginal = JSON.parse(original.toString("utf8")) as { order_id: string; target: { path: string }; request: { payment_header: { name: string } } };
+    const variants: string[] = [
+      JSON.stringify(parsedOriginal, null, 2),
+      JSON.stringify({ ...parsedOriginal, request: { ...parsedOriginal.request, payment_header: { ...parsedOriginal.request.payment_header, name: "Authorization" } } }),
+      JSON.stringify({ ...parsedOriginal, order_id: "f".repeat(64) }),
+      JSON.stringify({ ...parsedOriginal, target: { ...parsedOriginal.target, path: "/other" } }),
+      original.toString("utf8").replace("{", `{"order_id":"${"f".repeat(64)}",`),
+      original.toString("utf8").slice(0, -1),
+      original.toString("utf8") + " ".repeat(70 * 1024),
+    ];
+    for (const variant of variants) {
+      writeFileSync(file, variant);
+      facts = core.privateFacts(q.paymentId, "alice", q.ownerKey);
+      expect(facts.ok && facts.facts.finalOrderB64 === undefined, variant.slice(0, 40)).toBe(true);
+      expect(JSON.stringify(facts)).not.toContain(HEADER_VALUE);
+    }
+    // (c) gone.
+    rmSync(file);
+    facts = core.privateFacts(q.paymentId, "alice", q.ownerKey);
+    expect(facts.ok && facts.facts.finalOrderB64 === undefined).toBe(true);
+    // Restored: available again.
+    writeFileSync(file, original);
+    facts = core.privateFacts(q.paymentId, "alice", q.ownerKey);
+    expect(facts.ok && facts.facts.finalOrderB64).toBe(original.toString("base64"));
+  });
+
+  test("after the session the final order is not returned; after attest the public attest digest and result are", async () => {
+    control({});
+    const core = await boot();
+    const env = envelopeFor();
+    const q = await quote(core, "r1", env.b64);
+    await core.purchase({ principalId: "alice", requestId: "r1", quoteId: q.quoteId, approval: q.quoteId, credential: eip3009Credential(q.source.offer), ownerKey: q.ownerKey });
+    await waitFor(() => core.status(q.paymentId, "alice", q.ownerKey)?.status === "attesting");
+    let facts = core.privateFacts(q.paymentId, "alice", q.ownerKey);
+    expect(facts.ok && facts.facts.status === "attesting" && facts.facts.finalOrderB64 === undefined).toBe(true);
+    const bundle = bundleFor(env.order);
+    expect(await core.privateAttest(q.paymentId, "alice", q.ownerKey, bundle)).toEqual({ ok: true, status: "delivered_private" });
+    facts = core.privateFacts(q.paymentId, "alice", q.ownerKey);
+    if (!facts.ok) throw new Error(facts.code);
+    expect(facts.facts).toMatchObject({ status: "delivered_private", payer: PAYER, attest: { bundleSha256: createHash("sha256").update(Buffer.from(bundle, "base64")).digest("hex"), result: "delivered_private" } });
+    expect(facts.facts).not.toHaveProperty("finalOrderB64");
+  });
+
+  describe("HTTP: GET /internal/v1/private/purchases/{id}/facts", () => {
+    const servers: http.Server[] = [];
+    afterEach(async () => {
+      for (const server of servers.splice(0)) await new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+    async function serveCore(core: RouterCore, factsOnly: boolean): Promise<number> {
+      const server = http.createServer(createRequestListener({ core, config: config(), canonicalBaseUrl: "http://router.invalid", principals: new Map([["alice", "tok-a"], ["bob", "tok-b"]]), ...(factsOnly ? { factsOnly: true } : {}) }));
+      servers.push(server);
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+      return (server.address() as AddressInfo).port;
+    }
+    function rawRequest(port: number, rawPath: string, headers: Record<string, string>, method = "GET"): Promise<{ status: number; body: string }> {
+      return new Promise((resolve, reject) => {
+        const req = http.request({ host: "127.0.0.1", port, path: rawPath, method, headers }, (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (chunk: Buffer) => chunks.push(chunk));
+          res.on("end", () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }));
+        });
+        req.on("error", reject);
+        req.end();
+      });
+    }
+
+    test("served to a direct loopback caller with the owner's principal and owner key; every other shape is 404 (or 401 / 405)", async () => {
+      control({ mode: "hang" });
+      const core = await boot();
+      const { q } = await hangingPurchase(core);
+      const port = await serveCore(core, true);
+      const alice = { "x-router-principal": "alice", authorization: "Bearer tok-a", "x-router-owner-key": q.ownerKey };
+      const factsPath = `/internal/v1/private/purchases/${q.paymentId}/facts`;
+      const ok = await rawRequest(port, factsPath, alice);
+      expect(ok.status).toBe(200);
+      const body = JSON.parse(ok.body) as Record<string, unknown>;
+      expect(body).toMatchObject({ paymentId: q.paymentId, status: "awaiting_session", payer: PAYER, verifierAddress: "127.0.0.1:40001" });
+      expect(Buffer.from(body["finalOrderB64"] as string, "base64").toString("utf8")).toContain(HEADER_VALUE);
+      // Ownership.
+      expect((await rawRequest(port, factsPath, { ...alice, "x-router-owner-key": "wrong" })).status).toBe(404);
+      expect((await rawRequest(port, factsPath, { "x-router-principal": "bob", authorization: "Bearer tok-b", "x-router-owner-key": q.ownerKey })).status).toBe(404);
+      expect((await rawRequest(port, factsPath, { "x-router-principal": "alice", authorization: "Bearer nope", "x-router-owner-key": q.ownerKey })).status).toBe(401);
+      // Forwarded (a proxy on the same host) → indistinguishable from an unknown path, also without valid credentials (gate before auth).
+      for (const header of ["x-forwarded-for", "forwarded", "x-real-ip", "x-router-source", "via"]) {
+        const refused = await rawRequest(port, factsPath, { ...alice, [header]: "203.0.113.7" });
+        expect([header, refused.status, refused.body]).toEqual([header, 404, JSON.stringify({ error: "not_found" })]);
+        expect((await rawRequest(port, factsPath, { [header]: "203.0.113.7" })).status).toBe(404);
+      }
+      // Path aliases, a query and other shapes; every other path on this listener is 404 (also without credentials).
+      for (const alias of [`/internal//v1/private/purchases/${q.paymentId}/facts`, `/internal/v1/private/x/../purchases/${q.paymentId}/facts`, `${factsPath}/`, `${factsPath}?x=1`, `/internal/v1/private/purchases/${q.paymentId}/fact`, "/v1/routes", `/v1/purchases/${q.paymentId}`]) {
+        expect([alias, (await rawRequest(port, alias, alice)).status]).toEqual([alias, 404]);
+        expect([alias, (await rawRequest(port, alias, {})).status]).toEqual([alias, 404]);
+      }
+      expect((await rawRequest(port, factsPath, alice, "POST")).status).toBe(405);
+      // The main listener never serves the facts route (an unknown path there).
+      const mainPort = await serveCore(core, false);
+      expect(await rawRequest(mainPort, factsPath, alice)).toEqual({ status: 404, body: JSON.stringify({ error: "not_found" }) });
+    });
+
+    test("a same-host reverse proxy that adds no forwarding header and forwards to the main listener cannot reach the facts", async () => {
+      control({ mode: "hang" });
+      const core = await boot();
+      const { q } = await hangingPurchase(core);
+      const mainPort = await serveCore(core, false);
+      const proxy = http.createServer((req, res) => {
+        const upstream = http.request({ host: "127.0.0.1", port: mainPort, path: req.url, method: req.method, headers: { ...req.headers, host: `127.0.0.1:${mainPort}` } }, (up) => {
+          res.writeHead(up.statusCode ?? 502, up.headers);
+          up.pipe(res);
+        });
+        req.pipe(upstream);
+      });
+      servers.push(proxy);
+      await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", () => resolve()));
+      const proxyPort = (proxy.address() as AddressInfo).port;
+      const alice = { "x-router-principal": "alice", authorization: "Bearer tok-a", "x-router-owner-key": q.ownerKey };
+      const answer = await rawRequest(proxyPort, `/internal/v1/private/purchases/${q.paymentId}/facts`, alice);
+      expect(answer).toEqual({ status: 404, body: JSON.stringify({ error: "not_found" }) });
+      expect(answer.body).not.toContain(HEADER_VALUE);
+    });
+
+    test("isDirectLoopback: loopback peers only, no forwarding headers", () => {
+      const req = (remoteAddress: string | undefined, headers: Record<string, string> = {}) => ({ socket: { remoteAddress }, headers }) as unknown as http.IncomingMessage;
+      expect(isDirectLoopback(req("127.0.0.1"))).toBe(true);
+      expect(isDirectLoopback(req("::1"))).toBe(true);
+      expect(isDirectLoopback(req("::ffff:127.0.0.1"))).toBe(true);
+      expect(isDirectLoopback(req("10.0.0.5"))).toBe(false);
+      expect(isDirectLoopback(req("::ffff:10.0.0.5"))).toBe(false);
+      expect(isDirectLoopback(req(undefined))).toBe(false);
+      expect(isDirectLoopback(req("127.0.0.1", { "x-forwarded-for": "1.2.3.4" }))).toBe(false);
+    });
+  });
+});
