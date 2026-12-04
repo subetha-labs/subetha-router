@@ -208,11 +208,34 @@ Router は起動時に次を調べ、当たれば起動しない（`src/main.ts`
 
 証跡: 提出用リポジトリ `subetha-labs/subetha-proof-of-call` の `evidence/testnet-20261204-handover.json`。
 
-### 2026-12-04 zUSDC: 未実施
+### 2026-12-04 zUSDC（hosted の Router、Base Sepolia）: 通過
 
-Router は署名の前に 503 `source_offer_refused`（`unknown_tenant`）を返した。理由は 2 つあり、どちらも運用者の側の作業が要る。
+公開の Router（`https://router.subethalabs.com`、image `b-683f970`。配備の記録は `docs/DEPLOY.md` §2j）に、手を入れていない `@x402/fetch` + `@x402/evm` のクライアントで購入した。
+
+| 項目 | 値 |
+|---|---|
+| `paymentId` | `dec7fe12-4331-4ef5-bc10-e0d3f4037ee5` |
+| 額 | 4,000 zUSDC（上流 1,000 + 手数料 3,000。atomic） |
+| 受信の settle の取引 | `0x2f85409d47229157ac47c7c472fc9dc8185063975ed9a2c47037d164d4981df0` |
+| 上流の取引 | `0x77879a82e046384a23dc9d2ec00dd5c260a2a24633f003d73c9aede70db9194a`（領収の支払者は Router の送信鍵のアドレス） |
+| 受信 | SubEtha の Coordinator（tenant `router-hosted`）が注文ごとに出したアドレス。settle は自前の settle 先 |
+| 所要 | 402 から 200 まで 4.5 秒、買い手の署名は 1 回 |
+
+確かめたこと:
+- 返ったヘッダで、買い手が自分で上流を呼んで 200。Router は有料の要求を上流に送っていない。
+- journal の行の順: `created` → `source_credential_bound` → `source_pending` → `handover_budget_reserved` → `source_settled` → `source_released` → `handover_issuance_reserved` → `handover_issued` → `source_completed`（release の後に発行、complete の報告は 1 回）。
+- Coordinator の読み（inspect `--remote`）: この注文は settle・release・complete が済み、不一致 0。
+- 取り直し: 同じ URL の素の GET が同じ値を返す（challenge なし）。
+- 署名の値は保管のファイル（0600）にだけある。`order` の値は host の runtime・container の log・Caddy の log のどこにも無い。
+- `usdc` のパスは公開の入口で 404（hosted は zUSDC だけ）。
+
+確かめていないこと: 取引の finality（2 件とも status は success）、Router の再起動の後の取り直し（hosted では行っていない。ローカルの USDC の実行と wire の試験で確かめている）。
+
+### 2026-12-04 zUSDC（ローカルの Router）: 未実施
+
+ローカルの Router は署名の前に 503 `source_offer_refused`（`unknown_tenant`）を返した。理由は 2 つあり、どちらも運用者の側の作業が要る（上の hosted の実行は、この 2 つが揃っている構成で行った）。
 
 - ローカルの Router 用の tenant `router-local` は、予定どおり Coordinator から削除されている（`docs/exact-settle-facilitator-requirements.md`）。新しい tenant には、運用者の招待の発行（Coordinator の host での操作）、Provider 専用の wallet、probe、activate が要る。
 - settle 先が無い。既定の x402.org の Base Sepolia の signer は gas が無い（2026-12-04 の時点で約 1.1e-7 ETH）。自前の settle facilitator は、呼び出し側 `router`・tenant `router-hosted` だけを受け付ける。
 
-zUSDC の経路は、合成の Coordinator を使う wire の試験（`tests/wire/handover-client.test.ts`、`tests/wire/handover-restart.test.ts`）でだけ確かめている。実購入は、hosted の Router（tenant `router-hosted`）に配備すれば試せる。
+zUSDC の経路は、合成の Coordinator を使う wire の試験（`tests/wire/handover-client.test.ts`、`tests/wire/handover-restart.test.ts`）でだけ確かめている。hosted の Router（tenant `router-hosted`）での実購入は上の記録のとおり。
