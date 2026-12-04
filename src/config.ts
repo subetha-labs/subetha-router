@@ -366,6 +366,113 @@ export function privateAuthoritativeTermsOf(config: PrivateConfig, profileId: st
   return { ...base, tlsMode: "proxy", proxyRelay: { maxSentBytes: PROXY_RELAY_LIMITS.maxSentBytes, maxRecvBytes: PROXY_RELAY_LIMITS.maxRecvBytes } };
 }
 
+/**
+ * 上流用の支払いの署名を返す購入（credential handover）のプロファイル（`docs/credential-handover-design.md` §2、要件 FR-H3）。
+ * 動的プロファイルと同じ形の検査を通すが、**型も名前空間の置き場も別**（`dynamic.profiles` には入らない。`DynamicProfile.sourceRail` は変えない）。
+ * 送信は x402 の EVM だけ（`rail`・`par` は固定値）。
+ */
+export interface HandoverProfile {
+  /** 設定の `id`。`routeId`・動的プロファイルと同じ文字種・同じ名前空間（重複したら起動しない）。 */
+  readonly profileId: string;
+  /** 買い手が払う資産。同じ値のプロファイルは 1 つまで。 */
+  readonly pay: "usdc" | "zusdc";
+  /** 受信レール。`usdc` は `x402`、`zusdc` は `subetha-exact`。 */
+  readonly sourceRail: "x402" | "subetha-exact";
+  /** 受信条件。`payTo` は `usdc` だけ（この口に専用の受取先）。`zusdc` の受取先は注文ごとに facilitator が決める。 */
+  readonly source: {
+    readonly network: string;
+    readonly asset: string;
+    readonly decimals: number;
+    readonly payTo?: string;
+  };
+  readonly rail: "x402";
+  readonly destination: {
+    readonly scheme: string;
+    readonly network: string;
+    readonly asset: string;
+    readonly decimals: number;
+    /** EIP-712 domain の権威（上流の offer ではなくここ）。 */
+    readonly tokenDomain: { readonly name: string; readonly version: string };
+  };
+  /** 受信資産と送信資産は 1:1（換算は無い。桁も同じ）。 */
+  readonly par: true;
+  /** 上流額の上限（送信資産の base units）。 */
+  readonly maxUpstreamAmount: string;
+  /** 手数料規則（受信資産の base units）。`max(min, flat + ceil(額 × bps / 10000))`。 */
+  readonly fee: { readonly flat: string; readonly bps: number; readonly min: string };
+}
+
+/** この口の門の上限（設計 §4.3）。動的の門と同じ欄に、未決済の昇格の上限（直近 24 時間。設計 §5.1 の 4）を足す。 */
+export interface HandoverLimits extends DynamicLimits {
+  readonly maxUnsettledPromotionsPerDay: number;
+}
+
+/** `router.handover`（設計 §2）。**省略時は機能そのものが無い。** `router.dynamic`・`router.private` が無くても単独で有効にできる。 */
+export interface HandoverConfig {
+  readonly profiles: readonly HandoverProfile[];
+  /** この口だけの通算の上限（静的・動的とは別に数える）。 */
+  readonly budget: BudgetLimits;
+  readonly limits: HandoverLimits;
+  /** Router が credential を受ける期間（秒。`acceptBy = 発行 + これ`）。 */
+  readonly acceptSeconds: number;
+  /** `issueBy = acceptBy + これ`（上流用の署名を作ってよい上限）。 */
+  readonly issueGraceMs: number;
+  /** 上流用の署名に残っているべき寿命の下限。 */
+  readonly minCredentialLifetimeMs: number;
+  /** 署名の値の私的な保管の場所（設計 §6）。指紋には入れない。 */
+  readonly vaultDir: string;
+  readonly maxStoredCredentials: number;
+  readonly maxStoredBytes: number;
+}
+
+/** `handover.acceptSeconds` の上限（受信 offer の有効期間の env と同じ 3600）。 */
+export const HANDOVER_ACCEPT_SECONDS_MAX = 3600;
+/** 保管の枠の上限（件数と bytes）。 */
+export const HANDOVER_MAX_STORED_CREDENTIALS_LIMIT = 100_000;
+export const HANDOVER_MAX_STORED_BYTES_LIMIT = 1_073_741_824;
+
+/** プロファイルを引く（`pay` は 1 つまでなので一意）。 */
+export function handoverProfileOf(handover: HandoverConfig, pay: string): HandoverProfile | undefined {
+  return handover.profiles.find((profile) => profile.pay === pay);
+}
+
+/**
+ * この口の**支払いの権威**（設計 §2 の指紋、要件 FR-H8）: プロファイルの全体 + 3 つの期限。注文に写し、購入の各段で照合する。
+ * 保管の場所と枠・門の上限・予算は支払いの条件ではないので含めない。
+ */
+export function handoverAuthoritativeTermsOf(profile: HandoverProfile, handover: HandoverConfig): unknown {
+  return {
+    handover: true,
+    profileId: profile.profileId,
+    pay: profile.pay,
+    sourceRail: profile.sourceRail,
+    source: { network: profile.source.network, asset: profile.source.asset, decimals: profile.source.decimals, payTo: profile.source.payTo },
+    rail: profile.rail,
+    destination: {
+      scheme: profile.destination.scheme,
+      network: profile.destination.network,
+      asset: profile.destination.asset,
+      decimals: profile.destination.decimals,
+      tokenDomain: { name: profile.destination.tokenDomain.name, version: profile.destination.tokenDomain.version },
+    },
+    par: profile.par,
+    maxUpstreamAmount: profile.maxUpstreamAmount,
+    fee: { flat: profile.fee.flat, bps: profile.fee.bps, min: profile.fee.min },
+    acceptSeconds: handover.acceptSeconds,
+    issueGraceMs: handover.issueGraceMs,
+    minCredentialLifetimeMs: handover.minCredentialLifetimeMs,
+  };
+}
+
+/**
+ * USDC の受取先がこの口に専用か（設計 §2）: `others`（同じ network・資産を受けるほかの口の受取先、Router の送信鍵のアドレス、journal の履歴など。
+ * 呼び出し側が集める）のどれとも違えば `true`。比較は大文字小文字を区別しない。
+ */
+export function isHandoverRecipientDedicated(payTo: string, others: readonly (string | undefined)[]): boolean {
+  const own = payTo.toLowerCase();
+  return !others.some((other) => other !== undefined && other.toLowerCase() === own);
+}
+
 export interface RouterConfig {
   readonly routes: Readonly<Record<string, RouteConfig>>;
   readonly budget: BudgetLimits;
@@ -374,6 +481,8 @@ export interface RouterConfig {
   readonly dynamic?: DynamicConfig;
   /** 秘匿購入。**省略時は機能そのものが無い。** */
   readonly private?: PrivateConfig;
+  /** 上流用の支払いの署名を返す購入。**省略時は機能そのものが無い。** */
+  readonly handover?: HandoverConfig;
 }
 
 /**
@@ -793,19 +902,19 @@ function parseRoute(value: unknown, routeId: string): RouteConfig {
   return route;
 }
 
-function parseBudget(value: Record<string, unknown>): BudgetLimits {
-  const maxPurchases = requireNumber(value, "maxPurchases", "budget");
+function parseBudget(value: Record<string, unknown>, root = "budget"): BudgetLimits {
+  const maxPurchases = requireNumber(value, "maxPurchases", root);
   const buckets = value["buckets"];
   if (!Array.isArray(buckets) || buckets.length === 0) {
-    throw new ConfigError("budget.buckets must be a non-empty array");
+    throw new ConfigError(`${root}.buckets must be a non-empty array`);
   }
   return {
     maxPurchases,
     buckets: buckets.map((bucket, index) => {
       if (!isRecord(bucket)) {
-        throw new ConfigError(`budget.buckets[${index}] must be an object`);
+        throw new ConfigError(`${root}.buckets[${index}] must be an object`);
       }
-      const at = `budget.buckets[${index}]`;
+      const at = `${root}.buckets[${index}]`;
       return {
         network: requireString(bucket, "network", at),
         asset: requireString(bucket, "asset", at),
@@ -869,6 +978,29 @@ function parseDynamicProfile(value: unknown, profileId: string, routes: Readonly
   if (!isWellFormedPayTo(sourceNetwork, payTo)) {
     throw new ConfigError(`${at}.source.payTo must be a well-formed address for its network`);
   }
+  const body = parseProfileBody(value, at, rail, source, sourceNetwork);
+  const profile: DynamicProfile = {
+    profileId,
+    sourceRail,
+    source: { ...body.source, payTo },
+    rail,
+    destination: body.destination,
+    par: true,
+    maxUpstreamAmount: body.maxUpstreamAmount,
+    fee: body.fee,
+  };
+  return profile;
+}
+
+/** プロファイルのうち、動的とこの口（handover）で同じ検査を通す部分: destination の規則・桁・`fee`・`maxUpstreamAmount`。検査の順と文言は切り出しの前と同じ。 */
+interface ProfileBody {
+  readonly source: { readonly network: string; readonly asset: string; readonly decimals: number };
+  readonly destination: DynamicProfile["destination"];
+  readonly maxUpstreamAmount: string;
+  readonly fee: DynamicProfile["fee"];
+}
+
+function parseProfileBody(value: Record<string, unknown>, at: string, rail: "x402" | "mpp", source: Record<string, unknown>, sourceNetwork: string): ProfileBody {
   const destination = requireRecord(value, "destination", at);
   const destinationNetwork = requireString(destination, "network", `${at}.destination`);
   // SVM の宛先の mint は `asset`（受信の `source.asset` と同じ約束）。別の欄は受けない。
@@ -962,16 +1094,12 @@ function parseDynamicProfile(value: unknown, profileId: string, routes: Readonly
       throw new ConfigError(`${at}: source.decimals must equal destination.decimals for an mpp outbound profile (the fee bound is compared in base units)`);
     }
   }
-  const profile: DynamicProfile = {
-    profileId,
-    sourceRail,
+  return {
     source: {
       network: sourceNetwork,
       asset: requireString(source, "asset", `${at}.source`),
       decimals: sourceDecimals,
-      payTo,
     },
-    rail,
     destination: {
       scheme: requireString(destination, "scheme", `${at}.destination`),
       network: destinationNetwork,
@@ -983,7 +1111,6 @@ function parseDynamicProfile(value: unknown, profileId: string, routes: Readonly
       ...(maxFee === undefined ? {} : { maxFee }),
       ...(feeMargin === undefined ? {} : { feeMargin }),
     },
-    par: true,
     maxUpstreamAmount: requireAmount(value, "maxUpstreamAmount", at, true),
     fee: {
       flat: requireAmount(fee, "flat", `${at}.fee`, false),
@@ -991,24 +1118,23 @@ function parseDynamicProfile(value: unknown, profileId: string, routes: Readonly
       min: feeMin,
     },
   };
-  return profile;
 }
 
-function parseDynamicLimits(value: unknown): DynamicLimits {
+function parseDynamicLimits(value: unknown, at = "dynamic.limits"): DynamicLimits {
   if (value === undefined) {
     return DEFAULT_DYNAMIC_LIMITS;
   }
   if (!isRecord(value)) {
-    throw new ConfigError("dynamic.limits must be an object when present");
+    throw new ConfigError(`${at} must be an object when present`);
   }
   const limits: Record<string, number> = { ...DEFAULT_DYNAMIC_LIMITS };
   for (const [key, raw] of Object.entries(value)) {
     // 綴りを間違えた上限が黙って既定値になるのを防ぐ。
     if (!Object.hasOwn(DEFAULT_DYNAMIC_LIMITS, key)) {
-      throw new ConfigError(`dynamic.limits.${key} is not a known limit`);
+      throw new ConfigError(`${at}.${key} is not a known limit`);
     }
     if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 1) {
-      throw new ConfigError(`dynamic.limits.${key} must be a positive integer`);
+      throw new ConfigError(`${at}.${key} must be a positive integer`);
     }
     limits[key] = raw;
   }
@@ -1019,19 +1145,230 @@ function parseDynamicLimits(value: unknown): DynamicLimits {
  * 動的側の予算。形は静的と同じだが、**起動時に**額と件数を検査する
  * （静的の `parseBudget` は空でない文字列しか見ず、不正な額は予約のときに初めて落ちる。静的の挙動は変えない）。
  */
-function parseDynamicBudget(value: Record<string, unknown>): BudgetLimits {
-  const budget = parseBudget(value);
+function parseDynamicBudget(value: Record<string, unknown>, at = "dynamic.budget", shapeAt = "budget"): BudgetLimits {
+  const budget = parseBudget(value, shapeAt);
   if (!Number.isSafeInteger(budget.maxPurchases) || budget.maxPurchases < 1) {
-    throw new ConfigError("dynamic.budget.maxPurchases must be a positive integer");
+    throw new ConfigError(`${at}.maxPurchases must be a positive integer`);
   }
   budget.buckets.forEach((bucket, index) => {
     for (const key of ["maxTotal", "maxPerPurchase"] as const) {
       if (!AMOUNT_PATTERN.test(bucket[key]) || bucket[key] === "0") {
-        throw new ConfigError(`dynamic.budget.buckets[${index}].${key} must be a positive base-unit integer string`);
+        throw new ConfigError(`${at}.buckets[${index}].${key} must be a positive base-unit integer string`);
       }
     }
   });
   return budget;
+}
+
+/** この口（handover）の最大の手数料: 上流額が `maxUpstreamAmount` のときの `max(min, flat + ceil(額 × bps / 10000))`（桁は同じ）。 */
+function maxHandoverFeeOf(profile: Pick<HandoverProfile, "maxUpstreamAmount" | "fee">): bigint {
+  const computed = BigInt(profile.fee.flat) + (BigInt(profile.maxUpstreamAmount) * BigInt(profile.fee.bps) + 9_999n) / 10_000n;
+  const min = BigInt(profile.fee.min);
+  return computed > min ? computed : min;
+}
+
+/** この口で買い手が払う network（要件 D-6: Base Sepolia だけ）。 */
+const HANDOVER_SOURCE_NETWORK = "eip155:84532";
+
+/**
+ * この口で買い手が払える資産（要件 D-6）: `usdc` は x402 で受ける EIP-712 domain `USDC`/`2` の資産、`zusdc` は `subetha-exact` で受ける資産。
+ * アドレスと桁は本番の表（`KNOWN_NETWORKS`）から引く（ここに 2 度書かない）。
+ */
+function handoverSourceAssetOf(pay: "usdc" | "zusdc"): KnownAsset | undefined {
+  const entry = knownNetworkOf(KNOWN_NETWORKS, HANDOVER_SOURCE_NETWORK);
+  if (entry === undefined) return undefined;
+  return entry.assets.find((asset) => {
+    const rails = inboundRailsOf(entry, asset);
+    return pay === "usdc" ? rails.includes("x402") && asset.domain?.name === "USDC" && asset.domain.version === "2" : rails.includes(SUBETHA_EXACT_RAIL);
+  });
+}
+
+function parseHandoverProfile(value: unknown, index: number, routes: Readonly<Record<string, unknown>>, dynamic: DynamicConfig | undefined): HandoverProfile {
+  const at = `handover.profiles[${index}]`;
+  if (!isRecord(value)) {
+    throw new ConfigError(`${at} must be an object`);
+  }
+  const profileId = requireString(value, "id", at);
+  if (!ROUTE_ID_PATTERN.test(profileId)) {
+    throw new ConfigError(`${at}.id must match ${ROUTE_ID_PATTERN.source}`);
+  }
+  // route・動的プロファイル（秘匿のプロファイルは動的プロファイル）と同じ名前空間（journal の記録がどの口のものかを id で引く）。
+  if (Object.hasOwn(routes, profileId)) {
+    throw new ConfigError(`${at}.id collides with a routeId`);
+  }
+  if (dynamic !== undefined && Object.hasOwn(dynamic.profiles, profileId)) {
+    throw new ConfigError(`${at}.id collides with a dynamic profileId`);
+  }
+  const pay = value["pay"];
+  if (pay !== "usdc" && pay !== "zusdc") {
+    throw new ConfigError(`${at}.pay must be "usdc" or "zusdc"`);
+  }
+  const sourceRail = value["sourceRail"];
+  if (sourceRail !== "x402" && sourceRail !== SUBETHA_EXACT_RAIL) {
+    throw new ConfigError(`${at}.sourceRail must be "x402" or "subetha-exact"`);
+  }
+  if (pay === "usdc" && sourceRail !== "x402") {
+    throw new ConfigError(`${at}.sourceRail must be "x402" when pay is "usdc"`);
+  }
+  if (pay === "zusdc" && sourceRail !== SUBETHA_EXACT_RAIL) {
+    throw new ConfigError(`${at}.sourceRail must be "subetha-exact" when pay is "zusdc"`);
+  }
+  // 送信は x402 の EVM だけ（設計 §2）。`rail` は設定の欄ではないが、書くなら x402。
+  if (value["rail"] !== undefined && value["rail"] !== "x402") {
+    throw new ConfigError(`${at}.rail must be "x402" when present (a handover profile pays x402 on an EVM network)`);
+  }
+  const source = requireRecord(value, "source", at);
+  const sourceNetwork = requireString(source, "network", `${at}.source`);
+  let payTo: string | undefined;
+  if (pay === "usdc") {
+    payTo = requireString(source, "payTo", `${at}.source`);
+    if (!isWellFormedPayTo(sourceNetwork, payTo)) {
+      throw new ConfigError(`${at}.source.payTo must be a well-formed address for its network`);
+    }
+  } else if (source["payTo"] !== undefined) {
+    // 受取先は facilitator が注文ごとに決める（静的の `subetha-exact` の route と同じ）。
+    throw new ConfigError(`${at}.source.payTo must be absent when pay is "zusdc" (the facilitator assigns the burn address per order)`);
+  }
+  const destination = requireRecord(value, "destination", at);
+  const destinationNetwork = requireString(destination, "network", `${at}.destination`);
+  if (networkFamilyOf(destinationNetwork) !== "evm") {
+    throw new ConfigError(`${at}.destination.network must be an EVM network (a handover profile pays x402 on an EVM network)`);
+  }
+  for (const key of ["feeAsset", "maxFee", "feeMargin"] as const) {
+    if (Object.hasOwn(destination, key)) {
+      throw new ConfigError(`${at}.destination.${key} is not allowed (a handover profile pays x402, not mpp)`);
+    }
+  }
+  if (destination["scheme"] !== "exact") {
+    throw new ConfigError(`${at}.destination.scheme must be "exact" (a handover profile pays x402 on an EVM network)`);
+  }
+  const body = parseProfileBody(value, at, "x402", source, sourceNetwork);
+  // 買い手が払える資産は 2 つだけ（要件 D-6）。表の引数が無くても検査する（受信は EIP-3009 の Base Sepolia だけを実装している）。
+  const approved = handoverSourceAssetOf(pay);
+  const approvedName = pay === "usdc" ? "USDC" : "zUSDC";
+  if (approved === undefined) {
+    throw new ConfigError(`${at}.pay "${pay}" has no Base Sepolia ${approvedName} in the network table`);
+  }
+  if (body.source.network !== HANDOVER_SOURCE_NETWORK) {
+    throw new ConfigError(`${at}.source.network must be "${HANDOVER_SOURCE_NETWORK}" when pay is "${pay}" (a handover profile is paid with Base Sepolia ${approvedName})`);
+  }
+  if (assetKeyOf(HANDOVER_SOURCE_NETWORK, body.source.asset) !== assetKeyOf(HANDOVER_SOURCE_NETWORK, approved.id)) {
+    throw new ConfigError(`${at}.source.asset must be the Base Sepolia ${approvedName} when pay is "${pay}"`);
+  }
+  if (body.source.decimals !== approved.decimals) {
+    throw new ConfigError(`${at}.source.decimals must be ${String(approved.decimals)} when pay is "${pay}"`);
+  }
+  const tokenDomain = body.destination.tokenDomain;
+  if (tokenDomain === undefined) {
+    throw new ConfigError(`${at}.destination.tokenDomain must be an object`);
+  }
+  // 1:1 の組（要件 FR-H3: 換算は無い）。合計 = 上流の額 + 手数料を同じ最小単位で足すので、桁も同じであること。資産の組は表の検査（`validateRouterConfigAgainstTable`）。
+  if (body.source.decimals !== body.destination.decimals) {
+    throw new ConfigError(`${at}: source.decimals must equal destination.decimals (the pair is 1:1 without conversion)`);
+  }
+  const profile: HandoverProfile = {
+    profileId,
+    pay,
+    sourceRail,
+    source: { ...body.source, ...(payTo === undefined ? {} : { payTo }) },
+    rail: "x402",
+    destination: {
+      scheme: body.destination.scheme,
+      network: body.destination.network,
+      asset: body.destination.asset,
+      decimals: body.destination.decimals,
+      tokenDomain,
+    },
+    par: true,
+    maxUpstreamAmount: body.maxUpstreamAmount,
+    fee: body.fee,
+  };
+  // zUSDC: 買い手の sign の cap（静的の `subetha-exact` の route の `source.amount` と同じ上限）をこの口の合計にも適用する。
+  if (pay === "zusdc" && BigInt(profile.maxUpstreamAmount) + maxHandoverFeeOf(profile) > SUBETHA_EXACT_MAX_AMOUNT) {
+    throw new ConfigError(`${at}: maxUpstreamAmount plus the maximum fee must not be above ${SUBETHA_EXACT_MAX_AMOUNT.toString()} when pay is "zusdc"`);
+  }
+  return profile;
+}
+
+/** 同じ network・資産を受けるほかの口（静的 route・動的プロファイル。秘匿のプロファイルは動的プロファイル）の受取先。 */
+function configuredRecipientsOf(routes: Readonly<Record<string, RouteConfig>>, dynamic: DynamicConfig | undefined, network: string, asset: string): string[] {
+  const same = (source: { readonly network: string; readonly asset: string }): boolean => source.network === network && source.asset.toLowerCase() === asset.toLowerCase();
+  const recipients: string[] = [];
+  for (const route of Object.values(routes)) {
+    if (route.source.payTo !== undefined && same(route.source)) recipients.push(route.source.payTo);
+  }
+  for (const profile of Object.values(dynamic?.profiles ?? {})) {
+    if (same(profile.source)) recipients.push(profile.source.payTo);
+  }
+  return recipients;
+}
+
+const HANDOVER_KEYS: readonly string[] = ["profiles", "budget", "limits", "acceptSeconds", "issueGraceMs", "minCredentialLifetimeMs", "vaultDir", "maxStoredCredentials", "maxStoredBytes"];
+
+function requireBoundedInt(source: Record<string, unknown>, key: string, at: string, max: number, unit = ""): number {
+  const value = requirePositiveInt(source, key, at, undefined);
+  if (value > max) {
+    throw new ConfigError(`${at}.${key} must be at most ${String(max)}${unit}`);
+  }
+  return value;
+}
+
+/**
+ * `router.handover`（`docs/credential-handover-design.md` §2、要件 FR-H3・SR-H2）。`router.dynamic`・`router.private` に依らない。
+ * Router の送信鍵のアドレスと journal の履歴に対する受取先の検査は合成の時（`isHandoverRecipientDedicated`）。
+ */
+function parseHandover(raw: unknown, routes: Readonly<Record<string, RouteConfig>>, dynamic: DynamicConfig | undefined): HandoverConfig {
+  const at = "handover";
+  if (!isRecord(raw)) {
+    throw new ConfigError(`${at} must be an object when present`);
+  }
+  // 綴りを間違えた欄が黙って無視されるのを防ぐ。
+  for (const key of Object.keys(raw)) {
+    if (!HANDOVER_KEYS.includes(key)) {
+      throw new ConfigError(`${at}.${key} is not a known field`);
+    }
+  }
+  const rawProfiles = raw["profiles"];
+  if (!Array.isArray(rawProfiles) || rawProfiles.length === 0) {
+    throw new ConfigError(`${at}.profiles must be a non-empty array`);
+  }
+  const profiles = rawProfiles.map((profile, index) => parseHandoverProfile(profile, index, routes, dynamic));
+  profiles.forEach((profile, index) => {
+    if (profiles.findIndex((other) => other.profileId === profile.profileId) !== index) {
+      throw new ConfigError(`${at}.profiles[${index}].id repeats another handover profile id`);
+    }
+    // `pay` は allowlist の鍵（要件 FR-H3）: 同じ値は 1 つまで。
+    if (profiles.findIndex((other) => other.pay === profile.pay) !== index) {
+      throw new ConfigError(`${at}.profiles[${index}].pay repeats another handover profile (at most one profile per pay)`);
+    }
+    // USDC の受取先はこの口に専用（設計 §2・§5.3）。
+    if (profile.source.payTo !== undefined && !isHandoverRecipientDedicated(profile.source.payTo, configuredRecipientsOf(routes, dynamic, profile.source.network, profile.source.asset))) {
+      throw new ConfigError(`${at}.profiles[${index}].source.payTo must be dedicated to handover (it is the recipient of a route or a dynamic profile on the same network and asset)`);
+    }
+  });
+  const budget = parseDynamicBudget(requireRecord(raw, "budget", at), `${at}.budget`, `${at}.budget`);
+  const rawLimits = requireRecord(raw, "limits", at);
+  const { maxUnsettledPromotionsPerDay: _unsettled, ...gateLimits } = rawLimits;
+  const limits: HandoverLimits = {
+    ...parseDynamicLimits(gateLimits, `${at}.limits`),
+    maxUnsettledPromotionsPerDay: requirePositiveInt(rawLimits, "maxUnsettledPromotionsPerDay", `${at}.limits`, undefined),
+  };
+  const vaultDir = raw["vaultDir"];
+  if (typeof vaultDir !== "string" || vaultDir === "") {
+    throw new ConfigError(`${at}.vaultDir must be a non-empty string`);
+  }
+  return {
+    profiles,
+    budget,
+    limits,
+    acceptSeconds: requireBoundedInt(raw, "acceptSeconds", at, HANDOVER_ACCEPT_SECONDS_MAX),
+    // 期限は Node の timer の上限の内側（秘匿購入の期限と同じ）。
+    issueGraceMs: requireBoundedInt(raw, "issueGraceMs", at, MAX_TIMER_DURATION_MS, " ms"),
+    minCredentialLifetimeMs: requireBoundedInt(raw, "minCredentialLifetimeMs", at, MAX_TIMER_DURATION_MS, " ms"),
+    vaultDir,
+    maxStoredCredentials: requireBoundedInt(raw, "maxStoredCredentials", at, HANDOVER_MAX_STORED_CREDENTIALS_LIMIT),
+    maxStoredBytes: requireBoundedInt(raw, "maxStoredBytes", at, HANDOVER_MAX_STORED_BYTES_LIMIT),
+  };
 }
 
 function parseDynamic(value: unknown, routes: Readonly<Record<string, unknown>>): DynamicConfig {
@@ -1116,6 +1453,12 @@ export function validateRouterConfigAgainstTable(router: RouterConfig, networks:
       ...(profile.destination.tokenProgram === undefined ? {} : { tokenProgram: profile.destination.tokenProgram }),
     }, networks);
   }
+  // この口（handover）のプロファイルも動的と同じ表の検査（受信の rail・資産・桁・受取先、送信の x402・資産・桁・domain）。
+  (router.handover?.profiles ?? []).forEach((profile, index) => {
+    const at = `handover.profiles[${index}]`;
+    validateTermsAgainstTable(`${at}.source`, { direction: "inbound", rail: profile.sourceRail, network: profile.source.network, asset: profile.source.asset, decimals: profile.source.decimals, ...(profile.source.payTo === undefined ? {} : { payTo: profile.source.payTo }) }, networks);
+    validateTermsAgainstTable(`${at}.destination`, { direction: "outbound", rail: profile.rail, network: profile.destination.network, asset: profile.destination.asset, decimals: profile.destination.decimals, tokenDomain: profile.destination.tokenDomain }, networks);
+  });
 }
 
 function parseRouterConfigUnchecked(raw: unknown): RouterConfig {
@@ -1147,6 +1490,8 @@ function parseRouterConfigUnchecked(raw: unknown): RouterConfig {
     budget,
     ...(dynamic === undefined ? {} : { dynamic }),
     ...(raw["private"] === undefined ? {} : { private: parsePrivate(raw["private"], dynamic) }),
+    // 無指定なら欄そのものが無い（解析結果は今までと同じ。要件 SR-H2）。
+    ...(raw["handover"] === undefined ? {} : { handover: parseHandover(raw["handover"], parsedRoutes, dynamic) }),
   };
 }
 
@@ -1396,7 +1741,10 @@ function parseSubethaExact(
   router: RouterConfig,
   env: Readonly<Record<string, string | undefined>>,
 ): SubethaExactConfig | undefined {
-  const hasRoute = Object.values(router.routes).some((route) => route.sourceRail === SUBETHA_EXACT_RAIL);
+  // この口（handover）の zUSDC のプロファイルも、静的 route と同じく Coordinator の env を要る（`docs/credential-handover-design.md` §5.2）。
+  const hasRoute =
+    Object.values(router.routes).some((route) => route.sourceRail === SUBETHA_EXACT_RAIL) ||
+    (router.handover?.profiles ?? []).some((profile) => profile.sourceRail === SUBETHA_EXACT_RAIL);
   const urlRaw = env[SUBETHA_EXACT_FACILITATOR_URL_ENV];
   const tokenFile = env[SUBETHA_EXACT_TOKEN_FILE_ENV];
   const hasUrl = urlRaw !== undefined && urlRaw !== "";
@@ -1604,6 +1952,10 @@ function parseInboundFacilitators(
       if (route.sourceRail === "x402") inboundNetworks.add(route.source.network);
     }
     for (const profile of Object.values(router.dynamic?.profiles ?? {})) {
+      if (profile.sourceRail === "x402") inboundNetworks.add(profile.source.network);
+    }
+    // この口（handover）の USDC のプロファイルも、動的の x402 受信と同じく network ごとの facilitator を要る。
+    for (const profile of router.handover?.profiles ?? []) {
       if (profile.sourceRail === "x402") inboundNetworks.add(profile.source.network);
     }
     for (const network of inboundNetworks) {

@@ -64,6 +64,9 @@ export class PromotionNotWrittenError extends Error {
   }
 }
 
+/** この口（credential handover）の予算の予約の行（`docs/credential-handover-design.md` §2・§5.1 の 9）。patch は `{reservation: {legs}}`。 */
+export const HANDOVER_BUDGET_RESERVED_EVENT = "handover_budget_reserved";
+
 export class Budget {
   readonly #limits: BudgetLimits;
   readonly #append: AppendReservation;
@@ -71,7 +74,7 @@ export class Budget {
   #purchases = 0;
   /** 予約は単一 mutex 下で「検査 → 予約行 append+fsync」を不可分に行う。 */
   #queue: Promise<void> = Promise.resolve();
-  /** 動的購入の予算か（`loadDynamic`）。静的の `reserve` と動的の `promote` を取り違えさせない。 */
+  /** `promote()` を使う予算か（動的購入の `loadDynamic`、この口の `loadHandover`）。静的の `reserve` と `promote` を取り違えさせない。 */
   #dynamic = false;
   /** 数が journal と食い違い得る状態。以後の昇格を拒否する（再起動して journal から数え直すまで）。 */
   #blocked: string | undefined;
@@ -108,6 +111,44 @@ export class Budget {
        */
       budget.#purchases += 1;
       const reservation = typeof dynamic === "object" && dynamic !== null ? (dynamic as Record<string, unknown>)["reservation"] : undefined;
+      const legs = typeof reservation === "object" && reservation !== null ? (reservation as Record<string, unknown>)["legs"] : undefined;
+      if (!Array.isArray(legs) || legs.length === 0) {
+        budget.#blocked = "unreadable_reservation";
+        continue;
+      }
+      for (const entry of legs) {
+        const leg = typeof entry === "object" && entry !== null ? (entry as Record<string, unknown>) : {};
+        const { network, asset, amount } = leg;
+        const parsed = typeof amount === "string" ? parseAmount(amount) : undefined;
+        if (typeof network !== "string" || typeof asset !== "string" || parsed === undefined) {
+          budget.#blocked = "unreadable_reservation";
+          continue;
+        }
+        budget.#add(network, asset, parsed);
+      }
+    }
+    return budget;
+  }
+
+  /**
+   * **この口（credential handover）の予算**を journal から復元する（設計 `docs/credential-handover-design.md` §2）。数えるのは行
+   * `handover_budget_reserved` だけ（`created`・`budget_reserved` は数えない。静的の `load`・動的の `loadDynamic` はこの行を数えない。互いに干渉しない）。
+   *
+   * 予約は `promote()` で行う（検査 → `write` → 加算が同じ mutex の中）。`write` はこの行を `{reservation}` で書くこと。
+   * 形の壊れた行は無視せず 1 件として数え、**以後の予約を止める**（`loadDynamic` と同じ: 枠を復活させる側には倒さない）。
+   */
+  static loadHandover(limits: BudgetLimits, journal: Journal): Budget {
+    const budget = new Budget(limits, async () => {
+      throw new Error("the handover budget does not append reservation rows; use promote()");
+    });
+    // `promote()` を使う実体（静的の `reserve()` は使えない）。
+    budget.#dynamic = true;
+    for (const record of journal.records) {
+      if (record.event !== HANDOVER_BUDGET_RESERVED_EVENT) {
+        continue;
+      }
+      budget.#purchases += 1;
+      const reservation = record.patch["reservation"];
       const legs = typeof reservation === "object" && reservation !== null ? (reservation as Record<string, unknown>)["legs"] : undefined;
       if (!Array.isArray(legs) || legs.length === 0) {
         budget.#blocked = "unreadable_reservation";

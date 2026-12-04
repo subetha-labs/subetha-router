@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 
 import { createSubethaInbound } from "./adapters/inbound/subetha.js";
 import { createMppInbound } from "./adapters/inbound/mpp.js";
-import { createX402Inbound, type X402FacilitatorKind } from "./adapters/inbound/x402.js";
+import { CIRCLE_DEFAULT_WIRE_TIMEOUT_SECONDS, createX402Inbound, type X402FacilitatorKind } from "./adapters/inbound/x402.js";
 import { createX402SvmInbound, type SvmInboundPolicy } from "./adapters/inbound/x402-svm.js";
 import { resolveSvmInboundPolicy } from "./adapters/inbound/x402-svm-startup.js";
 import { ConsumedSignaturesHolder, createMppSolanaInbound, type MppSolanaInbound, type MppSolanaInboundOptions } from "./adapters/inbound/mpp-solana.js";
@@ -45,6 +45,8 @@ import {
   networkFamilyOf,
   routeBindingOf,
   type DynamicProfile,
+  type HandoverConfig,
+  type HandoverProfile,
   type KnownNetwork,
   type RouteConfig,
   type RouterConfig,
@@ -54,6 +56,14 @@ import { getBase58Encoder } from "@solana/kit";
 import { tempo as tempoMainnet, tempoModerato } from "viem/tempo/chains";
 
 import { DynamicGate } from "./core/dynamic-gate.js";
+import { Budget } from "./core/budget.js";
+import { createHandoverCore } from "./core/handover.js";
+import type { HandoverCore, HandoverHooksForTest, HandoverInbound } from "./core/handover-types.js";
+import { createHandoverVault, type HandoverVault } from "./core/handover-vault.js";
+import { openJournal, type Journal } from "./core/journal.js";
+import { QuoteLedger } from "./core/quote-ledger.js";
+import { handoverBindingOf, IntentStore, type HandoverRecipient } from "./core/store.js";
+import { createHandoverX402Rail } from "./adapters/outbound/x402-issue.js";
 import { createRouterCore, type RouterCore, type RouterCoreOptions } from "./core/orchestrator.js";
 import { startHttpServer } from "./http/app.js";
 import { createDrainGate, DRAIN_TIMEOUT_MS } from "./shared/drain.js";
@@ -144,6 +154,8 @@ export interface RouterCapabilities {
   readonly subethaExactHooksForTest?: SubethaExactInboundOptions["hooksForTest"];
   /** 試験だけ: core の停止点（`before_source_settle`／`after_source_settled`／`after_source_released`／`after_terminal`）。本番の入口は渡さない。 */
   readonly coreHooksForTest?: RouterCoreOptions["hooksForTest"];
+  /** 試験だけ: credential handover の core の停止点（`HandoverHooksForTest`）。本番の入口は渡さない。 */
+  readonly handoverHooksForTest?: HandoverHooksForTest;
   /**
    * Circle の facilitator（kind `circle`）を使う network ごとの売り手証明の能力（multirail 設計 §3）。起動側が
    * `tools/real-seller-proof-capability.ts` で作る。route／プロファイルの `source.payTo` と一致しなければ起動しない。
@@ -437,6 +449,28 @@ export function profileIdOfBinding(binding: string): string | undefined {
   }
 }
 
+/** この口（credential handover）の受信 rail の鍵（`inboundByRoute` の `rails`。`docs/credential-handover-design.md` §5.2）。 */
+export function handoverInboundKeyOf(profileId: string): string {
+  return `handover:${profileId}`;
+}
+
+/**
+ * 受信 offer の束縛がこの口のもの（`handoverBindingOf` の形: `handover|<profileId>|GET|<url>|<orderDigest>|<gen>`、各要素 `encodeURIComponent`）なら
+ * プロファイルの ID を読む。この口の形でなければ `undefined`（静的 route の束縛は 3 要素なので重ならない）。この口の形だが復号できない・
+ * 符号化し直して一致しないものは `{ profileId: undefined }`（呼び出し側は fail closed）。純粋関数。
+ */
+export function handoverProfileIdOfBinding(binding: string): { readonly profileId: string | undefined } | undefined {
+  const parts = binding.split("|");
+  if (parts[0] !== "handover" || parts.length !== 6) return undefined;
+  try {
+    const [, profileId, method, url, orderDigest, gen] = parts.map((part) => decodeURIComponent(part)) as [string, string, string, string, string, string];
+    if (method !== "GET" || handoverBindingOf(profileId, url, orderDigest, gen) !== binding) return { profileId: undefined };
+    return { profileId };
+  } catch {
+    return { profileId: undefined };
+  }
+}
+
 /**
  * `routeId` から送信レールを引く（core は rail 名で分岐しない）。allowlist は
  * 構成の `routes[].rail` だけで、未登録の routeId はどのレールにも届かない。
@@ -590,9 +624,21 @@ export function inboundByRoute(
   routes: Readonly<Record<string, RouteConfig>>,
   rails: Readonly<Record<string, InboundRail>>,
   profiles: Readonly<Record<string, DynamicProfile>> = {},
+  /** この口（credential handover）のプロファイル。rail は `handover:<profileId>` で引く（`docs/credential-handover-design.md` §5.2）。 */
+  handoverProfiles: readonly HandoverProfile[] = [],
 ): InboundRail {
   const byRoute = new Map<string, InboundRail>();
   const byBinding = new Map<string, InboundRail>();
+  const byHandover = new Map<string, InboundRail>();
+  for (const profile of handoverProfiles) {
+    const rail = rails[handoverInboundKeyOf(profile.profileId)];
+    if (rail === undefined) {
+      throw new ConfigError(`handover.profiles.${profile.profileId}.sourceRail has no configured inbound rail`);
+    }
+    // ID の名前空間は route・動的プロファイルと共通（設定の検査が重複を止める）。束縛は注文ごとに違うので `forOffer` で読む。
+    byRoute.set(profile.profileId, rail);
+    byHandover.set(profile.profileId, rail);
+  }
   for (const profile of Object.values(profiles)) {
     // `subetha` 受信（V2 burn-sale。秘匿購入だけ）は facilitator が 1 つなので route と同じ `subetha` の rail を使う。
     const rail = rails[profile.sourceRail === "subetha" ? "subetha" : `${profile.sourceRail}:${profile.profileId}`];
@@ -627,6 +673,15 @@ export function inboundByRoute(
     return rail;
   };
   const forOffer = (offer: InboundOffer): InboundRail => {
+    // この口の束縛（先頭語 `handover` の 6 要素）はこの口の adapter にだけ届ける。読めない・知らないプロファイルは下と同じ拒否（ほかの rail へ落とさない）。
+    const handover = handoverProfileIdOfBinding(offer.extra.routeBinding);
+    if (handover !== undefined) {
+      const own = handover.profileId === undefined ? undefined : byHandover.get(handover.profileId);
+      if (own === undefined) {
+        throw new Error("no inbound rail for offer route binding");
+      }
+      return own;
+    }
     const profileId = profileIdOfBinding(offer.extra.routeBinding);
     const rail = profileId === undefined ? byBinding.get(offer.extra.routeBinding) : profiles[profileId] === undefined ? undefined : byRoute.get(profileId);
     if (rail === undefined) {
@@ -730,9 +785,370 @@ export interface PrivateWiring {
   readonly pinDestination?: (host: string, context: TransportContext) => Promise<PinnedDestination>;
 }
 
+/** 受取先の検査の入力（`docs/credential-handover-design.md` §2・§5.3）。同じ network（完全一致）・同じ資産（大文字小文字を区別しない）の中だけで比べる。 */
+export interface HandoverRecipientCheckInput {
+  /** 今のこの口の USDC の受取先（設定）。 */
+  readonly current: readonly HandoverRecipient[];
+  /** 今の静的 route・動的プロファイル（秘匿のプロファイルを含む）の受信の受取先（設定）。 */
+  readonly others: readonly HandoverRecipient[];
+  /** 登録済みの（今または過去の）この口の受取先（`store.handoverRecipients()`）。 */
+  readonly registered: readonly HandoverRecipient[];
+  /** journal にある、この口でない購入の受信の受取先。 */
+  readonly journal: readonly HandoverRecipient[];
+  /** Router の送信鍵のアドレス（network ごと。資産は問わない）。 */
+  readonly signers: readonly { readonly network: string; readonly address: string }[];
+}
+
+export type HandoverRecipientRefusal = "entry_recipient_is_handover_recipient" | "handover_recipient_has_other_purchases" | "handover_recipient_is_signer";
+
+export type HandoverRecipientVerdict =
+  | { readonly ok: true; /** まだ登録の無い今の受取先（登録する分）。 */ readonly register: readonly HandoverRecipient[] }
+  | { readonly ok: false; readonly reason: HandoverRecipientRefusal };
+
+/** 起動を止めるときの固定文（アドレスは載せない）。 */
+export const HANDOVER_RECIPIENT_REFUSALS: Readonly<Record<HandoverRecipientRefusal, string>> = Object.freeze({
+  entry_recipient_is_handover_recipient: "handover: a route or dynamic profile receives at an address that is or was a handover recipient on the same network and asset",
+  handover_recipient_has_other_purchases: "handover.profiles: source.payTo already received purchases of another entry on the same network and asset (use a new dedicated address)",
+  handover_recipient_is_signer: "handover.profiles: source.payTo must not be the Router's outbound signer address on that network",
+});
+
+/**
+ * 起動時の受取先の検査（設計 §5.3 の「設定の変更をまたぐ分離」、タスク T-7）。純粋関数。順に:
+ * (i) 今のほかの口の受取先が、登録済みの（今または過去の）この口の受取先と一致する → 起動しない;
+ * (ii) 今のこの口の受取先が、journal のこの口でない購入の受取先と一致する → 起動しない;
+ * (iii) 今のこの口の受取先が、その network の Router の送信鍵のアドレスと一致する → 起動しない。
+ * どれにも当たらなければ、未登録の今の受取先を返す（登録済みは返さない: 登録は 1 回だけ）。
+ */
+export function checkHandoverRecipients(input: HandoverRecipientCheckInput): HandoverRecipientVerdict {
+  const keyOf = (recipient: HandoverRecipient): string => `${recipient.network}\u0000${recipient.asset.toLowerCase()}\u0000${recipient.payTo.toLowerCase()}`;
+  const registered = new Set(input.registered.map(keyOf));
+  if (input.others.some((other) => registered.has(keyOf(other)))) {
+    return { ok: false, reason: "entry_recipient_is_handover_recipient" };
+  }
+  const journal = new Set(input.journal.map(keyOf));
+  if (input.current.some((own) => journal.has(keyOf(own)))) {
+    return { ok: false, reason: "handover_recipient_has_other_purchases" };
+  }
+  if (input.current.some((own) => input.signers.some((signer) => signer.network === own.network && signer.address.toLowerCase() === own.payTo.toLowerCase()))) {
+    return { ok: false, reason: "handover_recipient_is_signer" };
+  }
+  const register: HandoverRecipient[] = [];
+  const seen = new Set<string>();
+  for (const own of input.current) {
+    const key = keyOf(own);
+    if (registered.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    register.push(own);
+  }
+  return { ok: true, register };
+}
+
+/**
+ * `router.handover` が設定に無い起動でも行う受取先の検査（設計 §5.3 の (i)。Codex 実装レビュー 2 回目の must）: 今の静的 route・動的プロファイルの
+ * 受取先が、登録済みの（過去の）この口の受取先と一致すれば `ConfigError`。この口を設定から外しても、過去にこの口の受取先だったアドレスは
+ * ほかの入口の受取先にできない（外す前に署名された未使用の authorization が、その入口で通ってしまうため）。規則は `checkHandoverRecipients` のもの。
+ */
+export function assertNoPastHandoverRecipient(router: RouterConfig, registered: readonly HandoverRecipient[]): void {
+  const verdict = checkHandoverRecipients({ current: [], others: configuredRecipients(router), registered, journal: [], signers: [] });
+  if (!verdict.ok) throw new ConfigError(HANDOVER_RECIPIENT_REFUSALS[verdict.reason]);
+}
+
+/** 受取先の検査と登録が読む store の口（`IntentStore` が満たす）。 */
+export type HandoverRecipientStore = Pick<IntentStore, "handoverRecipients" | "registerHandoverRecipient" | "all">;
+
+/** journal と store に結び付く部品（`HandoverWiring.open` が作る）。 */
+export interface HandoverStorage {
+  /** この口の予算（行 `handover_budget_reserved` から再生。`promote()` を使う）。 */
+  readonly budget: Budget;
+  /** 署名の値の保管。**`recount` はまだ呼んでいない**（core の照合が呼ぶまで受付は閉じたまま。設計 §6.1）。 */
+  readonly vault: HandoverVault;
+  /** 未払いの注文の控え（動的の控えとは別の実体・別のディレクトリ `<journal のディレクトリ>/handover-orders`）。閉じるのは受け取った側。 */
+  readonly ledger: QuoteLedger;
+}
+
+/**
+ * この口（credential handover）の配線（`docs/credential-handover-design.md` §9）。設定 `router.handover` があるときだけ `ComposedRails.handover` にある。
+ * core と HTTP の口はまだ作らない（後の配線のタスクがこれを受け取る）。`router.dynamic`・`router.private` に依らない。
+ */
+export interface HandoverWiring {
+  readonly config: HandoverConfig;
+  /**
+   * `profileId` → 受信 adapter（usdc: この口に専用の x402 EVM の実体、zusdc: `subetha-exact` の adapter）。同じ実体が `ComposedRails.inbound` に
+   * `handover:<profileId>` で登録済み（`createOffer` は `routeId` = `profileId`、ほかの操作は束縛の先頭語 `handover` で振り分く）。
+   */
+  readonly inbound: Readonly<Record<string, InboundRail>>;
+  /**
+   * core に渡す形の受信 rail（`HandoverCoreDeps.inbound`）: `inbound` と同じ実体に、x402（USDC）の実体の wire の `maxTimeoutSeconds` を添えたもの
+   * （注文の受信の期限 = `acceptBy + maxTimeoutSeconds`。設計 §4.2）。`subetha-exact` は持たない（期限は Coordinator の注文のもの）。
+   */
+  readonly coreInbound: Readonly<Record<string, HandoverInbound>>;
+  /** 上流の宛先にできないホスト名（送信 rail に渡したものと同じ。core にも渡す）。 */
+  readonly denyHosts: readonly string[];
+  /** `profileId` → 送信 rail（`discover`・`issueCredential`・`checkReceipt` だけ。有料の要求は送らない）。 */
+  readonly rails: Readonly<Record<string, PrivateOutboundRail>>;
+  /** この口の門（`handover.limits` から。動的の門とは別の実体）。`transport` の宛先アドレスの枠はこの門が数える。 */
+  readonly gate: DynamicGate;
+  /** 上流の読み取りの守られた transport（動的と同じ方針: loopback 不可・DNS の期限・ヘッダの上限・門の `admit`。動的とは別の実体）。 */
+  readonly transport: GuardedTransport;
+  /** 起動時の受取先の検査の、設定から決まる入力。 */
+  readonly recipients: Pick<HandoverRecipientCheckInput, "current" | "others" | "signers">;
+  /** 受取先の検査（設計 §5.3 の (i)〜(iii)）と登録。当たれば `ConfigError`。何度呼んでも登録は 1 回。 */
+  assertRecipients(store: HandoverRecipientStore): Promise<void>;
+  /**
+   * journal と store に結び付く部品を作る（core を作る側が、store の load の後・受付を開く前に 1 回呼ぶ）。先に `assertRecipients` を通す。
+   * 途中で失敗したら、開いた控えを閉じてから投げ直す。
+   */
+  open(deps: {
+    readonly journal: Journal;
+    readonly store: HandoverRecipientStore & Pick<IntentStore, "byQuoteId">;
+    readonly journalPath: string;
+    readonly now?: () => number;
+    /** 控えの行が journal に昇格済みか（既定は動的と同じ `store.byQuoteId`）。 */
+    readonly isPromoted?: (quoteId: string) => boolean;
+  }): Promise<HandoverStorage>;
+}
+
+/** `composeHandover` が合成（`composeRails`）から受け取るもの。 */
+export interface HandoverComposeDeps {
+  /** network → EVM の署名能力（`outboundCapabilitiesOf`）。 */
+  readonly evmByNetwork: ReadonlyMap<string, EvmSigningCapability>;
+  /** 設定の運用者アドレス（`operatorAddressesOf`）。 */
+  readonly operatorAddresses: readonly string[];
+  /** 拒否ホスト（facilitator・自分の canonical・RPC・能力の依存先）。 */
+  readonly denyHosts: readonly string[];
+  /** 動的と同じ作りの守られた transport を、渡した門で作る（別の実体）。 */
+  readonly guardedTransport: (gate: DynamicGate) => GuardedTransport;
+  /**
+   * この口に専用の x402（EVM）の受信 adapter を作る（facilitator の解決は動的の x402 受信と同じ）。adapter の wire の `maxTimeoutSeconds` を添えて返す
+   * （adapter の offer に載る値と同じでなければ、core は注文を作らない: `source_terms_mismatch`）。
+   */
+  readonly usdcInbound: (profile: HandoverProfile, transport: GuardedTransport) => HandoverInbound;
+  /** `subetha-exact` の adapter（Coordinator の env が無ければ `undefined`）。 */
+  readonly zusdcInbound: (profile: HandoverProfile) => InboundRail | undefined;
+}
+
+/** 設定の受取先（静的 route・動的プロファイル。秘匿のプロファイルは動的プロファイル）。`payTo` を持たないものは入れない。 */
+function configuredRecipients(router: RouterConfig): HandoverRecipient[] {
+  const recipients: HandoverRecipient[] = [];
+  for (const route of Object.values(router.routes)) {
+    if (route.source.payTo !== undefined) recipients.push({ network: route.source.network, asset: route.source.asset, payTo: route.source.payTo });
+  }
+  for (const profile of Object.values(router.dynamic?.profiles ?? {})) {
+    if (typeof profile.source.payTo === "string") recipients.push({ network: profile.source.network, asset: profile.source.asset, payTo: profile.source.payTo });
+  }
+  return recipients;
+}
+
+/**
+ * この口（credential handover）の合成（設計 §9、タスク T-7）。`router.handover` が無ければ `undefined`（何も作らない）。あれば:
+ * 門 → 守られた transport → 2 つの受信 adapter → 送信 rail（宛先の network ごとに署名能力。無ければ `signer_not_authorized`）を作り、
+ * 受取先の検査のうち設定だけで決まる分（送信鍵のアドレス）をここで確かめる。journal に依る分は `assertRecipients`・`open`。
+ */
+export function composeHandover(config: RuntimeConfig, deps: HandoverComposeDeps): HandoverWiring | undefined {
+  const handover = config.router.handover;
+  if (handover === undefined) return undefined;
+  const gate = new DynamicGate({ limits: handover.limits });
+  const transport = deps.guardedTransport(gate);
+  if (transport.allowLoopback || !transport.boundsDns) {
+    throw new ConfigError("the handover transport must not allow loopback and must bound DNS");
+  }
+  const inbound: Record<string, InboundRail> = {};
+  const coreInbound: Record<string, HandoverInbound> = {};
+  for (const profile of handover.profiles) {
+    if (profile.sourceRail === "x402") {
+      const made = deps.usdcInbound(profile, transport);
+      inbound[profile.profileId] = made.rail;
+      coreInbound[profile.profileId] = made;
+      continue;
+    }
+    const adapter = deps.zusdcInbound(profile);
+    if (adapter === undefined) {
+      throw new ConfigError(`${SUBETHA_EXACT_FACILITATOR_URL_ENV} and ${SUBETHA_EXACT_TOKEN_FILE_ENV} are required when a handover profile uses sourceRail "subetha-exact"`);
+    }
+    inbound[profile.profileId] = adapter;
+    coreInbound[profile.profileId] = { rail: adapter };
+  }
+  // 送信 rail は宛先の network ごとに 1 つ（能力は network に結び付く）。偽の署名者で代替しない。
+  const rails: Record<string, PrivateOutboundRail> = {};
+  for (const network of new Set(handover.profiles.map((profile) => profile.destination.network))) {
+    const capability = deps.evmByNetwork.get(network);
+    if (capability === undefined) {
+      throw new SignerNotAuthorizedError();
+    }
+    const own = handover.profiles.filter((profile) => profile.destination.network === network);
+    const rail = createHandoverX402Rail(capability, { profiles: own, transport, denyHosts: deps.denyHosts, operatorAddresses: deps.operatorAddresses });
+    for (const profile of own) rails[profile.profileId] = rail;
+  }
+  const recipients: HandoverWiring["recipients"] = {
+    current: handover.profiles.flatMap((profile) => (profile.source.payTo === undefined ? [] : [{ network: profile.source.network, asset: profile.source.asset, payTo: profile.source.payTo }])),
+    others: configuredRecipients(config.router),
+    signers: [...deps.evmByNetwork.values()].map((capability) => ({ network: capability.network, address: capability.signer.address })),
+  };
+  // 設定と能力だけで決まる分は合成の時に（journal を開く前に起動を止める）。
+  const early = checkHandoverRecipients({ ...recipients, registered: [], journal: [] });
+  if (!early.ok) throw new ConfigError(HANDOVER_RECIPIENT_REFUSALS[early.reason]);
+
+  const assertRecipients = async (store: HandoverRecipientStore): Promise<void> => {
+    const journal: HandoverRecipient[] = [];
+    for (const intent of store.all()) {
+      // この口の購入（欄が読めなかったものを含む）は数えない。
+      if (intent.handover !== undefined || intent.handoverInvalid === true) continue;
+      const payTo: unknown = intent.source.offer?.payTo;
+      if (typeof payTo === "string" && payTo !== "") journal.push({ network: intent.source.network, asset: intent.source.asset, payTo });
+    }
+    const verdict = checkHandoverRecipients({ ...recipients, registered: store.handoverRecipients(), journal });
+    if (!verdict.ok) throw new ConfigError(HANDOVER_RECIPIENT_REFUSALS[verdict.reason]);
+    for (const recipient of verdict.register) await store.registerHandoverRecipient(recipient);
+  };
+
+  return {
+    config: handover,
+    inbound,
+    coreInbound,
+    denyHosts: deps.denyHosts,
+    rails,
+    gate,
+    transport,
+    recipients,
+    assertRecipients,
+    open: async ({ journal, store, journalPath, now, isPromoted }) => {
+      await assertRecipients(store);
+      const budget = Budget.loadHandover(handover.budget, journal);
+      const ledger = await QuoteLedger.open({
+        dir: path.join(path.dirname(journalPath), HANDOVER_LEDGER_DIR),
+        ...(now === undefined ? {} : { now }),
+        retentionDays: handover.limits.ledgerRetentionDays,
+        isPromoted: isPromoted ?? ((quoteId) => store.byQuoteId(quoteId) !== undefined),
+      });
+      try {
+        const vault = createHandoverVault({
+          dir: path.resolve(handover.vaultDir),
+          maxStoredCredentials: handover.maxStoredCredentials,
+          maxStoredBytes: handover.maxStoredBytes,
+          ...(now === undefined ? {} : { now }),
+        });
+        return { budget, vault, ledger };
+      } catch (error) {
+        await ledger.close().catch(() => undefined);
+        throw error;
+      }
+    },
+  };
+}
+
+/** この口の USDC の受信（kind `x402`）の wire の `maxTimeoutSeconds`（`ROUTER_X402_INBOUND_OFFER_SECONDS` が無いとき。x402 の受信 adapter の既定と同じ）。 */
+export const HANDOVER_X402_WIRE_TIMEOUT_SECONDS = 120;
+
+/** この口の未払いの注文の控えのディレクトリ名（journal と同じ階層。動的の `dynamic-quotes` の隣）。 */
+export const HANDOVER_LEDGER_DIR = "handover-orders";
+
+/**
+ * 受取先の検査と登録（設計 §5.3）を、journal を 1 度開いて行う（運用の道具と試験の口。当たれば `ConfigError`。journal の lock は必ず返す）。
+ * **実入口（`startRouter`）はこれを呼ばない**: 同じ検査は `HandoverWiring.open`（`handoverCoreOptionsOf` の `attach`）が、core の store の load の直後・
+ * ほかの初期化と受付の前に行う（journal を 2 度開かない）。
+ */
+export async function assertHandoverRecipientsAtStartup(wiring: Pick<HandoverWiring, "assertRecipients">, journalPath: string): Promise<void> {
+  const journal = await openJournal({ journalPath });
+  try {
+    await wiring.assertRecipients(await IntentStore.load(journal));
+  } finally {
+    await journal.close();
+  }
+}
+
+/**
+ * core に渡す送信 rail（`HandoverCoreDeps.outbound` は 1 つ）: プロファイルごとの rail（宛先の network ごとに 1 つ）へ振り分ける。
+ * `discover`・`issueCredential` は `profileId`、`checkReceipt` は offer の network で引く。引けなければ投げる／断る（ほかの rail で代替しない）。
+ */
+export function handoverOutboundOf(wiring: Pick<HandoverWiring, "config" | "rails">): PrivateOutboundRail {
+  const byNetwork = new Map<string, PrivateOutboundRail>();
+  for (const profile of wiring.config.profiles) {
+    const rail = wiring.rails[profile.profileId];
+    if (rail !== undefined) byNetwork.set(profile.destination.network, rail);
+  }
+  const railOf = (profileId: string): PrivateOutboundRail => {
+    const rail = Object.hasOwn(wiring.rails, profileId) ? wiring.rails[profileId] : undefined;
+    if (rail === undefined) throw new Error("handover: no outbound rail for the profile");
+    return rail;
+  };
+  return {
+    rail: "x402",
+    discover: (profileId, target, options) => railOf(profileId).discover(profileId, target, options),
+    issueCredential: (args) => railOf(args.profileId).issueCredential(args),
+    checkReceipt: (headerValue, offer, issued) => {
+      const rail = byNetwork.get(offer.network);
+      return rail === undefined ? { ok: false, reason: "no_outbound_rail" } : rail.checkReceipt(headerValue, offer, issued);
+    },
+  };
+}
+
+/** `handoverCoreOptionsOf` に渡すもの（journal と store は core が開いたものを `attach` が受け取る）。 */
+export interface HandoverCoreWiringDeps {
+  /** 公開の base URL（`config.http.canonicalBaseUrl`。`resource.url` の組み立てに使う）。 */
+  readonly canonicalBaseUrl: string;
+  readonly journalPath: string;
+  /** 運用者向けの短い記録（固定の語だけ）。 */
+  readonly note?: (message: string) => void;
+  readonly diagnostics?: DiagnosticsSink;
+  /** 試験だけ: core の停止点。 */
+  readonly hooksForTest?: HandoverHooksForTest;
+  /** 照合が済んだ core を受け取る（HTTP の口に渡す）。照合が済むまで呼ばれない = それまで受付は無い。 */
+  readonly onCore: (core: HandoverCore) => void;
+}
+
+/**
+ * `createRouterCore` の `handover` に渡す接続（設計 §9）。`attach` は store の load の直後に 1 回呼ばれ、この順で進む:
+ * 受取先の検査と登録（`wiring.open` の中。当たれば `ConfigError`）→ 予算・控え・保管 → core → **再起動の照合（`reconcile`）** → `onCore`。
+ * どこかで投げれば、開いた控えを閉じてから投げ直す（起動しない）。返す `close` は core → 控えの順（core の `close()` が journal の前に呼ぶ）。
+ */
+export function handoverCoreOptionsOf(wiring: HandoverWiring, deps: HandoverCoreWiringDeps): NonNullable<RouterCoreOptions["handover"]> {
+  return {
+    attach: async ({ journal, store, now, nextPaymentId }) => {
+      const storage = await wiring.open({ journal, store, journalPath: deps.journalPath, now });
+      let core: HandoverCore | undefined;
+      try {
+        core = createHandoverCore({
+          handover: wiring.config,
+          canonicalBaseUrl: deps.canonicalBaseUrl,
+          store,
+          budget: storage.budget,
+          ledger: storage.ledger,
+          vault: storage.vault,
+          gate: wiring.gate,
+          inbound: wiring.coreInbound,
+          outbound: handoverOutboundOf(wiring),
+          now,
+          nextPaymentId,
+          denyHosts: wiring.denyHosts,
+          ...(deps.note === undefined ? {} : { note: deps.note }),
+          ...(deps.diagnostics === undefined ? {} : { diagnostics: deps.diagnostics }),
+          ...(deps.hooksForTest === undefined ? {} : { hooksForTest: deps.hooksForTest }),
+        });
+        // 再起動の照合（設計 §8）。済むまで HTTP の口には渡さない。
+        await core.reconcile();
+      } catch (error) {
+        await core?.close().catch(() => undefined);
+        await storage.ledger.close().catch(() => undefined);
+        throw error;
+      }
+      const ready = core;
+      deps.onCore(ready);
+      return {
+        ownsPayment: (paymentId, principalId, order) => ready.ownsPayment(paymentId, principalId, order),
+        close: async () => {
+          await ready.close();
+          await storage.ledger.close();
+        },
+      };
+    },
+  };
+}
+
 export interface ComposedRails {
   readonly inbound: InboundRail;
   readonly outbound: OutboundRail;
+  /** この口（credential handover。設定 `router.handover` があるときだけ）。core は `handoverCoreOptionsOf` で `createRouterCore` に繋ぐ。 */
+  readonly handover?: HandoverWiring;
   /** 秘匿購入（設定 `router.private` があるときだけ）。 */
   readonly private?: PrivateWiring;
   /** 式の価格の供給（式の route があるときだけ。`docs/exact-pricing-design.md`）。 */
@@ -768,6 +1184,10 @@ export function composeRails(
     if (config.router.private !== undefined) {
       throw new ConfigError("private purchases are not available with the synthetic rails");
     }
+    if (config.router.handover !== undefined) {
+      // 合成レールには `subetha-exact` も x402 の受信も送らない署名の rail も無い。動的・秘匿と同じく、設定があっても組まない。
+      throw new ConfigError("credential handover is not available with the synthetic rails");
+    }
     return {
       inbound: createSubethaInbound({ facilitatorUrl: config.synthetic.facilitatorUrl, transport: transportFor(true, report) }),
       outbound: createSyntheticX402Outbound({ upstreams: config.synthetic.upstreams, transport: transportFor(true, report) }),
@@ -800,25 +1220,51 @@ export function composeRails(
   const dynamicConfig = config.router.dynamic;
   const profiles = dynamicConfig?.profiles ?? {};
   const gate = dynamicConfig === undefined ? undefined : new DynamicGate({ limits: dynamicConfig.limits });
-  const dynamicTransport = ((): GuardedTransport | undefined => {
-    if (dynamicConfig === undefined || gate === undefined) return undefined;
+  /** 門つきの守られた transport（動的と、この口 = credential handover が同じ作りの別の実体を持つ。`docs/credential-handover-design.md` §4.3）。 */
+  const gatedTransportOf = (admitGate: DynamicGate): GuardedTransport => {
     const base: GuardedTransportOptions = {
       allowLoopback: false,
       report,
       maxHeaderSize: DYNAMIC_RESPONSE_LIMITS.maxHeaderBytes,
       dns: { timeoutMs: 3_000, maxInFlight: 16 },
       admit: (addresses) => {
-        const admitted = gate.admitAddresses(addresses);
+        const admitted = admitGate.admitAddresses(addresses);
         return admitted.ok ? admitted.lease : undefined;
       },
     };
     // fixture の差し替え（あれば）の**上に**方針の欄を重ねる。方針は fixture から変えられない。
-    const transport = createGuardedTransport({ ...(capabilities.dynamicTransportHooksForTest ?? {}), ...base });
+    return createGuardedTransport({ ...(capabilities.dynamicTransportHooksForTest ?? {}), ...base });
+  };
+  const dynamicTransport = ((): GuardedTransport | undefined => {
+    if (dynamicConfig === undefined || gate === undefined) return undefined;
+    const transport = gatedTransportOf(gate);
     if (transport.allowLoopback || !transport.boundsDns) {
       throw new ConfigError("the dynamic transport must not allow loopback and must bound DNS");
     }
     return transport;
   })();
+  /** この口（credential handover）の設定とプロファイル（無ければ空: 以下の配線は何も足さない）。 */
+  const handoverConfig = config.router.handover;
+  const handoverProfiles = handoverConfig?.profiles ?? [];
+  const handoverZusdc = handoverProfiles.find((profile) => profile.sourceRail === "subetha-exact");
+  /**
+   * この口の USDC の受信の facilitator が loopback のとき（動的の受信と同じ規則。設計 `docs/evm-testnets-hosted-design.md` §3）: 対象の network で、
+   * allowlist（`localCounterparties`）に無ければ起動しない。あれば `profileId` → その origin。能力が無ければ空。
+   */
+  const handoverLocalOrigins = new Map<string, string>();
+  if (localOrigins !== undefined) {
+    const localInboundNetworks = capabilities.localCounterparties?.baseSepoliaInbound === true ? SELF_FACILITATOR_NETWORKS : EVM_TESTNET_NETWORKS;
+    for (const profile of handoverProfiles) {
+      if (profile.sourceRail !== "x402" || !localInboundNetworks.has(profile.source.network)) continue;
+      const url = profile.source.network === LEGACY_X402_INBOUND_NETWORK ? real.x402InboundFacilitatorUrl : real.x402InboundFacilitators?.[profile.source.network]?.url;
+      if (url === undefined || !isLoopbackUrl(url)) continue;
+      const origin = new URL(url).origin;
+      if (!localOrigins.has(origin)) {
+        throw new ConfigError(`handover.profiles.${profile.profileId}: the inbound facilitator is a loopback address that RouterCapabilities.localCounterparties does not list`);
+      }
+      handoverLocalOrigins.set(profile.profileId, origin);
+    }
+  }
   /** MPP 受信の RPC（設定が無ければ chain の既知の公開 RPC）。拒否ホストにも入れる。 */
   const mppInboundRpcUrlFor = (chainId: number): string | undefined => real.mppInboundRpcUrl ?? [tempoMainnet, tempoModerato].find((chain) => chain.id === chainId)?.rpcUrls.default.http[0];
   // Tempo（EVM）の受信だけ。Solana の MPP 受信は Solana RPC（`solanaRpcUrl`）を使う（`docs/mpp-solana-design.md` §1.4・§3.1）。
@@ -835,24 +1281,24 @@ export function composeRails(
   const x402InboundNetworks = new Set<string>([
     ...Object.values(config.router.routes).filter((route) => route.sourceRail === "x402").map((route) => route.source.network),
     ...Object.values(profiles).filter((profile) => profile.sourceRail === "x402").map((profile) => profile.source.network),
+    // この口の USDC の受信も x402（facilitator の解決は動的の x402 受信と同じ）。
+    ...handoverProfiles.filter((profile) => profile.sourceRail === "x402").map((profile) => profile.source.network),
   ]);
   // SVM の受信（x402 と MPP の両方）と送信（送信の設計 §2.2）: どちらかがあれば Solana RPC は依存先・拒否ホストに入る。
   const { inbound: usesSvmInbound, outbound: usesSvmOutbound } = svmUsageOf(config.router.routes, profiles);
   const solanaRpcUrl = usesSvmInbound || usesSvmOutbound ? (real.solanaRpcUrl ?? DEFAULT_SOLANA_RPC_URL) : undefined;
-  const denyHosts =
-    dynamicConfig === undefined
-      ? []
-      : denyHostsOf(dynamicConfig.denyHosts, [
-          real.subethaFacilitatorUrl,
-          real.subethaExact?.facilitator.url,
-          real.subethaExact?.settleFacilitator.url,
-          real.x402InboundFacilitatorUrl,
-          ...Object.values(real.x402InboundFacilitators ?? {}).map((facilitator) => facilitator.url),
-          solanaRpcUrl,
-          config.http.canonicalBaseUrl,
-          ...mppInboundChains.map((chainId) => mppInboundRpcUrlFor(chainId)),
-          ...(capabilities.dependencyUrls ?? []),
-        ]);
+  const dependencyUrls = (): (string | undefined)[] => [
+    real.subethaFacilitatorUrl,
+    real.subethaExact?.facilitator.url,
+    real.subethaExact?.settleFacilitator.url,
+    real.x402InboundFacilitatorUrl,
+    ...Object.values(real.x402InboundFacilitators ?? {}).map((facilitator) => facilitator.url),
+    solanaRpcUrl,
+    config.http.canonicalBaseUrl,
+    ...mppInboundChains.map((chainId) => mppInboundRpcUrlFor(chainId)),
+    ...(capabilities.dependencyUrls ?? []),
+  ];
+  const denyHosts = dynamicConfig === undefined ? [] : denyHostsOf(dynamicConfig.denyHosts, dependencyUrls());
   // 送信の能力を network で引く（送信の設計 §2.1〜§2.2、FR-27）。起動時の検査: key と能力の network の完全一致、重複、family。
   const { evmByNetwork, svmByNetwork } = outboundCapabilitiesOf(capabilities);
   // 運用者の集合（送信の設計 §2.3、FR-38）: (a) 受信の受取先、(b) 注入された送信能力の公開アドレス。(c) の ATA は SVM の adapter の startup で足す（U8）。
@@ -1029,9 +1475,11 @@ export function composeRails(
   const subethaExactLedgerDir = path.join(path.dirname(path.resolve(config.journalPath)), "subetha-exact");
   let subethaExactAdapter: SubethaExactInbound | undefined;
   let exactPricing: ExactPricing | undefined;
-  if (real.subethaExact !== undefined && (subethaExactRoutes.length > 0 || existsSync(path.join(subethaExactLedgerDir, "orders.ndjson")))) {
+  // この口（credential handover）に zUSDC のプロファイルがあるときも作る（静的 route がこの rail を使っていなくても。`docs/credential-handover-design.md` §5.2）。
+  if (real.subethaExact !== undefined && (subethaExactRoutes.length > 0 || handoverZusdc !== undefined || existsSync(path.join(subethaExactLedgerDir, "orders.ndjson")))) {
     const section = real.subethaExact;
-    const first = subethaExactRoutes[0];
+    // adapter の資産は route のもの。route が無ければこの口の zUSDC のプロファイルのもの。
+    const first: { readonly source: { readonly network: string; readonly asset: string } } | undefined = subethaExactRoutes[0] ?? handoverZusdc;
     const assetRow = first === undefined ? undefined : knownAssetOf(knownNetworkOf(networks, first.source.network)!, first.source.asset);
     // route が無いとき（過去の注文の報告だけ）は表の `subetha-exact` を許す唯一の行を使う。
     const fallbackRow = ((): { network: string; asset: KnownAsset } | undefined => {
@@ -1042,6 +1490,10 @@ export function composeRails(
     const row = assetRow ?? fallbackRow?.asset;
     if (network === undefined || row === undefined || row.domain === undefined) {
       throw new ConfigError("subetha-exact: the table has no asset that allows this inbound rail");
+    }
+    // adapter は 1 つ・資産も 1 つ: この口の zUSDC のプロファイルは同じ network・資産であること。
+    if (handoverZusdc !== undefined && (handoverZusdc.source.network !== network || handoverZusdc.source.asset.toLowerCase() !== row.id.toLowerCase())) {
+      throw new ConfigError(`handover.profiles.${handoverZusdc.profileId}.source must be the network and asset of the subetha-exact inbound rail`);
     }
     // loopback の facilitator は fixture の能力があるときだけ（設計 §5.2: 実能力の構成では起動を止める。transport も拒むが、quote の時ではなく起動時に）。
     if (section.facilitator.loopback && capabilities.fixtureFacilitators !== true) {
@@ -1117,6 +1569,8 @@ export function composeRails(
   const startupChecks: Array<() => Promise<void>> = [];
   /** journal の消費済み署名（`docs/mpp-solana-design.md` §2.3）。`startRouter` が store の load の後に bind する。bind の前の `settle` は throw（fail closed）。 */
   const consumedSignatures = new ConsumedSignaturesHolder();
+  /** この口（credential handover）の USDC の受信 adapter の作り方（x402 の受信の配線の中で決める。無ければこの口の USDC は組めない）。 */
+  let handoverUsdcInbound: ((profile: HandoverProfile, transport: GuardedTransport) => HandoverInbound) | undefined;
   if (usesX402Inbound) {
     /**
      * network ごとの facilitator（multirail 設計 §2）: `eip155:84532` は env、それ以外は設定ファイルの `x402.inboundFacilitators`。
@@ -1182,11 +1636,12 @@ export function composeRails(
         ...(capabilities.diagnostics === undefined ? {} : { diagnostics: capabilities.diagnostics }),
       });
     };
-    const evmRail = (network: string, asset: string, payTo: string, at: string, transport: GuardedTransport, facilitator: { url: string; kind: X402FacilitatorKind }, offerSeconds: number | undefined, bindAuthorizationNonce: boolean, selfFacilitator: boolean): InboundRail => {
+    const evmRail = (network: string, asset: string, payTo: string, at: string, transport: GuardedTransport, facilitator: { url: string; kind: X402FacilitatorKind }, offerSeconds: number | undefined, bindAuthorizationNonce: boolean, selfFacilitator: boolean, requireEntry?: "handover"): InboundRail => {
       const { known } = knownAssetFor(network, asset, at);
       if (facilitator.kind === "circle") {
         return createX402Inbound({
           kind: "circle",
+          ...(requireEntry === undefined ? {} : { requireEntry }),
           sellerProof: sellerProofFor(network, payTo, at),
           facilitatorUrl: facilitator.url,
           payTo,
@@ -1208,6 +1663,7 @@ export function composeRails(
         payTo,
         transport,
         ...(bindAuthorizationNonce ? { bindAuthorizationNonce: true } : {}),
+        ...(requireEntry === undefined ? {} : { requireEntry }),
         ...(offerSeconds === undefined ? {} : { maxTimeoutSeconds: offerSeconds }),
         ...baseTimeout,
         ...(testnet === undefined ? {} : { timeoutMs: testnet.inboundFacilitatorMs, ...(known.domain === undefined ? {} : { assetDomain: known.domain }) }),
@@ -1240,6 +1696,9 @@ export function composeRails(
           ? svmRail(route.source.network, route.source.asset, payTo, at, transport, facilitator.url, real.x402InboundOfferSeconds)
           : evmRail(route.source.network, route.source.asset, payTo, at, transport, facilitator, real.x402InboundOfferSeconds, false, localOrigin !== undefined);
     }
+    /** allowlist の loopback の facilitator にだけ届く transport（動的プロファイルと、この口 = credential handover の受信が同じ作りを使う）。 */
+    const pinnedInboundTransportOf = (localOrigin: string): GuardedTransport =>
+      originPinnedTransport(createGuardedTransport({ ...staticHooks, allowLoopback: true, report, dns: { timeoutMs: 3_000, maxInFlight: 16 } }), new Set([localOrigin]), report);
     // 動的プロファイルの受信（x402）: 署名を quote に束縛し、transport は動的用（loopback 不可）。
     // EVM testnet の受信で facilitator が allowlist の loopback なら、静的と同じく loopback を許しその origin だけを通す transport（hosted 設計 §3）。
     for (const profile of Object.values(profiles)) {
@@ -1247,15 +1706,35 @@ export function composeRails(
       const at = `dynamic.profiles.${profile.profileId}`;
       const facilitator = facilitatorFor(profile.source.network, at);
       const localOrigin = localPlan.inboundDynamic.get(profile.profileId);
-      const transport =
-        localOrigin === undefined
-          ? dynamicTransport
-          : originPinnedTransport(createGuardedTransport({ ...staticHooks, allowLoopback: true, report, dns: { timeoutMs: 3_000, maxInFlight: 16 } }), new Set([localOrigin]), report);
+      const transport = localOrigin === undefined ? dynamicTransport : pinnedInboundTransportOf(localOrigin);
       inboundRails[`x402:${profile.profileId}`] =
         networkFamilyOf(profile.source.network) === "svm"
           ? svmRail(profile.source.network, profile.source.asset, profile.source.payTo, at, transport, facilitator.url, real.x402InboundOfferSeconds)
           : evmRail(profile.source.network, profile.source.asset, profile.source.payTo, at, transport, facilitator, real.x402InboundOfferSeconds, true, localOrigin !== undefined);
     }
+    /**
+     * この口（credential handover）の USDC の受信（`docs/credential-handover-design.md` §5.2）: 専用の受取先の x402（EVM）の実体を別に 1 つ。
+     * nonce の束縛なし・印 `handover` 必須。facilitator の解決と transport の選び方は動的の x402 受信と同じ（facilitator が allowlist の
+     * loopback ならその origin だけを通す transport、それ以外はこの口の守られた transport）。
+     */
+    handoverUsdcInbound = (profile, handoverTransport) => {
+      const at = `handover.profiles.${profile.profileId}`;
+      const payTo = profile.source.payTo;
+      if (payTo === undefined || networkFamilyOf(profile.source.network) !== "evm") {
+        throw new ConfigError(`${at}: the x402 inbound of a handover profile needs an EVM network and a dedicated source.payTo`);
+      }
+      const facilitator = facilitatorFor(profile.source.network, at);
+      const localOrigin = handoverLocalOrigins.get(profile.profileId);
+      const transport = localOrigin === undefined ? handoverTransport : pinnedInboundTransportOf(localOrigin);
+      /*
+       * wire の `maxTimeoutSeconds`（core に同じ値を渡す。設計 §4.2）: kind `x402` はここで決めた値を adapter に明示して渡す（無指定のときの adapter の既定と同じ 120）。
+       * kind `circle` は adapter の既定（`CIRCLE_DEFAULT_WIRE_TIMEOUT_SECONDS`。`evmRail` は wire の値を渡さない）。食い違えば core が注文を作らない。
+       */
+      const circle = facilitator.kind === "circle";
+      const offerSeconds = circle ? real.x402InboundOfferSeconds : (real.x402InboundOfferSeconds ?? HANDOVER_X402_WIRE_TIMEOUT_SECONDS);
+      const maxTimeoutSeconds = circle ? CIRCLE_DEFAULT_WIRE_TIMEOUT_SECONDS : (offerSeconds as number);
+      return { rail: evmRail(profile.source.network, profile.source.asset, payTo, at, transport, facilitator, offerSeconds, false, localOrigin !== undefined, "handover"), maxTimeoutSeconds };
+    };
   }
 
   const usesMppInbound =
@@ -1500,6 +1979,25 @@ export function composeRails(
     };
   }
 
+  /**
+   * credential handover（`docs/credential-handover-design.md` §9）: 設定があるときだけ。`router.dynamic`・`router.private` に依らない
+   * （門・守られた transport・拒否ホストはこの口のもの）。受信 adapter は `handover:<profileId>` で `inboundByRoute` に登録する。
+   */
+  const usdcInbound = handoverUsdcInbound;
+  const exactAdapter = subethaExactAdapter;
+  const handoverWiring = composeHandover(config, {
+    evmByNetwork,
+    operatorAddresses,
+    denyHosts: handoverConfig === undefined ? [] : denyHostsOf([], dependencyUrls()),
+    guardedTransport: gatedTransportOf,
+    usdcInbound: (profile, transport) => {
+      if (usdcInbound === undefined) throw new ConfigError(`handover.profiles.${profile.profileId}: no x402 inbound is configured`);
+      return usdcInbound(profile, transport);
+    },
+    zusdcInbound: () => exactAdapter,
+  });
+  for (const [profileId, rail] of Object.entries(handoverWiring?.inbound ?? {})) inboundRails[handoverInboundKeyOf(profileId)] = rail;
+
   // 送信（SVM）の startup は受信の検査の後（送信の設計 §2.2・§4.4）。`subetha-exact` の ledger の open と照会の 1 巡はその前。
   if (subethaExactAdapter !== undefined) {
     const adapter = subethaExactAdapter;
@@ -1511,7 +2009,8 @@ export function composeRails(
     ...(startupChecks.length === 0 ? {} : { startup: async () => { for (const check of startupChecks) await check(); } }),
     ...(subethaExactAdapter === undefined ? {} : { shutdown: () => subethaExactAdapter!.close() }),
     ...(exactPricing === undefined ? {} : { exactPricing }),
-    inbound: inboundByRoute(config.router.routes, inboundRails, profiles),
+    ...(handoverWiring === undefined ? {} : { handover: handoverWiring }),
+    inbound: inboundByRoute(config.router.routes, inboundRails, profiles, handoverProfiles),
     outbound: railByRoute(config.router.routes, rails, profiles),
     // 残高の hook は動的の設定の有無と独立に渡す（静的だけの構成でも静的 route の残高を見る。送信の設計 §2.6）。
     balanceOf: balanceOfFor,
@@ -1633,6 +2132,22 @@ async function startRouterComposed(config: RuntimeConfig, capabilities: RouterCa
   if (config.adapterMode === "real" && config.real !== undefined) {
     warnIfInternalUpstream(config.real.upstreams, (m) => process.stderr.write(m));
   }
+  /*
+   * credential handover（設計 §9。設定に無ければ何も足さない）: 受取先の検査と登録（§5.3）・core の生成・再起動の照合（§8）は、`createRouterCore` が
+   * store の load の直後に呼ぶ `attach` の中で済む。listener はその後に開くので、照合が済むまでこの口の要求は受けない。
+   */
+  let handoverCore: HandoverCore | undefined;
+  const handoverOptions =
+    rails.handover === undefined
+      ? undefined
+      : handoverCoreOptionsOf(rails.handover, {
+          canonicalBaseUrl: config.http.canonicalBaseUrl,
+          journalPath: config.journalPath,
+          note: (message) => process.stderr.write(`${message}\n`),
+          ...(capabilities.diagnostics === undefined ? {} : { diagnostics: capabilities.diagnostics }),
+          ...(capabilities.handoverHooksForTest === undefined ? {} : { hooksForTest: capabilities.handoverHooksForTest }),
+          onCore: (created) => { handoverCore = created; },
+        });
 
   const core = await createRouterCore({
     journalPath: config.journalPath,
@@ -1645,11 +2160,16 @@ async function startRouterComposed(config: RuntimeConfig, capabilities: RouterCa
     ...(rails.exactPricing === undefined ? {} : { exactPricing: rails.exactPricing }),
     ...(rails.dynamic === undefined ? {} : { dynamic: dynamicCoreOptionsOf(rails.dynamic, capabilities, config) }),
     // journal の消費済み署名を MPP Solana 受信に見せる（`docs/mpp-solana-design.md` §2.3）。load の直後、core が公開される前。
-    onStoreLoaded: rails.bindConsumed,
+    onStoreLoaded: (view) => {
+      rails.bindConsumed(view);
+      // この口が設定に無い起動でも、過去のこの口の受取先との重なりを確かめる（ある起動では `attach` の中の `assertRecipients` が同じ検査をする）。
+      if (rails.handover === undefined) assertNoPastHandoverRecipient(config.router, view.handoverRecipients);
+    },
     ...(capabilities.diagnostics === undefined ? {} : { diagnostics: capabilities.diagnostics }),
     // 秘匿購入（設定があるときだけ）。作業ディレクトリは設定の `workDir`（journal と同じく相対なら cwd 基準）。
     ...(rails.private === undefined ? {} : { private: rails.private }),
     ...(capabilities.coreHooksForTest === undefined ? {} : { hooksForTest: capabilities.coreHooksForTest }),
+    ...(handoverOptions === undefined ? {} : { handover: handoverOptions }),
   });
   onCore(core);
 
@@ -1678,6 +2198,8 @@ async function startRouterComposed(config: RuntimeConfig, capabilities: RouterCa
     host: config.http.host,
     port: config.http.port,
     ...(beforeDeliveredResponse === undefined ? {} : { beforeDeliveredResponse }),
+    // credential handover の口（照合の済んだ core があるときだけ）。記録は固定の語と、置き換えた形のパスだけ。
+    ...(handoverCore === undefined ? {} : { handover: handoverCore, note: (message: string) => process.stderr.write(`${message}\n`) }),
   });
 
   process.stdout.write(
@@ -1714,6 +2236,7 @@ async function startRouterComposed(config: RuntimeConfig, capabilities: RouterCa
         process.exit(1);
       }
       // 進行中の要求は 0。残る接続（keep-alive の空き）は process の終了で閉じる（`server.close()` の完了は待たない）。
+      // credential handover の core と控えは、この `close()` の中で journal の前に閉じる。
       await core.close();
       // adapter の資源（`subetha-exact` の ledger の lock）は core の後。
       await rails.shutdown?.().catch(() => undefined);
