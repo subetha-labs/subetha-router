@@ -19,6 +19,7 @@ import {
   HANDOVER_LEDGER_DIR,
   HANDOVER_RECIPIENT_REFUSALS,
   assertHandoverRecipientsAtStartup,
+  assertNoPastHandoverRecipient,
   checkHandoverRecipients,
   composeRails,
   handoverInboundKeyOf,
@@ -188,6 +189,21 @@ describe("受取先の検査（純粋関数。設計 §5.3）", () => {
     // 過去の受取先（今の設定には無い）にも当たる。
     expect(checkHandoverRecipients({ ...base, current: [{ ...own, payTo: R2 }], others: [{ network: BASE, asset: USDC, payTo: R }], registered: [own] })).toEqual({ ok: false, reason: "entry_recipient_is_handover_recipient" });
     expect(checkHandoverRecipients({ ...base, others: [{ network: BASE, asset: USDC, payTo: R }], registered: [own] })).toEqual({ ok: false, reason: "entry_recipient_is_handover_recipient" });
+  });
+
+  test("この口が設定に無い起動でも、今の route・動的プロファイルの受取先が過去のこの口の受取先なら起動しない（`assertNoPastHandoverRecipient`）", () => {
+    const routerOf = (staticPayTo: string, dynamicPayTo?: string): RuntimeConfig["router"] =>
+      ({
+        routes: { "r-1": { source: { network: BASE, asset: USDC, payTo: staticPayTo } } },
+        ...(dynamicPayTo === undefined ? {} : { dynamic: { profiles: { "d-1": { source: { network: BASE, asset: USDC.toLowerCase(), payTo: dynamicPayTo } } } } }),
+      }) as unknown as RuntimeConfig["router"];
+    const message = HANDOVER_RECIPIENT_REFUSALS.entry_recipient_is_handover_recipient;
+    expect(() => assertNoPastHandoverRecipient(routerOf(R), [own])).toThrow(new ConfigError(message));
+    expect(() => assertNoPastHandoverRecipient(routerOf(R2, R.toLowerCase()), [own])).toThrow(new ConfigError(message));
+    // 当たらなければ通る（登録が無い・別のアドレス・別の network の登録）。
+    expect(() => assertNoPastHandoverRecipient(routerOf(R), [])).not.toThrow();
+    expect(() => assertNoPastHandoverRecipient(routerOf(R2, R2), [own])).not.toThrow();
+    expect(() => assertNoPastHandoverRecipient(routerOf(R), [{ ...own, network: OTHER_NETWORK }])).not.toThrow();
   });
 
   test("(ii) 今のこの口の受取先が、journal のこの口でない購入の受取先と一致 → 起動しない", () => {

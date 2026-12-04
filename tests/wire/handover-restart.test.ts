@@ -410,6 +410,34 @@ describe("受取先の付け替え（設計 §5.3: 設定の変更をまたぐ�
     expect((await get(`${h.router.baseUrl}/x402/v1/handover`, principalHeaders(ALICE))).status).toBe(200);
     expect(h.journal().filter((row) => row.event === "handover_recipient_registered")).toHaveLength(1);
   });
+
+  test("この口を設定から丸ごと外しても、過去のこの口の受取先を既存の入口に付け替えると起動しない（何も書かない）。付け替えなければ起動し、この口は 404", async () => {
+    await h.startRouter();
+    expect(h.journal().filter((row) => row.event === "handover_recipient_registered").map((row) => row.patch["payTo"])).toEqual([HANDOVER_PAY_TO]);
+    await h.stopRouter();
+    const journalBefore = readFileSync(h.journalPath, "utf8");
+    const withoutHandover = (staticPayTo?: string): Record<string, unknown> => {
+      const document = JSON.parse(JSON.stringify(h.document)) as { router: { routes: Record<string, { source: { payTo: string } }>; handover?: unknown } };
+      delete document.router.handover;
+      if (staticPayTo !== undefined) document.router.routes[STATIC_ROUTE]!.source.payTo = staticPayTo;
+      return document as unknown as Record<string, unknown>;
+    };
+    // この口の節が無く、静的 route の受取先が過去のこの口の受取先: 起動しない。
+    const refused = await h.runRouterToExit(withoutHandover(HANDOVER_PAY_TO));
+    expect(refused.code).not.toBe(0);
+    expect(refused.stdout).not.toContain('"event":"listening"');
+    expect(refused.stderr).toContain("is or was a handover recipient");
+    expect(readFileSync(h.journalPath, "utf8")).toBe(journalBefore);
+
+    // 対照: 節を外すだけ（付け替えない）なら起動し、この口の道は既存の 404。
+    await h.startRouter({ document: withoutHandover() });
+    expect((await get(`${h.router.baseUrl}/x402/v1/handover`, principalHeaders(ALICE))).status).toBe(404);
+    await h.stopRouter();
+    // 元の設定に戻せば起動し、登録は増えない。
+    await h.startRouter();
+    expect((await get(`${h.router.baseUrl}/x402/v1/handover`, principalHeaders(ALICE))).status).toBe(200);
+    expect(h.journal().filter((row) => row.event === "handover_recipient_registered")).toHaveLength(1);
+  });
 });
 
 describe("AC-12（再起動をまたいだ実行の全体）", () => {

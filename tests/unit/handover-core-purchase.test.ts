@@ -448,6 +448,31 @@ describe("上限（設計 §5.1 の 1・4、要件 FR-H18・AC-10）: 外部接�
     expect(h2.store.unsettledHandoverPromotions(h2.clock.now())).toBe(0);
   });
 
+  test("未決済の昇格の上限は、別々の注文の同時の購入でも越えない（1 件だけが verify に届き、もう 1 件は何も書かない）", async () => {
+    const h = await start({ clock: new FakeClock(Math.floor(Date.now() / 1000) * 1000), limits: { maxUnsettledPromotionsPerDay: 1 } });
+    const a = await order(h);
+    const b = await order(h, "usdc", ALICE, ORDER_B, URL_B);
+    h.x402.verifyImpl = async () => ({ isValid: false });
+    const results = await Promise.all([buy(h, a.presented), buy(h, b.presented, "usdc", ALICE, ORDER_B, URL_B)]);
+    expect(results.map((result) => result.kind).sort()).toEqual(["handover_capacity", "payment_not_completed"]);
+    expect(results.find((result) => result.kind === "handover_capacity")).toEqual({ kind: "handover_capacity", reason: "unsettled_promotions" });
+    expect(h.x402.verifyCalls).toBe(1);
+    expect(h.store.unsettledHandoverPromotions(h.clock.now())).toBe(1);
+    // 断られた側は 1 行も書いていない（journal にあるのは 1 件の購入の行だけ）。
+    expect(new Set(h.journal.records.map((record) => record.paymentId)).size).toBe(1);
+    expectAllReleased(h);
+  });
+
+  test("昇格に至らない出口（保管の枠が無い）は、昇格の途中の数を残さない（枠が空けば上限 1 でも昇格できる）", async () => {
+    const h = await start({ clock: new FakeClock(Math.floor(Date.now() / 1000) * 1000), limits: { maxUnsettledPromotionsPerDay: 1 } });
+    const o = await order(h);
+    for (let index = 0; index < h.config.maxStoredCredentials; index += 1) expect(h.vault.reserve(`other-${index}`)).toBe(true);
+    expect(await buy(h, o.presented)).toEqual({ kind: "handover_capacity", reason: "vault_full" });
+    expect(h.vault.release("other-0")).toBe(true);
+    h.x402.verifyImpl = async () => ({ isValid: false });
+    expect((await buy(h, o.presented)).kind).toBe("payment_not_completed");
+  });
+
   test("settle に至った昇格は未決済の数に入らない", async () => {
     const h = await start({ clock: new FakeClock(Math.floor(Date.now() / 1000) * 1000), limits: { maxUnsettledPromotionsPerDay: 1 } });
     const a = await order(h);

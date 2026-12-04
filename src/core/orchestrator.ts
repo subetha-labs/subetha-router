@@ -40,7 +40,7 @@ import { DISABLED_PURCHASE_DIAGNOSTICS, withPurchaseDiagnostics, type PurchaseDi
 import { createPrivateCore, type AttestOutcome, type HandoverView, type PrivateCore, type PrivateCoreOptions, type PrivateHooksForTest, type PrivateQuoteFields, type RecordOutcome } from "./private.js";
 import type { PrivateOutboundRail } from "../ports/private-outbound.js";
 import type { VerifierRunner } from "../private/verifier.js";
-import { IntentCollisionError, IntentStore } from "./store.js";
+import { IntentCollisionError, IntentStore, type HandoverRecipient } from "./store.js";
 
 export interface QuoteRequest {
   readonly principalId: string;
@@ -288,7 +288,11 @@ export interface RouterCoreOptions {
    * store の load の直後（budget の load の前、quote／purchase を受ける前）に 1 回呼ぶ。受信 adapter が journal の消費済み署名の集合を
    * 読むための口（`docs/mpp-solana-design.md` §2.3）。読取だけ。省略時は何もしない。
    */
-  readonly onStoreLoaded?: (view: { readonly settledSourceTxRefs: ReadonlySet<string> }) => void;
+  readonly onStoreLoaded?: (view: {
+    readonly settledSourceTxRefs: ReadonlySet<string>;
+    /** 登録済みの（今または過去の）credential handover の受取先（`docs/credential-handover-design.md` §5.3）。投げれば起動しない（journal は閉じる）。 */
+    readonly handoverRecipients: readonly HandoverRecipient[];
+  }) => void;
   /**
    * 診断の記録（`docs/rejection-reasons-design.md` §2.3・§4.1、タスク R-2）。省略時は `NOOP`（何もしない）。core は push するだけで、
    * 記録を読まない（journal・応答・判断は sink の有無で同じ）。
@@ -656,7 +660,7 @@ export async function createRouterCore(options: RouterCoreOptions): Promise<Rout
   let budget: Budget;
   try {
     store = await IntentStore.load(journal);
-    options.onStoreLoaded?.({ settledSourceTxRefs: store.settledSourceTxRefs });
+    options.onStoreLoaded?.({ settledSourceTxRefs: store.settledSourceTxRefs, handoverRecipients: store.handoverRecipients() });
     budget = Budget.load(config.budget, journal, (paymentId, event, patch) =>
       store.append(paymentId, event, patch),
     );

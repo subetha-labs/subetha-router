@@ -843,6 +843,16 @@ export function checkHandoverRecipients(input: HandoverRecipientCheckInput): Han
   return { ok: true, register };
 }
 
+/**
+ * `router.handover` が設定に無い起動でも行う受取先の検査（設計 §5.3 の (i)。Codex 実装レビュー 2 回目の must）: 今の静的 route・動的プロファイルの
+ * 受取先が、登録済みの（過去の）この口の受取先と一致すれば `ConfigError`。この口を設定から外しても、過去にこの口の受取先だったアドレスは
+ * ほかの入口の受取先にできない（外す前に署名された未使用の authorization が、その入口で通ってしまうため）。規則は `checkHandoverRecipients` のもの。
+ */
+export function assertNoPastHandoverRecipient(router: RouterConfig, registered: readonly HandoverRecipient[]): void {
+  const verdict = checkHandoverRecipients({ current: [], others: configuredRecipients(router), registered, journal: [], signers: [] });
+  if (!verdict.ok) throw new ConfigError(HANDOVER_RECIPIENT_REFUSALS[verdict.reason]);
+}
+
 /** 受取先の検査と登録が読む store の口（`IntentStore` が満たす）。 */
 export type HandoverRecipientStore = Pick<IntentStore, "handoverRecipients" | "registerHandoverRecipient" | "all">;
 
@@ -2150,7 +2160,11 @@ async function startRouterComposed(config: RuntimeConfig, capabilities: RouterCa
     ...(rails.exactPricing === undefined ? {} : { exactPricing: rails.exactPricing }),
     ...(rails.dynamic === undefined ? {} : { dynamic: dynamicCoreOptionsOf(rails.dynamic, capabilities, config) }),
     // journal の消費済み署名を MPP Solana 受信に見せる（`docs/mpp-solana-design.md` §2.3）。load の直後、core が公開される前。
-    onStoreLoaded: rails.bindConsumed,
+    onStoreLoaded: (view) => {
+      rails.bindConsumed(view);
+      // この口が設定に無い起動でも、過去のこの口の受取先との重なりを確かめる（ある起動では `attach` の中の `assertRecipients` が同じ検査をする）。
+      if (rails.handover === undefined) assertNoPastHandoverRecipient(config.router, view.handoverRecipients);
+    },
     ...(capabilities.diagnostics === undefined ? {} : { diagnostics: capabilities.diagnostics }),
     // 秘匿購入（設定があるときだけ）。作業ディレクトリは設定の `workDir`（journal と同じく相対なら cwd 基準）。
     ...(rails.private === undefined ? {} : { private: rails.private }),
