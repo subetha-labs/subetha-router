@@ -32,6 +32,22 @@ done
 export CARGO_ENCODED_RUSTFLAGS="$flags"
 unset RUSTFLAGS
 
+# Linux: the prebuilt Barretenberg library needs LLVM libc++, linked statically by cc-libcxx.sh from
+# third_party/libcxx (fetch-libcxx.sh). Verified on Linux arm64 only. A linker already set for this target is kept.
+if [ "$(uname -s)" = Linux ]; then
+  case "$(uname -m)" in
+    aarch64 | arm64) ;;
+    *) echo "error: Linux builds are verified on arm64 (aarch64) only; this machine is $(uname -m)" >&2; exit 1 ;;
+  esac
+  if [ -z "${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER:-}" ]; then
+    if [ ! -f "$here/third_party/libcxx/libc++.a" ] || [ ! -f "$here/third_party/libcxx/libc++abi.a" ]; then
+      echo "error: $here/third_party/libcxx is missing; run ./fetch-libcxx.sh first" >&2
+      exit 1
+    fi
+    export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="$here/cc-libcxx.sh"
+  fi
+fi
+
 cmd="${1:-build}"
 [ $# -gt 0 ] && shift
 case "$cmd" in
