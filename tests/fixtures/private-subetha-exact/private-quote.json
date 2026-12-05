@@ -1,0 +1,133 @@
+{
+  "quoteId": "0x59bfc401734657812a00fb7901f024aabca2750d2399fca86ac7655d3525feed",
+  "paymentId": "pay-1",
+  "routeId": "priv-zusdc",
+  "resource": {
+    "url": "https://router.invalid/v1/private/purchases",
+    "method": "POST"
+  },
+  "source": {
+    "rail": "subetha-exact",
+    "amount": "11000",
+    "asset": "0x32c83780bc6Ac14e8A2938d4Fd192d3721ef3D9f",
+    "decimals": 6,
+    "network": "eip155:84532",
+    "payTo": "0xff4FD910304D0D282895Ce5607Deb554424E7596",
+    "expiresAt": 1796469048,
+    "offer": {
+      "scheme": "exact",
+      "network": "eip155:84532",
+      "asset": "0x32c83780bc6Ac14e8A2938d4Fd192d3721ef3D9f",
+      "amount": "11000",
+      "payTo": "0xff4FD910304D0D282895Ce5607Deb554424E7596",
+      "maxTimeoutSeconds": 150,
+      "extra": {
+        "name": "zERC20 USD Coin",
+        "version": "1",
+        "challengeNonce": "0x59bfc401734657812a00fb7901f024aabca2750d2399fca86ac7655d3525feed",
+        "expiresAt": 1796469048,
+        "routeBinding": "private|priv-zusdc|POST|https%3A%2F%2Ftest-server.io%2Fselect|43b0ff4c30e01d7acaa8e6aa87d8aa7c3d55adbae6571e10638c8a90dccfaab6",
+        "fundsMoveOnCredential": false
+      }
+    }
+  },
+  "destination": {
+    "rail": "x402",
+    "quoted": "10000",
+    "asset": "0x036CbD53842c5426634e7929541eC2318f3dCF7e",
+    "decimals": 6,
+    "network": "eip155:84532",
+    "payTo": "0x901404CCf8A4e61050fc3CAe4A26b05fDc136fE1",
+    "quoteFingerprint": "sha256:ff21872e05a16078694eab4333a07831c869a68a7cf2d885a3a305a03160dbcd"
+  },
+  "pricing": {
+    "upstreamAmount": "10000",
+    "converted": "10000",
+    "fee": "1000",
+    "total": "11000",
+    "sourceDecimals": 6,
+    "destinationDecimals": 6
+  },
+  "disclosures": {
+    "destinationVerifiedByOperator": false,
+    "refundOnFailure": false,
+    "fundsMoveOnCredential": false,
+    "awaitingPaymentDoesNotMeanUnpaid": false,
+    "unsupportedResponseIsPaidWithoutData": true,
+    "supportedResponse": "application/json object, <= 256 KiB",
+    "privatePurchase": true,
+    "routerSeesRequestBody": false,
+    "routerSeesResponseBody": false
+  },
+  "private": {
+    "intentSha256": "43b0ff4c30e01d7acaa8e6aa87d8aa7c3d55adbae6571e10638c8a90dccfaab6",
+    "orderId": "0000000000000000000000000000000000000000000000000000000000000001",
+    "payerPk": {
+      "x": "09d28819a48da0335d9427bba1abfc37b349f52b5eeb569ab143a4081607daaf",
+      "y": "1fcf053bb64565cd1f4120aae7f1fa58351a228d8e2065c9898785f030282911"
+    },
+    "target": {
+      "host": "test-server.io",
+      "port": 443,
+      "path": "/select"
+    },
+    "method": "POST",
+    "framing": "phase5-post-json-canonical-v1",
+    "body": {
+      "len": 88,
+      "commitmentHex": "72b581744c4ddd1dd44c9e5601ca4b3a1d57d4f4fe5a40359377121eaeeb2241"
+    },
+    "outbound": {
+      "rail": "x402",
+      "mode": "sign-only",
+      "network": "eip155:84532",
+      "asset": "0x036CbD53842c5426634e7929541eC2318f3dCF7e",
+      "payTo": "0x901404CCf8A4e61050fc3CAe4A26b05fDc136fE1",
+      "amount": "10000",
+      "fundsMoveAt": "provider_paid_request"
+    },
+    "inbound": {
+      "rail": "subetha-exact",
+      "network": "eip155:84532",
+      "asset": "0x32c83780bc6Ac14e8A2938d4Fd192d3721ef3D9f",
+      "payTo": "0xff4FD910304D0D282895Ce5607Deb554424E7596",
+      "total": "11000",
+      "fee": "1000",
+      "fundsMoveAt": "router_purchase_settle_before_issuance"
+    },
+    "policy": {
+      "minCredentialLifetimeMs": 40000,
+      "sessionTimeoutMs": 20000,
+      "attestTimeoutMs": 20000,
+      "retentionMs": 60000
+    },
+    "limits": {
+      "maxSentBytes": 4096,
+      "maxBodyBytes": 512,
+      "maxResponseBytes": 704,
+      "maxHeaderValueBytes": 2048,
+      "maxPathBytes": 256,
+      "tls": {
+        "version": "TLSv1.2",
+        "cipherSuites": [
+          "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+          "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
+        ],
+        "responseFraming": "content-length-identity-single-response"
+      }
+    },
+    "disclosures": {
+      "noRefund": true,
+      "unknownPossible": true,
+      "verifierLoopbackOnly": true,
+      "deliveredPrivateMeaning": "verified delivery to payer_pk, not human receipt",
+      "trust": "lab-fixture-ca (synthetic)"
+    }
+  },
+  "approval": {
+    "required": true,
+    "boundTo": "0x59bfc401734657812a00fb7901f024aabca2750d2399fca86ac7655d3525feed",
+    "deadlineMs": 1796469048000
+  },
+  "ownerKey": "fixture-owner-key-not-a-secret-0000000000000"
+}

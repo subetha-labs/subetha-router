@@ -115,7 +115,7 @@ export interface DynamicQuoteFields {
   readonly dynamic: {
     readonly profileId: string;
     readonly pricing: DynamicPricing;
-    readonly sourceRail: "x402" | "mpp" | "subetha";
+    readonly sourceRail: DynamicProfile["sourceRail"];
     readonly rail: "x402" | "mpp";
     /** 受信レールで credential を作った時点で資金が動く（MPP）。 */
     readonly fundsMoveOnCredential: boolean;
@@ -367,7 +367,8 @@ export function createDynamicCore(options: DynamicCoreOptions): DynamicCore {
       return { ok: false, code: "unknown_route" };
     }
     // `subetha` 受信（V2 burn-sale）のプロファイルは秘匿購入の口にだけ開く（`docs/zktls-router-v2-inbound.md` SR-V1）。I/O の前に拒む。
-    if (profile.sourceRail === "subetha") {
+    // `subetha-exact` 受信のプロファイルも同じ（`docs/private-subetha-exact-design.md` §1: 通常の動的購入は対象外）。
+    if (profile.sourceRail === "subetha" || profile.sourceRail === "subetha-exact") {
       return { ok: false, code: "private_only_profile" };
     }
     const parsed = parseUpstreamUrl(request.url, { denyHosts: dynamic.denyHosts });
@@ -567,7 +568,8 @@ export function createDynamicCore(options: DynamicCoreOptions): DynamicCore {
       return { paymentId: intent.paymentId, status: "rejected", code: "private_disabled" };
     }
     // 防御: 秘匿の記録でない購入が `subetha` 受信のプロファイルを指していれば、I/O の前に拒む（SR-V1。quote の口で既に拒んでいる）。
-    if (!isPrivate && resolveProfile(config, intent.routeId)?.sourceRail === "subetha") {
+    const recordedRail = isPrivate ? undefined : resolveProfile(config, intent.routeId)?.sourceRail;
+    if (recordedRail === "subetha" || recordedRail === "subetha-exact") {
       return { paymentId: intent.paymentId, status: "rejected", code: "private_only_profile" };
     }
     if (request.routeId !== undefined && request.routeId !== intent.routeId) {
@@ -839,7 +841,8 @@ export function createDynamicCore(options: DynamicCoreOptions): DynamicCore {
         const isPrivateIntent = options.private !== undefined && options.private.isPrivate(intent);
         // The inbound payer (EIP-3009 `from` of the authorization just verified and settled) for private purchases paid over x402 on
         // an EVM network only (`docs/witness-facts.md` §2). Other rails and ordinary dynamic purchases keep the row as it was.
-        const payer = isPrivateIntent && profile.sourceRail === "x402" && profile.source.network.startsWith("eip155:") ? eip3009PayerOf(credential.payload) : undefined;
+        // `subetha-exact` carries the same EIP-3009 authorization (zUSDC), so its `from` is recorded the same way (`docs/private-subetha-exact-design.md` §3.4).
+        const payer = isPrivateIntent && (profile.sourceRail === "x402" || profile.sourceRail === "subetha-exact") && profile.source.network.startsWith("eip155:") ? eip3009PayerOf(credential.payload) : undefined;
         await store.append(paymentId, "source_settled", { txRef, ...(isPrivateIntent && typeof eventId === "string" && eventId !== "" ? { eventId } : {}), ...(payer === undefined ? {} : { payer }) });
       } catch {
         // 静的と同じ（`orchestrator.ts` の settle）: 記録できなければ `unknown` を返し、別の行を書かず、送信を始めない。

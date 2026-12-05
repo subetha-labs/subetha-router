@@ -1073,6 +1073,31 @@ site に `log` の指定は無く access log は出ていないが、それは�
 - **止め方・戻し方**: 止めるのは env に `SUBETHA_HANDOVER=off` を足して `swap-image.sh subetha-router:b-683f970`（同じ image）。journal にこの口の購入が入ったので、**`b-0f4c617` より前へは戻さない**（`subetha-router-prev-20261204T050218Z` は使わない）。
 - **手順から外れた点**: container の log の照合の 1 回で、注文の値を host の shell の変数経由で `grep` の引数に渡した（ファイルには書いていない。process の一覧に一瞬載り得た）。ほかの照合は stdin から渡した。
 
+### 2k. Private purchases paid in zUSDC over `subetha-exact` — **not enabled anywhere (code only; default off)**
+
+Design: `docs/private-subetha-exact-design.md`. Nothing changes on a Router whose configuration has no dynamic profile with
+`sourceRail: "subetha-exact"`. Enabling it on a host is the owner's step (merge, build, drain, configuration, restart), not part of the code change.
+
+- **Configuration (by name).** One dynamic profile with `sourceRail: "subetha-exact"`, `source: { network: "eip155:84532", asset: <zUSDC>, decimals: 6, payTo: <any
+  well-formed address; unused> }`, listed in `private.profiles`; `maxUpstreamAmount` plus the largest fee must not exceed 20,000 base units (0.02 zUSDC), or the
+  Router does not start. Environment: `ROUTER_SUBETHA_EXACT_FACILITATOR_URL` (`https://facilitator-testnet.subethalabs.com/p/<provider id>`),
+  `ROUTER_SUBETHA_EXACT_TOKEN_FILE` (a regular file, mode 0600; only its path is configured); optionally `ROUTER_SUBETHA_EXACT_SETTLE_FACILITATOR_URL` with
+  `ROUTER_SUBETHA_EXACT_SETTLE_TOKEN_FILE` (required together when the settle target is SubEtha's own) and `ROUTER_SUBETHA_EXACT_OFFER_SECONDS`. Without the first two
+  the Router refuses to start once such a profile exists. The synthetic rails refuse the profile.
+- **One Provider per Router.** A Router that takes this rail is a Provider of the Coordinator with its own id, wallet and token (as `router-local` and
+  `router-hosted` are). The witness Router gets its own registration and its own settle-caller registration; tokens of another Router are never placed on it.
+- **Limits to set for a publicly reachable profile** (section `subethaExact` of the configuration file; the purchase itself cannot be restricted by principal or
+  payer): `limits.maxRequestsTotal`, `limits.maxUnresolved`, `limits.requestsPerMinute`, and the per-source pair `limits.maxUnresolvedPerSource` /
+  `limits.requestsPerMinutePerSource` (the private quote passes the source tag for such a profile); `budgetGate: true` to refuse offers while the settle
+  facilitator is not accepting; and `private.maxConcurrentSessions`. The per-payment cap is the rail's 20,000 base units. A buyer who pays and cannot execute the
+  session is paid, not delivered, not refunded.
+- **What the Router reports to the Coordinator.** `release` after the settlement and before the issuance reservation; `complete: delivered` after
+  `delivered_private`; `complete: failed` when a released purchase ends without an issuance. An `unknown` purchase reports nothing. There is no start-up sweep for
+  `delivered_private` completions: `npm run subetha-exact:inspect` shows a released order that was never completed.
+- **Checks after enabling** (each is a read or an unpaid call): the listing shows the profile with `source.rail: "subetha-exact"` and no `payTo`; one unpaid
+  private quote shows a per-order `source.payTo`, `source.offer.extra.challengeNonce` equal to `quoteId`, and `source.offer.extra.expiresAt` (Unix seconds) at most
+  120 s ahead; an ordinary dynamic quote on the profile answers `private_only_profile`.
+
 ## 3. 動作確認
 
 ```sh

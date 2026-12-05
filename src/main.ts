@@ -553,7 +553,8 @@ export function operatorAddressesOf(
     if ((route.sourceRail === "x402" || route.sourceRail === "mpp") && route.source.payTo !== undefined) addresses.add(route.source.payTo);
   }
   // `subetha` 受信のプロファイルの `source.payTo` は飾り（burn address は注文ごとに facilitator が決める）なので運用者の集合に入れない。
-  for (const profile of Object.values(profiles)) if (profile.sourceRail !== "subetha") addresses.add(profile.source.payTo);
+  // `subetha-exact` 受信のプロファイルも同じ（受取先は注文ごとに Coordinator が決める。`docs/private-subetha-exact-design.md` §2）。
+  for (const profile of Object.values(profiles)) if (profile.sourceRail !== "subetha" && profile.sourceRail !== "subetha-exact") addresses.add(profile.source.payTo);
   for (const capability of capabilities.evmByNetwork.values()) addresses.add(capability.signer.address);
   for (const capability of capabilities.svmByNetwork.values()) addresses.add(capability.address);
   if (capabilities.mppTempo !== undefined) addresses.add(capabilities.mppTempo.account.address);
@@ -641,7 +642,8 @@ export function inboundByRoute(
   }
   for (const profile of Object.values(profiles)) {
     // `subetha` 受信（V2 burn-sale。秘匿購入だけ）は facilitator が 1 つなので route と同じ `subetha` の rail を使う。
-    const rail = rails[profile.sourceRail === "subetha" ? "subetha" : `${profile.sourceRail}:${profile.profileId}`];
+    // `subetha-exact` 受信（秘匿購入だけ）も adapter は 1 つ: 静的 route・handover と同じ `subetha-exact` の rail を使う。
+    const rail = rails[profile.sourceRail === "subetha" ? "subetha" : profile.sourceRail === "subetha-exact" ? "subetha-exact" : `${profile.sourceRail}:${profile.profileId}`];
     if (rail === undefined) {
       throw new ConfigError(`dynamic.profiles.${profile.profileId}.sourceRail has no configured inbound rail`);
     }
@@ -1476,10 +1478,12 @@ export function composeRails(
   let subethaExactAdapter: SubethaExactInbound | undefined;
   let exactPricing: ExactPricing | undefined;
   // この口（credential handover）に zUSDC のプロファイルがあるときも作る（静的 route がこの rail を使っていなくても。`docs/credential-handover-design.md` §5.2）。
-  if (real.subethaExact !== undefined && (subethaExactRoutes.length > 0 || handoverZusdc !== undefined || existsSync(path.join(subethaExactLedgerDir, "orders.ndjson")))) {
+  // 秘匿購入のプロファイルがこの rail で受けるときも作る（`docs/private-subetha-exact-design.md` §2。設定の検査が `private.profiles` に限っている）。
+  const privateExactProfiles = Object.values(profiles).filter((profile) => profile.sourceRail === "subetha-exact");
+  if (real.subethaExact !== undefined && (subethaExactRoutes.length > 0 || handoverZusdc !== undefined || privateExactProfiles.length > 0 || existsSync(path.join(subethaExactLedgerDir, "orders.ndjson")))) {
     const section = real.subethaExact;
-    // adapter の資産は route のもの。route が無ければこの口の zUSDC のプロファイルのもの。
-    const first: { readonly source: { readonly network: string; readonly asset: string } } | undefined = subethaExactRoutes[0] ?? handoverZusdc;
+    // adapter の資産は route のもの。route が無ければこの口の zUSDC のプロファイルのもの、それも無ければ秘匿購入のプロファイルのもの。
+    const first: { readonly source: { readonly network: string; readonly asset: string } } | undefined = subethaExactRoutes[0] ?? handoverZusdc ?? privateExactProfiles[0];
     const assetRow = first === undefined ? undefined : knownAssetOf(knownNetworkOf(networks, first.source.network)!, first.source.asset);
     // route が無いとき（過去の注文の報告だけ）は表の `subetha-exact` を許す唯一の行を使う。
     const fallbackRow = ((): { network: string; asset: KnownAsset } | undefined => {
@@ -1494,6 +1498,11 @@ export function composeRails(
     // adapter は 1 つ・資産も 1 つ: この口の zUSDC のプロファイルは同じ network・資産であること。
     if (handoverZusdc !== undefined && (handoverZusdc.source.network !== network || handoverZusdc.source.asset.toLowerCase() !== row.id.toLowerCase())) {
       throw new ConfigError(`handover.profiles.${handoverZusdc.profileId}.source must be the network and asset of the subetha-exact inbound rail`);
+    }
+    for (const profile of privateExactProfiles) {
+      if (profile.source.network !== network || profile.source.asset.toLowerCase() !== row.id.toLowerCase()) {
+        throw new ConfigError(`dynamic.profiles.${profile.profileId}.source must be the network and asset of the subetha-exact inbound rail`);
+      }
     }
     // loopback の facilitator は fixture の能力があるときだけ（設計 §5.2: 実能力の構成では起動を止める。transport も拒むが、quote の時ではなく起動時に）。
     if (section.facilitator.loopback && capabilities.fixtureFacilitators !== true) {
@@ -1540,7 +1549,8 @@ export function composeRails(
       limits: section.limits,
       ...(section.unansweredVerifyIsUnknown === true ? { unansweredVerifyIsUnknown: true } : {}),
       ...(section.offerSeconds === undefined ? {} : { offerSeconds: section.offerSeconds }),
-      ...(budgetGate && settleCosts !== undefined ? { settleAccepting: settleAcceptingOf(settleCosts, subethaExactRoutes) } : {}),
+      // 秘匿購入のプロファイルの offer も固定の額の route と同じく受付を確かめる（`budgetGate` があるときだけ）。
+      ...(budgetGate && settleCosts !== undefined ? { settleAccepting: settleAcceptingOf(settleCosts, [...subethaExactRoutes, ...privateExactProfiles.map((profile) => ({ routeId: profile.profileId }))]) } : {}),
       note,
       ...(capabilities.diagnostics === undefined ? {} : { diagnostics: capabilities.diagnostics }),
       ...(capabilities.subethaExactHooksForTest === undefined ? {} : { hooksForTest: capabilities.subethaExactHooksForTest }),

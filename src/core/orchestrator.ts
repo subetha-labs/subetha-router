@@ -1828,7 +1828,8 @@ export async function createRouterCore(options: RouterCoreOptions): Promise<Rout
       const input = snapshotInput(request);
       return withKey(`quote\u0000${input.principalId}\u0000${input.requestId}`, async () => {
         if (store.quoteIdFor(input.principalId, input.requestId) !== undefined) return { ok: false, code: "request_id_conflict" };
-        const outcome = await privateCore!.quote({ principalId: input.principalId, requestId: input.requestId, profileId: input.profileId, intentB64: input.intentB64, source: input.source ?? input.principalId });
+        // 送信元の tag は private core が `subetha-exact` 受信のプロファイルの offer にだけ渡す（静的の quote と同じ値）。
+        const outcome = await privateCore!.quote({ principalId: input.principalId, requestId: input.requestId, profileId: input.profileId, intentB64: input.intentB64, source: input.source ?? input.principalId, sourceTag: sourceTagOf(input.source ?? input.principalId) });
         if (!outcome.ok) return outcome;
         return { ok: true, ...quoteDocumentOf(outcome.intent), ...outcome.fields };
       });
