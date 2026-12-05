@@ -1,0 +1,123 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/p/<providerId>/exact/verify",
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "x402Version": 2,
+      "paymentPayload": {
+        "x402Version": 2,
+        "scheme": "exact",
+        "network": "eip155:84532",
+        "accepted": {
+          "scheme": "exact",
+          "network": "eip155:84532",
+          "asset": "0x32c83780bc6Ac14e8A2938d4Fd192d3721ef3D9f",
+          "amount": "11000",
+          "payTo": "0x52c67CE507A90ad36ccf943b1caAA4ebd7637644",
+          "maxTimeoutSeconds": 150,
+          "extra": {
+            "name": "zERC20 USD Coin",
+            "version": "1",
+            "challengeNonce": "0x055330b74d47af08d9ee0fa5eabe2a54f1f7e0cde8cfd05ffce76f6bb6dc89a3",
+            "expiresAt": 1796469058,
+            "routeBinding": "private|priv-zusdc|POST|https%3A%2F%2Ftest-server.io%2Fselect|948a8e74009adacb18054bd9f5f32caae2665a93435ae91adae2252513ddcf2b",
+            "fundsMoveOnCredential": false
+          }
+        },
+        "payload": {
+          "challengeNonce": "0x055330b74d47af08d9ee0fa5eabe2a54f1f7e0cde8cfd05ffce76f6bb6dc89a3",
+          "signature": "0x5f744f74d6718aefcbac3d6c317d5a042f181e2a1affef6c20a5545239563cc710ee0d5be8aeadf460a28c7a9a2fd1dfe7767409a764053789e598014c2dd1b91b",
+          "authorization": {
+            "from": "0x16A3E708Ad38ed1116971fdd4b41199357cbF873",
+            "to": "0x52c67CE507A90ad36ccf943b1caAA4ebd7637644",
+            "value": "11000",
+            "validAfter": "0",
+            "validBefore": "1796469058",
+            "nonce": "0x055330b74d47af08d9ee0fa5eabe2a54f1f7e0cde8cfd05ffce76f6bb6dc89a3"
+          }
+        }
+      },
+      "paymentRequirements": {
+        "scheme": "exact",
+        "network": "eip155:84532",
+        "asset": "0x32c83780bc6Ac14e8A2938d4Fd192d3721ef3D9f",
+        "amount": "11000",
+        "payTo": "0x52c67CE507A90ad36ccf943b1caAA4ebd7637644",
+        "maxTimeoutSeconds": 150,
+        "extra": {
+          "name": "zERC20 USD Coin",
+          "version": "1"
+        }
+      }
+    }
+  },
+  "answer": {
+    "status": 200,
+    "body": {
+      "isValid": true,
+      "payer": "0x16A3E708Ad38ed1116971fdd4b41199357cbF873"
+    }
+  },
+  "refusal": {
+    "request": {
+      "body": {
+        "x402Version": 2,
+        "paymentPayload": {
+          "x402Version": 2,
+          "scheme": "exact",
+          "network": "eip155:84532",
+          "accepted": {
+            "scheme": "exact",
+            "network": "eip155:84532",
+            "asset": "0x32c83780bc6Ac14e8A2938d4Fd192d3721ef3D9f",
+            "amount": "11000",
+            "payTo": "0xc9D8e9b8a3B684dc1b4c9bD8C42759f8472ef4c6",
+            "maxTimeoutSeconds": 150,
+            "extra": {
+              "name": "zERC20 USD Coin",
+              "version": "1",
+              "challengeNonce": "0x055330b74d47af08d9ee0fa5eabe2a54f1f7e0cde8cfd05ffce76f6bb6dc89a3",
+              "expiresAt": 1796469058,
+              "routeBinding": "private|priv-zusdc|POST|https%3A%2F%2Ftest-server.io%2Fselect|948a8e74009adacb18054bd9f5f32caae2665a93435ae91adae2252513ddcf2b",
+              "fundsMoveOnCredential": false
+            }
+          },
+          "payload": {
+            "challengeNonce": "0x055330b74d47af08d9ee0fa5eabe2a54f1f7e0cde8cfd05ffce76f6bb6dc89a3",
+            "signature": "0x367bb7e488bee75f2a10726df9d1963b804942a291a7e02eca6784d7d5ac9e871ba0c876f4282eb014fc29c2bc00d66b6700d6818dda10ab3424e46935a1fa041b",
+            "authorization": {
+              "from": "0x16A3E708Ad38ed1116971fdd4b41199357cbF873",
+              "to": "0xc9D8e9b8a3B684dc1b4c9bD8C42759f8472ef4c6",
+              "value": "11000",
+              "validAfter": "0",
+              "validBefore": "1796469058",
+              "nonce": "0x055330b74d47af08d9ee0fa5eabe2a54f1f7e0cde8cfd05ffce76f6bb6dc89a3"
+            }
+          }
+        },
+        "paymentRequirements": {
+          "scheme": "exact",
+          "network": "eip155:84532",
+          "asset": "0x32c83780bc6Ac14e8A2938d4Fd192d3721ef3D9f",
+          "amount": "11000",
+          "payTo": "0xc9D8e9b8a3B684dc1b4c9bD8C42759f8472ef4c6",
+          "maxTimeoutSeconds": 150,
+          "extra": {
+            "name": "zERC20 USD Coin",
+            "version": "1"
+          }
+        }
+      }
+    },
+    "answer": {
+      "status": 200,
+      "body": {
+        "isValid": false,
+        "invalidReason": "invalid_payment"
+      }
+    }
+  }
+}

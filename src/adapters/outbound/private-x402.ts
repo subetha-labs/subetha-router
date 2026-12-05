@@ -31,7 +31,8 @@ export function createPrivateX402Rail(capability: EvmSigningCapability, options:
     probeOperation: "private_probe",
     profiles: options.profiles,
     // `subetha` 受信のプロファイルの `source.payTo` は飾り（burn address は注文ごと）なので運用者の集合に入れない（v1.3 設計レビュー 6）。
-    operatorAddressesOf: (profile) => [capability.signer.address, ...(profile.sourceRail === "subetha" ? [] : [profile.source.payTo]), ...(options.operatorAddresses ?? [])],
+    // `subetha-exact` 受信も同じ（受取先は注文ごとに Coordinator が決める）。
+    operatorAddressesOf: (profile) => [capability.signer.address, ...(profile.sourceRail === "subetha" || profile.sourceRail === "subetha-exact" ? [] : [profile.source.payTo]), ...(options.operatorAddresses ?? [])],
     transport: options.transport,
     ...(options.denyHosts === undefined ? {} : { denyHosts: options.denyHosts }),
     ...(options.unpaidTimeoutMs === undefined ? {} : { unpaidTimeoutMs: options.unpaidTimeoutMs }),

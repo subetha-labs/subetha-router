@@ -127,10 +127,14 @@ describe("設定: sourceRail subetha-exact の route", () => {
   test("知らない sourceRail の文言に subetha-exact が増えただけ", () => {
     expectInvalid(() => parse([route({ sourceRail: "subetha-exact-2" })]), /sourceRail must be "subetha", "x402", "mpp" or "subetha-exact" when present/);
   });
-  test("動的プロファイルの sourceRail subetha-exact は拒む（FR-1.1）", () => {
+  // 2026-12-05（`docs/private-subetha-exact-design.md`）: この rail の動的プロファイルは**秘匿購入（`private.profiles`）にだけ**開いた。それ以外は今までどおり拒む
+  // （文言だけが変わった。以前この試験が渡していた `limits` は知らない欄を含み、rail の拒否に隠れていたので外した）。
+  test("動的プロファイルの sourceRail subetha-exact は、private.profiles に無ければ拒む（FR-1.1）", () => {
     const profile = { profileId: "p", sourceRail: "subetha-exact", source: { network: BASE, asset: ZUSDC, decimals: 6, payTo: RECEIVER }, rail: "x402", destination: { scheme: "exact", network: BASE, asset: USDC, decimals: 6, tokenDomain: { name: "USDC", version: "2" } }, par: true, maxUpstreamAmount: "10000", fee: { flat: "100", bps: 0, min: "0" } };
-    const dynamic = { enabled: false, profiles: { p: profile }, budget: { maxPurchases: 1, buckets: [{ network: BASE, asset: USDC, maxTotal: "1000", maxPerPurchase: "1000" }] }, limits: { quotesPerMinuteGlobal: 1, quotesPerMinutePerSource: 1, outstandingQuotesGlobal: 1, outstandingQuotesPerSource: 1, hostsPerMinute: 1, ledgerRetentionDays: 1 } };
-    expectInvalid(() => parseRouterConfig(config([route({ sourceRail: "x402", source: { amount: "2000", asset: USDC, decimals: 6, network: BASE, payTo: RECEIVER } })], dynamic)), /sourceRail must be "x402", "mpp" or "subetha"/);
+    const dynamic = { enabled: false, profiles: { p: profile }, budget: { maxPurchases: 1, buckets: [{ network: BASE, asset: USDC, maxTotal: "1000", maxPerPurchase: "1000" }] } };
+    expectInvalid(() => parseRouterConfig(config([route({ sourceRail: "x402", source: { amount: "2000", asset: USDC, decimals: 6, network: BASE, payTo: RECEIVER } })], dynamic)), /sourceRail "subetha-exact" is only allowed for profiles listed in private.profiles/);
+    // 知らない rail の文言には subetha-exact が増えただけ。
+    expectInvalid(() => parseRouterConfig(config([route({ sourceRail: "x402", source: { amount: "2000", asset: USDC, decimals: 6, network: BASE, payTo: RECEIVER } })], { ...dynamic, profiles: { p: { ...profile, sourceRail: "subetha-exact-2" } } })), /sourceRail must be "x402", "mpp", "subetha" or "subetha-exact"/);
   });
   test("表を渡さない parse でも、payTo 禁止と額の上限は効く（表に依らない形の規則）", () => {
     expectInvalid(() => parseRouterConfig(config([route({}, { amount: "20001" })])), /not above 20000/);

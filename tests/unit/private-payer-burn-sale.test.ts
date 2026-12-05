@@ -40,10 +40,10 @@ function x402Offer(): Record<string, unknown> {
   return { scheme: "exact", network: "eip155:84532", asset: USDC, amount: "2000", payTo: "0xcD8eCC44D54d1E7a35b6625f681267ABa4ad47F5", extra: { name: "USDC", version: "2", expiresAt: Math.floor(Date.now() / 1000) + 600, challengeNonce: `0x${"ab".repeat(32)}` } };
 }
 /** quote 済みの再開点を模す（Router 無し: 127.0.0.1:9 は閉じている）。 */
-function seedCheckpoint(out: string, offer: Record<string, unknown>, inbound: typeof X402_INBOUND, profileId: string, deadlineMs?: number): void {
+function seedCheckpoint(out: string, offer: Record<string, unknown>, inbound: typeof X402_INBOUND, profileId: string, deadlineMs?: number, quoteId = "q1"): void {
   mkdirSync(out, { recursive: true, mode: 0o700 });
   const priv = offer["scheme"] === "subetha-zerc20" ? { inbound: { rail: "subetha", network: offer["network"], asset: offer["asset"], payTo: offer["payTo"], total: offer["amount"], fundsMoveAt: "payer_burn_before_credential" } } : { inbound: { rail: "x402", fundsMoveAt: "router_settle_after_credential" } };
-  const quote = { paymentId: "p1", quoteId: "q1", ownerKey: "k", approval: { deadlineMs: deadlineMs ?? Date.now() + 600_000, boundTo: "q1" }, resource: { url: "http://127.0.0.1:9/v1/private/purchases", method: "POST" }, source: { offer }, pricing: { total: offer["amount"] }, private: priv };
+  const quote = { paymentId: "p1", quoteId, ownerKey: "k", approval: { deadlineMs: deadlineMs ?? Date.now() + 600_000, boundTo: quoteId }, resource: { url: "http://127.0.0.1:9/v1/private/purchases", method: "POST" }, source: { offer }, pricing: { total: offer["amount"] }, private: priv };
   const { ownerKey: _o, ...subject } = quote;
   const quoteText = `${JSON.stringify(subject, null, 2)}\n`;
   writeFileSync(path.join(out, "quote.json"), quoteText, { mode: 0o600 });
@@ -255,4 +255,115 @@ describe("--burn-tx-hash: subetha burn-sale の受信（lab 不要）", () => {
     expect(readFileSync(path.join(seeded, "evidence.json"), "utf8")).toContain("skipped_by_operator");
     expect(approved.stdout).toContain('"burn":{"verdict":"skipped_by_operator"}');
   }, 120_000);
+});
+
+/**
+ * zUSDC on Base Sepolia over the Router's `subetha-exact` rail (`docs/private-subetha-exact-design.md` §3.5): a **signed** x402 inbound, not a burn-sale.
+ * No lab, no network, nothing paid: the Router address is closed, so an approved run stops at "the purchase response was lost".
+ */
+describe("zUSDC over subetha-exact: a signed x402 inbound, not a burn-sale", () => {
+  const EXACT_ZUSDC = "0x32c83780bc6Ac14e8A2938d4Fd192d3721ef3D9f";
+  const EXACT_INBOUND = { network: "eip155:84532", asset: EXACT_ZUSDC, maxTotal: "2000" };
+  const ORDER = `0x${"c4".repeat(32)}`;
+  const exactOffer = (patch: Record<string, unknown> = {}, extra: Record<string, unknown> = {}): Record<string, unknown> => ({
+    scheme: "exact", network: "eip155:84532", asset: EXACT_ZUSDC, amount: "2000", payTo: "0x52c67CE507A90ad36ccf943b1caAA4ebd7637644", maxTimeoutSeconds: 150,
+    extra: { name: "zERC20 USD Coin", version: "1", challengeNonce: ORDER, expiresAt: Math.floor(Date.now() / 1000) + 110, routeBinding: "private|priv-zusdc|GET|x|y", fundsMoveOnCredential: false, ...extra },
+    ...patch,
+  });
+  const base = { ...BASE, profileId: "priv-zusdc", inbound: EXACT_INBOUND };
+
+  test("prerequisites: the key is required and --burn-tx-hash is refused, as for USDC", async () => {
+    const lab = fakeLab();
+    const out = path.join(tmp, "exact-pre");
+    const noKey = await runPrivatePayer({ ...base, ...lab, outDir: out, approve: false });
+    expect(noKey).toMatchObject({ ok: false, stage: "prerequisites" });
+    if (!noKey.ok) expect(noKey.reason).toContain("SUBETHA_PAYER_PRIVATE_KEY is required");
+    const burn = await runPrivatePayer({ ...base, ...lab, payerPrivateKey: KEY, burnTxHash: BURN, outDir: out, approve: true });
+    expect(burn).toMatchObject({ ok: false, stage: "prerequisites" });
+    if (!burn.ok) expect(burn.reason).toContain("applies only to a SubEtha burn-sale");
+    expect(existsSync(path.join(out, "checkpoint.json"))).toBe(false);
+  });
+
+  test("approve refuses before the latch: another token's domain, an amount above the rail cap, funds moving on signing, an offer not bound to the quote", async () => {
+    const lab = fakeLab();
+    const cases: [string, Record<string, unknown>, typeof EXACT_INBOUND, string][] = [
+      ["domain", exactOffer({}, { name: "USDC", version: "2" }), EXACT_INBOUND, "EIP-712 domain does not match the table"],
+      ["cap", exactOffer({ amount: "20001" }), EXACT_INBOUND, "refused before signing"],
+      ["funds on signing", exactOffer({}, { fundsMoveOnCredential: true }), EXACT_INBOUND, "must not move funds on signing"],
+      ["nonce", exactOffer({}, { challengeNonce: `0x${"5a".repeat(32)}` }), EXACT_INBOUND, "not bound to this quote"],
+    ];
+    for (const [name, offer, inbound, expected] of cases) {
+      const out = path.join(tmp, `exact-refuse-${name.replace(/ /g, "-")}`);
+      seedCheckpoint(out, offer, inbound, "priv-zusdc", undefined, ORDER);
+      const run = await runPrivatePayer({ ...base, ...lab, inbound, payerPrivateKey: KEY, outDir: out, approve: true });
+      expect(run, name).toMatchObject({ ok: false, stage: "approve" });
+      if (!run.ok) expect(run.reason, name).toContain(expected);
+      expect(progressOf(out)["purchaseAttempted"], name).toBeUndefined();
+    }
+  });
+
+  /** Nothing was signed (no payer address recorded), nothing latched, no credential or header written. */
+  const untouched = (out: string): void => {
+    expect(progressOf(out)).toEqual({ paymentId: "p1" });
+    expect(existsSync(path.join(out, "payment_header.json"))).toBe(false);
+  };
+  /** A USDC offer that is acceptable in every other respect (fresh, well-formed, bound to the quote id). */
+  const usdcOffer = (): Record<string, unknown> => ({ ...x402Offer(), extra: { ...(x402Offer()["extra"] as Record<string, unknown>), challengeNonce: ORDER } });
+
+  test("a zUSDC run that receives a USDC offer refuses without signing or submitting (the configured inbound is the authority)", async () => {
+    const lab = fakeLab();
+    const out = path.join(tmp, "exact-run-usdc-offer");
+    seedCheckpoint(out, usdcOffer(), EXACT_INBOUND, "priv-zusdc", undefined, ORDER);
+    const run = await runPrivatePayer({ ...base, ...lab, payerPrivateKey: KEY, outDir: out, approve: true });
+    expect(run).toMatchObject({ ok: false, stage: "approve" });
+    if (!run.ok) expect(run.reason).toContain("not the network and asset this run was started with");
+    untouched(out);
+    // The same for zUSDC's address on another network.
+    const other = path.join(tmp, "exact-run-other-network");
+    seedCheckpoint(other, exactOffer({ network: "eip155:11155111" }), EXACT_INBOUND, "priv-zusdc", undefined, ORDER);
+    const wrongNetwork = await runPrivatePayer({ ...base, ...lab, payerPrivateKey: KEY, outDir: other, approve: true });
+    expect(wrongNetwork).toMatchObject({ ok: false, stage: "approve" });
+    if (!wrongNetwork.ok) expect(wrongNetwork.reason).toContain("not the network and asset this run was started with");
+    untouched(other);
+  });
+
+  test("a USDC run that receives a zUSDC offer refuses without signing or submitting", async () => {
+    const lab = fakeLab();
+    const out = path.join(tmp, "usdc-run-exact-offer");
+    seedCheckpoint(out, exactOffer(), X402_INBOUND, "priv-3p", undefined, ORDER);
+    const run = await runPrivatePayer({ ...BASE, ...lab, profileId: "priv-3p", inbound: X402_INBOUND, payerPrivateKey: KEY, outDir: out, approve: true });
+    expect(run).toMatchObject({ ok: false, stage: "approve" });
+    if (!run.ok) expect(run.reason).toContain("not the network and asset this run was started with");
+    untouched(out);
+  });
+
+  test("a burn-sale run that receives a signed offer refuses even with a key (no signature for an inbound the run did not select)", async () => {
+    const lab = fakeLab();
+    for (const [name, offer] of [["usdc", usdcOffer()], ["zusdc", exactOffer()]] as const) {
+      const out = path.join(tmp, `burn-run-signed-offer-${name}`);
+      seedCheckpoint(out, offer, SUBETHA_INBOUND, "priv-subetha", undefined, ORDER);
+      const run = await runPrivatePayer({ ...BASE, ...lab, inbound: SUBETHA_INBOUND, payerPrivateKey: KEY, outDir: out, approve: true });
+      expect(run, name).toMatchObject({ ok: false, stage: "approve" });
+      if (!run.ok) expect(run.reason, name).toContain("this run was started for a burn-sale inbound");
+      untouched(out);
+    }
+  });
+
+  test("approve signs with the key (the payer address is recorded, no burn hash) and submits; the chain read takes the zUSDC leg", async () => {
+    const lab = fakeLab();
+    const out = path.join(tmp, "exact-approve");
+    seedCheckpoint(out, exactOffer(), EXACT_INBOUND, "priv-zusdc", undefined, ORDER);
+    const run = await runPrivatePayer({ ...base, ...lab, payerPrivateKey: KEY, outDir: out, approve: true });
+    expect(run).toMatchObject({ ok: false, stage: "purchase" });
+    // The Router address is closed: the client answers `unknown` (possibly paid), never "not paid".
+    if (!run.ok) expect(run.reason).toContain("unknown");
+    const progress = progressOf(out);
+    expect(progress["purchaseAttempted"]).toBe(true);
+    expect(progress["payerAddress"]).toMatch(/^0x[0-9a-fA-F]{40}$/);
+    expect(progress["burnTxHash"]).toBeUndefined();
+    const checkpoint = JSON.parse(readFileSync(path.join(out, "checkpoint.json"), "utf8")) as Parameters<typeof chainLegInputsOf>[0];
+    const legs = chainLegInputsOf(checkpoint, out, undefined);
+    expect(legs.ok && legs.inbound).toMatchObject({ nonce: ORDER, network: "eip155:84532", asset: EXACT_ZUSDC, amount: 2000n });
+    expect(legs.ok && legs.skipped?.inbound).toBeUndefined();
+  });
 });

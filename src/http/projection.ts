@@ -25,7 +25,8 @@ export function dynamicListingOf(config: RouterConfig): Record<string, unknown> 
     profiles: Object.values(dynamic.profiles).map((profile) => ({
       profileId: profile.profileId,
       // 受取先（Router の受取 owner／アドレス）も一覧に出す（AC-6。呼び出し側が quote の前に相手を確かめられる）。
-      source: { rail: profile.sourceRail, network: profile.source.network, asset: profile.source.asset, decimals: profile.source.decimals, payTo: profile.source.payTo },
+      // `subetha-exact` 受信は受取先を出さない（注文ごとに Coordinator が決める。設定の `source.payTo` は使わない飾り。`docs/private-subetha-exact-design.md` §2）。
+      source: { rail: profile.sourceRail, network: profile.source.network, asset: profile.source.asset, decimals: profile.source.decimals, ...(profile.sourceRail === "subetha-exact" ? {} : { payTo: profile.source.payTo }) },
       destination: { rail: profile.rail, scheme: profile.destination.scheme, network: profile.destination.network, asset: profile.destination.asset, decimals: profile.destination.decimals },
       maxUpstreamAmount: profile.maxUpstreamAmount,
       fee: { ...profile.fee },
