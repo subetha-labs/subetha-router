@@ -18,7 +18,7 @@ import type { TransportContext } from "../net/guarded-fetch.js";
 import type { PinnedDestination } from "../net/pinned-destination.js";
 import { FAILURE_FILE, FAILURE_MAX_BYTES, parseFailureNotice, PROXY_RELAY_LIMITS } from "../private/proxy.js";
 import { parseUpstreamUrl } from "../net/upstream-url.js";
-import type { InboundRail } from "../ports/inbound.js";
+import { COMPLETE_TRANSIENT_REASONS, COMPLETE_UNREPORTED_REASONS, InboundOfferError, OFFER_REFUSAL_DETAILS, type InboundOffer, type InboundRail } from "../ports/inbound.js";
 import type { DestinationOffer, FeeEstimate, UpstreamTarget } from "../ports/outbound.js";
 import type { IssuedCredential, PrivateDiscovery, PrivateOutboundRail } from "../ports/private-outbound.js";
 import { checkAttest, checkBundleBinding, recordModeMatches, maxPaymentValueOf, MAX_SENT_BYTES, parseBundlePublic, parseRecvHeaders, parseVerifierRecord, parseVerifyResult, recordCompletedAtMsOf, requestLengthBoundOf, validatePaymentHeader, type VerifierRecord } from "../private/attest.js";
@@ -70,12 +70,14 @@ export interface PrivateQuoteRequest {
   readonly profileId: string;
   readonly intentB64: string;
   readonly source: string;
+  /** 送信元の tag（16 hex、`sourceTagOf`）。`subetha-exact` 受信のプロファイルの offer にだけ渡す（その rail の送信元ごとの上限。ほかの rail には渡さない）。 */
+  readonly sourceTag?: string;
 }
 
 export interface PrivateQuoteFields {
   readonly private: Record<string, unknown>;
   readonly pricing: DynamicPricing;
-  readonly sourceRail: "x402" | "mpp" | "subetha";
+  readonly sourceRail: "x402" | "mpp" | "subetha" | "subetha-exact";
   readonly rail: "x402" | "mpp";
   readonly ownerKey: string;
 }
@@ -363,6 +365,39 @@ export function createPrivateCore(options: PrivateCoreOptions): PrivateCore {
     return store.append(paymentId, "unknown", { outcome: "unknown", reason, ...extra });
   }
 
+  /**
+   * Coordinator への complete の報告（`subetha-exact` 受信の秘匿購入だけ。静的の `reportComplete`・handover のそれと同じ分け方。`docs/private-subetha-exact-design.md` §3.1）:
+   * `delivered_private` → `delivered`、release 済みで未発行の終端（`paid_undelivered`）→ `failed`、`unknown`・進行中 → 送らない。値を返さず、例外も出さない。
+   * release の行の無い購入（ほかの rail の全て）では何もしない。届かなければ行 `source_complete_unreported` を残す（`paid_undelivered` は起動時の掃き出しが再試行する）。
+   */
+  async function reportComplete(paymentId: string): Promise<void> {
+    const intent = store.byPaymentId(paymentId);
+    const release = intent?.source.release;
+    if (intent === undefined || intent.private === undefined || release === undefined || release.completed !== undefined) return;
+    if (release.unreported !== undefined && !(COMPLETE_TRANSIENT_REASONS as ReadonlySet<string>).has(release.unreported.reason)) return;
+    const outcome: "delivered" | "failed" | undefined = intent.status === "delivered_private" ? "delivered" : intent.status === "paid_undelivered" ? "failed" : undefined;
+    if (outcome === undefined || typeof inbound.complete !== "function") return;
+    try {
+      let result: unknown;
+      try {
+        result = await inbound.complete(intent.source.offer, release.deliveryKey, outcome, { routeId: intent.routeId });
+      } catch {
+        result = { outcome: "unreported", reason: "unavailable" };
+      }
+      const resultOutcome = isRecord(result) ? result["outcome"] : undefined;
+      if (resultOutcome === "none") return;
+      if (resultOutcome === "completed") {
+        await store.append(paymentId, "source_completed", { outcome });
+        return;
+      }
+      const reasonRaw = isRecord(result) && resultOutcome === "unreported" ? result["reason"] : undefined;
+      const reason = typeof reasonRaw === "string" && COMPLETE_UNREPORTED_REASONS.has(reasonRaw) ? reasonRaw : "unavailable";
+      await store.append(paymentId, "source_complete_unreported", { outcome, reason });
+    } catch {
+      note?.(`private: complete report could not be journaled (paymentId=${paymentId})`);
+    }
+  }
+
   /* ------------------------------------------------------------------ quote（§3.1） */
 
   async function estimateCap(rail: PrivateOutboundRail, profile: DynamicProfile, offer: DestinationOffer, target: UpstreamTarget): Promise<{ ok: true; cap: NonNullable<Parameters<typeof priceOf>[2]> } | { ok: false; reason: string }> {
@@ -496,7 +531,27 @@ function sameAsset(a: string, b: string): boolean {
 
       const ownerKey = randomBytes(32).toString("base64url");
       const binding = privateBindingOf(profile.profileId, intent.method, intent.url, intent.sha256);
-      const sourceOffer = await inbound.createOffer({ routeId: profile.profileId, amount: pricing.total, asset: profile.source.asset, network: profile.source.network, routeBinding: binding, nowMs: now(), requester: { principalId: request.principalId, requestId: request.requestId } });
+      let sourceOffer: InboundOffer;
+      try {
+        sourceOffer = await inbound.createOffer({
+          routeId: profile.profileId,
+          amount: pricing.total,
+          asset: profile.source.asset,
+          network: profile.source.network,
+          routeBinding: binding,
+          nowMs: now(),
+          // 送信元の tag は `subetha-exact` 受信のプロファイルにだけ渡す（ほかの rail に渡す値は今までどおり）。
+          requester: { principalId: request.principalId, requestId: request.requestId, ...(profile.sourceRail === "subetha-exact" && request.sourceTag !== undefined ? { sourceTag: request.sourceTag } : {}) },
+        });
+      } catch (error) {
+        // 受信 offer の発行の失敗（`subetha-exact` だけが投げる。資金は動いていない。静的の quote と同じ写し方: 固定の code と、閉じた集合にある detail だけ）。
+        // ほかの例外は今までどおり上へ。
+        if (error instanceof InboundOfferError) {
+          const detail: unknown = error.detail;
+          return { ok: false, code: error.code === "source_offer_refused" ? "source_offer_refused" : "source_offer_unavailable", ...(typeof detail === "string" && OFFER_REFUSAL_DETAILS.has(detail) ? { reason: detail } : {}) };
+        }
+        throw error;
+      }
       // 資産は EVM の 0x アドレスなら大小文字を区別しない（設定は checksum、facilitator の challenge は別の綴りで返り得る。v1.3.2 レビュー 2）。offer 自体はそのまま credential の束縛に使う。
       if (sourceOffer.amount !== pricing.total || !sameAsset(sourceOffer.asset, profile.source.asset) || sourceOffer.network !== profile.source.network || sourceOffer.extra.routeBinding !== binding) {
         return { ok: false, code: "source_terms_mismatch" };
@@ -603,6 +658,8 @@ function sameAsset(a: string, b: string): boolean {
     const undelivered = async (reason: string): Promise<DynamicPurchaseOutcome> => {
       releaseLease();
       await store.append(paymentId, "paid_undelivered", { outcome: "not_sent", reason });
+      // release 済みの購入（`subetha-exact` 受信だけ）は未発行の終端を `failed` と報告する。release の無い購入では何もしない。
+      await reportComplete(paymentId);
       return { paymentId, status: "paid_data_unavailable", terminalReason: reason };
     };
     /**
@@ -624,6 +681,43 @@ function sameAsset(a: string, b: string): boolean {
       // drain・停止中: 発行を始めない（予約の前なので未発行。再提出は再起動後の規則で）。
       return undelivered("private_unavailable");
     }
+    /*
+     * 0. `subetha-exact` 受信だけ: Coordinator の release（静的の `deliver()`・handover の発行の先頭と同じ呼び出し・同じ行。`docs/private-subetha-exact-design.md` §3.1）。
+     * settle の後・発行予約の前に 1 回。`released` で、応答が記録の `txRef` と合うときだけ先へ進む。`refused`・`unknown`・契約にない形・method の無い rail は
+     * 発行しない終端（受信は成立済みなので `paid_undelivered`。「未払い」とは言わない）。ほかの rail の購入はこの段を通らない。
+     */
+    if (profile.sourceRail === "subetha-exact" && intent.source.release === undefined) {
+      let released: unknown;
+      try {
+        released =
+          typeof inbound.release === "function"
+            ? await inbound.release(intent.source.offer, { routeId: intent.routeId, deadlineMs: intent.approvalDeadlineMs, ...(intent.source.txRef === undefined ? {} : { sourceTxRef: intent.source.txRef }) })
+            : { outcome: "unknown", reason: "source_release_unknown" };
+      } catch {
+        released = { outcome: "unknown", reason: "source_release_unknown" };
+      }
+      const releaseOutcome = isRecord(released) ? released["outcome"] : undefined;
+      const deliveryKey = isRecord(released) ? released["deliveryKey"] : undefined;
+      const releaseTxRef = isRecord(released) ? released["txRef"] : undefined;
+      const releaseEventId = isRecord(released) ? released["eventId"] : undefined;
+      if (
+        releaseOutcome === "released" &&
+        typeof deliveryKey === "string" && deliveryKey !== "" &&
+        typeof releaseTxRef === "string" && releaseTxRef === intent.source.txRef &&
+        typeof releaseEventId === "string" && releaseEventId !== ""
+      ) {
+        try {
+          await store.append(paymentId, "source_released", { deliveryKey, txRef: releaseTxRef, eventId: releaseEventId });
+        } catch {
+          // release は済んだが行を書けない: 発行を始めず、固定の unknown を返して受付を閉じる（耐久だとは言わない）。
+          releaseLease();
+          persistenceLost();
+          return { paymentId, status: "unknown", terminalReason: "source_release_unknown" };
+        }
+      } else {
+        return undelivered(releaseOutcome === "refused" ? "source_release_refused" : "source_release_unknown");
+      }
+    }
     // 1. 再照合（FR-Z18 の 2 回目）。
     const target = probeTargetOf(priv);
     let discovered: PrivateDiscovery | undefined;
@@ -641,7 +735,10 @@ function sameAsset(a: string, b: string): boolean {
     const eventId = intent.source.eventId;
     if (typeof txRef !== "string" || txRef === "") return undelivered("private_inbound_identity_missing");
     // x402 と subetha（burn-sale）は支払いイベントの識別子が無ければ発行しない（FR-Z06 (b)、v1.3 FR-V4）。
-    if ((profile.sourceRail === "x402" || profile.sourceRail === "subetha") && (typeof eventId !== "string" || eventId === "")) return undelivered("private_inbound_identity_missing");
+    // `subetha-exact` も同じ: 識別子は settle の結果の `eventId`（= authorization の nonce = Coordinator の注文 id = quoteId。`docs/private-subetha-exact-design.md` §3.1）。
+    if ((profile.sourceRail === "x402" || profile.sourceRail === "subetha" || profile.sourceRail === "subetha-exact") && (typeof eventId !== "string" || eventId === "")) return undelivered("private_inbound_identity_missing");
+    // この rail の quote の入口では nonce = 注文 id = quoteId（adapter の preflight が強制する）。記録の `eventId` がそれと違えば、この quote の支払いではない: 発行しない。
+    if (profile.sourceRail === "subetha-exact" && eventId!.toLowerCase() !== intent.quoteId.toLowerCase()) return undelivered("private_inbound_identity_missing");
     const inboundIdentity = `${profile.sourceRail}|${intent.source.network}|${txRef}|${eventId ?? ""}`;
     // proxy 型（設計 §4.2）: 受信 verify の前に固定した宛先が無ければ発行しない（予約の前 = 発行無し）。
     const pinned = priv.tlsMode === "proxy" ? pins.get(paymentId) : undefined;
@@ -1092,6 +1189,11 @@ function sameAsset(a: string, b: string): boolean {
         return { ok: false, code: "private_unavailable" };
       }
       if (!lease.attestSettled()) note?.("private: cleanup failed after attest; the reservation stays charged");
+      // `delivered_private` の後の complete の報告（release の行のある購入だけ。`unknown` では送らない）。attest の応答は待たせない: 購入の lock の続きで、
+      // 進行中の継続として行う（`close` はこれを待つ）。release の無い購入（ほかの rail）は何も予約しない。
+      if (outcome.ok && outcome.status === "delivered_private" && store.byPaymentId(paymentId)?.source.release !== undefined) {
+        void track(withPayment(paymentId, () => reportComplete(paymentId)));
+      }
       return outcome;
     });
   }

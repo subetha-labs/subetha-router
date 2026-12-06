@@ -187,8 +187,11 @@ export interface DynamicProfile {
   /** `routeId` と同じ文字種・同じ名前空間（route と重複したら起動しない）。 */
   readonly profileId: string;
   /** 受信レール。SubEtha 受信は対象外。 */
-  /** 受信レール。`subetha`（SubEtha V2 burn-sale。`docs/zktls-router-v2-inbound.md`）は秘匿購入のプロファイルにだけ許す（`private.profiles` に含まれること）。 */
-  readonly sourceRail: "x402" | "mpp" | "subetha";
+  /**
+   * 受信レール。`subetha`（SubEtha V2 burn-sale。`docs/zktls-router-v2-inbound.md`）と `subetha-exact`（zUSDC を標準の x402 `exact` の署名で受ける。
+   * `docs/private-subetha-exact-design.md`）は秘匿購入のプロファイルにだけ許す（`private.profiles` に含まれること）。
+   */
+  readonly sourceRail: "x402" | "mpp" | "subetha" | "subetha-exact";
   /** 受信条件。**額は持たない**（上流額＋手数料で quote ごとに決まる）。 */
   readonly source: {
     readonly network: string;
@@ -967,8 +970,8 @@ function parseDynamicProfile(value: unknown, profileId: string, routes: Readonly
     throw new ConfigError(`${at}: profileId collides with a routeId`);
   }
   const sourceRail = value["sourceRail"];
-  if (sourceRail !== "x402" && sourceRail !== "mpp" && sourceRail !== "subetha") {
-    throw new ConfigError(`${at}.sourceRail must be "x402", "mpp" or "subetha"`);
+  if (sourceRail !== "x402" && sourceRail !== "mpp" && sourceRail !== "subetha" && sourceRail !== SUBETHA_EXACT_RAIL) {
+    throw new ConfigError(`${at}.sourceRail must be "x402", "mpp", "subetha" or "subetha-exact"`);
   }
   const rail = value["rail"];
   if (rail !== "x402" && rail !== "mpp") {
@@ -994,7 +997,28 @@ function parseDynamicProfile(value: unknown, profileId: string, routes: Readonly
     maxUpstreamAmount: body.maxUpstreamAmount,
     fee: body.fee,
   };
+  // `subetha-exact`: 買い手の sign の cap（静的 route の `source.amount`、handover の zUSDC と同じ上限）を、この profile の quote の最大の合計にも適用する。
+  if (sourceRail === SUBETHA_EXACT_RAIL && maxSubethaExactTotalOf(profile) > SUBETHA_EXACT_MAX_AMOUNT) {
+    throw new ConfigError(`${at}: maxUpstreamAmount plus the maximum fee must not be above ${SUBETHA_EXACT_MAX_AMOUNT.toString()} for sourceRail "subetha-exact"`);
+  }
   return profile;
+}
+
+/**
+ * `subetha-exact` 受信のプロファイルの quote が取り得る最大の合計（受信の base units。`priceOf` と同じ式の上界）: 上流額の上限を受信の桁に直したもの（割り切れなければ
+ * 切り上げ）に、規則の手数料・`fee.min`・gas-indexed の cap の天井（`destination.maxFee`）の最大を足す。
+ */
+function maxSubethaExactTotalOf(profile: DynamicProfile): bigint {
+  const amount = BigInt(profile.maxUpstreamAmount);
+  const sourceDecimals = BigInt(profile.source.decimals);
+  const destinationDecimals = BigInt(profile.destination.decimals);
+  const divisor = sourceDecimals >= destinationDecimals ? 1n : 10n ** (destinationDecimals - sourceDecimals);
+  const converted = sourceDecimals >= destinationDecimals ? amount * 10n ** (sourceDecimals - destinationDecimals) : (amount + divisor - 1n) / divisor;
+  let fee = BigInt(profile.fee.flat) + (converted * BigInt(profile.fee.bps) + 9_999n) / 10_000n;
+  const min = BigInt(profile.fee.min);
+  if (min > fee) fee = min;
+  if (usesGasIndexedFee(profile) && profile.destination.maxFee !== undefined && BigInt(profile.destination.maxFee) > fee) fee = BigInt(profile.destination.maxFee);
+  return converted + fee;
 }
 
 /** プロファイルのうち、動的とこの口（handover）で同じ検査を通す部分: destination の規則・桁・`fee`・`maxUpstreamAmount`。検査の順と文言は切り出しの前と同じ。 */
@@ -1446,6 +1470,9 @@ export function validateRouterConfigAgainstTable(router: RouterConfig, networks:
       const known = SUBETHA_ZERC20_ASSETS.find((entry) => entry.network === profile.source.network && entry.token.toLowerCase() === profile.source.asset.toLowerCase());
       if (known === undefined) throw new ConfigError(`${at}.source: subetha inbound requires a known zERC20 asset`);
       if (profile.source.decimals !== known.decimals) throw new ConfigError(`${at}.source.decimals does not match the zERC20 table`);
+    } else if (profile.sourceRail === SUBETHA_EXACT_RAIL) {
+      // 表の資産単位の上書きで zUSDC@84532 だけが通る（静的 route と同じ）。受取先は注文ごとに Coordinator が決めるので照合しない（`source.payTo` は使わない飾り）。
+      validateTermsAgainstTable(`${at}.source`, { direction: "inbound", rail: profile.sourceRail, network: profile.source.network, asset: profile.source.asset, decimals: profile.source.decimals }, networks);
     } else validateTermsAgainstTable(`${at}.source`, { direction: "inbound", rail: profile.sourceRail, network: profile.source.network, asset: profile.source.asset, decimals: profile.source.decimals, payTo: profile.source.payTo }, networks);
     validateTermsAgainstTable(`${at}.destination`, {
       direction: "outbound",
@@ -1482,6 +1509,10 @@ function parseRouterConfigUnchecked(raw: unknown): RouterConfig {
     for (const profile of Object.values(dynamic.profiles)) {
       if (profile.sourceRail === "subetha" && !privateProfiles.includes(profile.profileId)) {
         throw new ConfigError(`dynamic.profiles.${profile.profileId}: sourceRail "subetha" is only allowed for profiles listed in private.profiles`);
+      }
+      // `subetha-exact` 受信の動的プロファイルも秘匿購入にだけ開く（`docs/private-subetha-exact-design.md` §1。通常の動的購入は対象外のまま）。
+      if (profile.sourceRail === SUBETHA_EXACT_RAIL && !privateProfiles.includes(profile.profileId)) {
+        throw new ConfigError(`dynamic.profiles.${profile.profileId}: sourceRail "subetha-exact" is only allowed for profiles listed in private.profiles`);
       }
     }
   }
@@ -1577,7 +1608,9 @@ function parsePrivate(raw: unknown, dynamic: DynamicConfig | undefined): Private
     // 受信は x402 の Base Sepolia USDC か、SubEtha V2 burn-sale（Sepolia の zERC20 の表）だけ（FR-Z13、v1.3 FR-V2）。
     const x402Inbound = profile.sourceRail === "x402" && profile.source.network === PRIVATE_INBOUND_NETWORK && profile.source.asset.toLowerCase() === PRIVATE_INBOUND_ASSET.toLowerCase();
     const subethaInbound = profile.sourceRail === "subetha" && SUBETHA_ZERC20_ASSETS.some((entry) => entry.network === profile.source.network && entry.token.toLowerCase() === profile.source.asset.toLowerCase());
-    if (!x402Inbound && !subethaInbound) {
+    // `subetha-exact`（zUSDC@84532）: network と資産は表の照合（`validateRouterConfigAgainstTable`）が決める。合成レールでは `parseSynthetic` が止める。
+    const exactInbound = profile.sourceRail === SUBETHA_EXACT_RAIL;
+    if (!x402Inbound && !subethaInbound && !exactInbound) {
       throw new ConfigError(`${at}.profiles: ${profileId} must receive x402 on ${PRIVATE_INBOUND_NETWORK} (USDC) or subetha on a known zERC20 asset in this version`);
     }
     if (profile.rail === "x402") {
@@ -1682,6 +1715,11 @@ function parseSynthetic(raw: unknown, router: RouterConfig): SyntheticRailsConfi
       throw new ConfigError(`routes.${route.routeId}.sourceRail "subetha-exact" is not available with the synthetic rails`);
     }
   }
+  for (const profile of Object.values(router.dynamic?.profiles ?? {})) {
+    if (profile.sourceRail === SUBETHA_EXACT_RAIL) {
+      throw new ConfigError(`dynamic.profiles.${profile.profileId}.sourceRail "subetha-exact" is not available with the synthetic rails`);
+    }
+  }
   const upstreams = requireRecord(raw, "upstreams", "synthetic");
   const resolved: Record<string, string> = {};
   for (const routeId of Object.keys(router.routes)) {
@@ -1749,7 +1787,9 @@ function parseSubethaExact(
   // この口（handover）の zUSDC のプロファイルも、静的 route と同じく Coordinator の env を要る（`docs/credential-handover-design.md` §5.2）。
   const hasRoute =
     Object.values(router.routes).some((route) => route.sourceRail === SUBETHA_EXACT_RAIL) ||
-    (router.handover?.profiles ?? []).some((profile) => profile.sourceRail === SUBETHA_EXACT_RAIL);
+    (router.handover?.profiles ?? []).some((profile) => profile.sourceRail === SUBETHA_EXACT_RAIL) ||
+    // 秘匿購入のプロファイルがこの rail で受けるときも同じ（`docs/private-subetha-exact-design.md` §3）。
+    Object.values(router.dynamic?.profiles ?? {}).some((profile) => profile.sourceRail === SUBETHA_EXACT_RAIL);
   const urlRaw = env[SUBETHA_EXACT_FACILITATOR_URL_ENV];
   const tokenFile = env[SUBETHA_EXACT_TOKEN_FILE_ENV];
   const hasUrl = urlRaw !== undefined && urlRaw !== "";

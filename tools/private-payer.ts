@@ -41,10 +41,26 @@ import { createRouterClient } from "../src/client/index.js";
 import type { PrivateHandoverView, PrivateQuoteView, RouterClient } from "../src/client/types.js";
 import type { PrivateRouterClient } from "../src/client/types.js";
 import { parseProviderFile } from "./private-provider-precheck.js";
+import { KNOWN_NETWORKS, inboundRailsOf, knownAssetOf, knownNetworkOf } from "../src/shared/networks.js";
+import { classifyEvmOffer } from "./sign-classify-evm.js";
 import { createX402Payer } from "./x402-payer.js";
 
 export const PRIVATE_INBOUND_NETWORK = "eip155:84532";
 export const PRIVATE_INBOUND_ASSET = "0x036CbD53842c5426634e7929541eC2318f3dCF7e";
+/**
+ * An inbound asset the Router takes over its `subetha-exact` rail (zUSDC on Base Sepolia: the one row of the table that opens that rail;
+ * `docs/private-subetha-exact-design.md`). Such an offer is a standard x402 `exact` (EIP-3009) offer: it is **signed with the payer's key**,
+ * like the default USDC inbound, and is not a burn-sale. The recipient is the order's own address, different for every quote.
+ */
+export function isSubethaExactInbound(network: string, asset: string): boolean {
+  const entry = knownNetworkOf(KNOWN_NETWORKS, network);
+  const known = entry === undefined ? undefined : knownAssetOf(entry, asset);
+  return entry !== undefined && known !== undefined && inboundRailsOf(entry, known).includes("subetha-exact");
+}
+/** A signed x402 inbound (the default USDC, or zUSDC over `subetha-exact`). Everything else given with `--inbound-*` is a SubEtha V2 burn-sale. */
+export function isSignedInbound(inbound: { readonly network: string; readonly asset: string }): boolean {
+  return (inbound.network === PRIVATE_INBOUND_NETWORK && inbound.asset.toLowerCase() === PRIVATE_INBOUND_ASSET.toLowerCase()) || isSubethaExactInbound(inbound.network, inbound.asset);
+}
 /** SubEtha V2 burn-sale の受信（`src/adapters/inbound/subetha.ts`）の offer scheme。credential は `{challengeNonce, burnTxHash}`。 */
 const SUBETHA_SCHEME = "subetha-zerc20";
 /** x402（EIP-3009）の受信 offer の scheme。この 2 つ以外の scheme の再開点は承認しない（署名にも latch にも進まない）。 */
@@ -511,7 +527,8 @@ export async function runPrivatePayer(options: PrivatePayerOptions): Promise<Pri
     if (options.scopeFile === undefined || !existsSync(options.scopeFile)) return fail("prerequisites", "a payment scope record (--scope-file) is required before any live payment (AGENTS.md)");
     evidence.scopeFileSha256 = sha256Hex(readFileSync(options.scopeFile));
   }
-  const inboundIsSubetha = inbound.network !== PRIVATE_INBOUND_NETWORK || inbound.asset.toLowerCase() !== PRIVATE_INBOUND_ASSET.toLowerCase();
+  // zUSDC over `subetha-exact` is a signed x402 inbound, not a burn-sale (it needs the key and takes no burn tx hash).
+  const inboundIsSubetha = !isSignedInbound(inbound);
   if (options.payerPrivateKey !== undefined && !/^0x[0-9a-fA-F]{64}$/.test(options.payerPrivateKey)) return fail("prerequisites", "SUBETHA_PAYER_PRIVATE_KEY must be a 0x-prefixed 32-byte hex string");
   if (!inboundIsSubetha && options.payerPrivateKey === undefined) return fail("prerequisites", "SUBETHA_PAYER_PRIVATE_KEY is required for an x402 inbound (env only)");
   if (!inboundIsSubetha && options.burnTxHash !== undefined) return fail("prerequisites", "--burn-tx-hash applies only to a SubEtha burn-sale inbound (--inbound-network/--inbound-asset)");
@@ -595,6 +612,21 @@ export async function runPrivatePayer(options: PrivatePayerOptions): Promise<Pri
   if (offerIsSubetha && typeof offerExtra["challengeNonce"] !== "string") return fail("approve", `the reviewed quote's offer has no challengeNonce; nothing was signed or submitted${burnNote}`);
   if (!offerIsSubetha && options.burnTxHash !== undefined) return fail("approve", "--burn-tx-hash applies only to a SubEtha burn-sale inbound; this quote's inbound is x402 (nothing was signed or submitted)");
   if (!offerIsSubetha && options.payerPrivateKey === undefined) return fail("approve", "SUBETHA_PAYER_PRIVATE_KEY is required for an x402 inbound (env only)");
+  // zUSDC over `subetha-exact` (before the latch; nothing has happened yet): the offer must be the one the reviewed quote was asked for, and it must pass the
+  // same table checks as `npm run sign` (known asset, the table's EIP-712 domain, the 20,000 base-unit cap, not expired, no funds moving on signing).
+  // The recipient is the order's own address: there is nothing to compare it with here (`docs/private-subetha-exact-design.md` §3.2).
+  // The CONFIGURED inbound of this run is the authority, never what the Router returned: a signed (`exact`) offer is signed only when the run was started
+  // for a signed inbound and the offer is for exactly that network and asset. Otherwise a faulty or malicious Router could obtain an authorization for a
+  // token the operator did not select (a zUSDC run handed a USDC offer, or the reverse) and skip the checks below.
+  if (!offerIsSubetha) {
+    if (!isSignedInbound(inbound)) return fail("approve", "the reviewed quote's inbound is a signed x402 offer, but this run was started for a burn-sale inbound; nothing was signed or submitted");
+    if (typeof offer["asset"] !== "string" || offer.network !== inbound.network || offer["asset"].toLowerCase() !== inbound.asset.toLowerCase()) return fail("approve", "the reviewed quote's inbound offer is not the network and asset this run was started with; nothing was signed or submitted");
+  }
+  if (!offerIsSubetha && isSubethaExactInbound(inbound.network, inbound.asset)) {
+    const dispatch = classifyEvmOffer(offer, now());
+    if (dispatch.kind !== "x402-evm") return fail("approve", `the reviewed quote's zUSDC offer was refused before signing (${dispatch.kind === "refuse" ? dispatch.reason : "not an EIP-3009 offer"}); nothing was signed or submitted`);
+    if (offerExtra["challengeNonce"] !== quote.quoteId) return fail("approve", "the reviewed quote's zUSDC offer is not bound to this quote (challengeNonce differs from quoteId); nothing was signed or submitted");
+  }
   // TLS の型（設計 §11）: latch・受信 credential の前に決める。知らない型は拒否、proxy 型で `--connect` は拒否（何も署名・提出していない）。
   const tlsMode = tlsModeOfQuote(quote.private);
   if (tlsMode === "invalid") return fail("approve", `the reviewed quote carries an unknown tls mode; nothing was signed or submitted${burnNote}`);
@@ -1212,7 +1244,8 @@ export function chainLegInputsOf(checkpoint: Checkpoint, outDir: string, payerAd
   else if (offer === undefined || typeof offer["network"] !== "string" || typeof offer["asset"] !== "string" || typeof offer["payTo"] !== "string" || typeof offer["amount"] !== "string" || !/^[0-9]+$/.test(offer["amount"]) || typeof nonce !== "string" || !BYTES32.test(nonce) || typeof expiresAt !== "number") skipped.inbound = "offer_shape";
   else if (offer["scheme"] !== "exact") skipped.inbound = "protocol";
   else if (offer["network"] !== PRIVATE_INBOUND_NETWORK) skipped.inbound = "network";
-  else if (offer["asset"].toLowerCase() !== PRIVATE_INBOUND_ASSET.toLowerCase()) skipped.inbound = "asset";
+  // zUSDC over `subetha-exact` is the same EIP-3009 authorization on the same chain: it is read the same way.
+  else if (offer["asset"].toLowerCase() !== PRIVATE_INBOUND_ASSET.toLowerCase() && !isSubethaExactInbound(offer["network"], offer["asset"])) skipped.inbound = "asset";
   else result.inbound = { authorizer, authorizerSource: recorded !== undefined ? "checkpoint" : "operator_unverified", nonce, validBefore: expiresAt, network: offer["network"], asset: offer["asset"], payTo: offer["payTo"], amount: BigInt(offer["amount"]), notBeforeMs };
   // 送信（header がある = 発行済み）。
   const headerFile = path.join(outDir, "payment_header.json");
@@ -1418,7 +1451,8 @@ async function main(): Promise<void> {
     process.stderr.write("--inbound-network and --inbound-asset go together\n");
     process.exit(2);
   }
-  const inboundIsDefault = inboundNetwork === undefined || (inboundNetwork === PRIVATE_INBOUND_NETWORK && inboundAsset!.toLowerCase() === PRIVATE_INBOUND_ASSET.toLowerCase());
+  // The key is required for every signed inbound: the default USDC, and zUSDC over `subetha-exact`.
+  const inboundIsDefault = inboundNetwork === undefined || isSignedInbound({ network: inboundNetwork, asset: inboundAsset! });
   const key = process.env["SUBETHA_PAYER_PRIVATE_KEY"];
   if (inboundIsDefault && (key === undefined || key === "")) {
     process.stderr.write("SUBETHA_PAYER_PRIVATE_KEY is required for an x402 inbound (env only)\n");
