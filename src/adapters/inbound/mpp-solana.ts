@@ -560,7 +560,7 @@ export function createMppSolanaInbound(options: MppSolanaInboundOptions): MppSol
   }
 
   /** `transaction` 型の settle（§3.5）: 消費済み → 送出 1 回 → error なら status 1 回 → 追跡 → 行。 */
-  async function settleTransaction(bytes: Uint8Array, signature: string, routeId: string): Promise<SettleResult> {
+  async function settleTransaction(bytes: Uint8Array, signature: string, routeId: string, payer: string): Promise<SettleResult> {
     if (options.consumed.has(signature)) return { outcome: "rejected", reason: "source_rejected" };
     const deadlineAt = clock() + settleDeadlineMs;
     const remaining = (): number => Math.max(0, Math.floor(deadlineAt - clock()));
@@ -593,7 +593,7 @@ export function createMppSolanaInbound(options: MppSolanaInboundOptions): MppSol
       });
       if (result === "settled") {
         hooks.beforeSettled?.();
-        return { outcome: "settled", txRef: signature };
+        return { outcome: "settled", txRef: signature, payer };
       }
       if (result === "failed") {
         options.onDiagnostic?.("mpp_solana_tx_failed_on_chain");
@@ -614,7 +614,7 @@ export function createMppSolanaInbound(options: MppSolanaInboundOptions): MppSol
       }
       if (status === "settled") {
         hooks.beforeSettled?.();
-        return { outcome: "settled", txRef: signature };
+        return { outcome: "settled", txRef: signature, payer };
       }
       if (status === "failed") {
         options.onDiagnostic?.("mpp_solana_tx_failed_on_chain");
@@ -704,9 +704,10 @@ export function createMppSolanaInbound(options: MppSolanaInboundOptions): MppSol
       }
       if (held.kind === "signature") {
         hooks.beforeSettled?.();
-        return { outcome: "settled", txRef: held.check.signature };
+        // 返金先（`docs/refund-design.md` §3.1）: 検査が「署名者 1 つ = 転送の authority、送金元 = 署名者の ATA」を縛っている。その署名者。
+        return { outcome: "settled", txRef: held.check.signature, payer: held.check.signer };
       }
-      return settleTransaction(held.bytes, held.check.signature, routeId);
+      return settleTransaction(held.bytes, held.check.signature, routeId, held.check.signer);
     },
   };
 }

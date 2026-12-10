@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 
 import { createSubethaInbound } from "./adapters/inbound/subetha.js";
 import { createMppInbound } from "./adapters/inbound/mpp.js";
+import { mppClaimRefOf } from "./adapters/inbound/mpp-claim.js";
 import { CIRCLE_DEFAULT_WIRE_TIMEOUT_SECONDS, createX402Inbound, type X402FacilitatorKind } from "./adapters/inbound/x402.js";
 import { createX402SvmInbound, type SvmInboundPolicy } from "./adapters/inbound/x402-svm.js";
 import { resolveSvmInboundPolicy } from "./adapters/inbound/x402-svm-startup.js";
@@ -2169,6 +2170,8 @@ async function startRouterComposed(config: RuntimeConfig, capabilities: RouterCa
     outbound: rails.outbound,
     // 拒否の理由を運用者に伝える（固定文のみ。値は渡さない）。
     note: (message) => process.stderr.write(`${message}\n`),
+    // 断った MPP の credential の取引の参照を残す（`docs/refund-design.md` §5）。
+    claimRefOf: mppClaimRefOf,
     ...(rails.balanceOf === undefined ? {} : { balanceOf: rails.balanceOf }),
     ...(rails.exactPricing === undefined ? {} : { exactPricing: rails.exactPricing }),
     ...(rails.dynamic === undefined ? {} : { dynamic: dynamicCoreOptionsOf(rails.dynamic, capabilities, config) }),

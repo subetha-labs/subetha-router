@@ -32,7 +32,7 @@ import {
   type TransactionSigner,
 } from "@solana/kit";
 import { getSetComputeUnitLimitInstruction, getSetComputeUnitPriceInstruction, parseSetComputeUnitLimitInstruction, parseSetComputeUnitPriceInstruction, COMPUTE_BUDGET_PROGRAM_ADDRESS } from "@solana-program/compute-budget";
-import { getTransferCheckedInstruction, parseTransferCheckedInstruction, TOKEN_PROGRAM_ADDRESS } from "@solana-program/token";
+import { findAssociatedTokenPda, getTransferCheckedInstruction, parseTransferCheckedInstruction, TOKEN_PROGRAM_ADDRESS } from "@solana-program/token";
 
 import type { InboundOffer, PaymentCredential, PreflightResult } from "../../ports/inbound.js";
 
@@ -440,6 +440,29 @@ export function createX402SvmInbound(options: X402SvmInboundOptions): InboundRai
     return isSvmSignature(record["transaction"]) ? "ok" : "tx_malformed";
   }
 
+  /**
+   * 返金先（`docs/refund-design.md` §3.1）。検査は転送の authority の署名だけを縛る（送金元の token account は authority のものとは限らない: 委任があり得る）。
+   * だから、**送金元が authority と mint から導いた ATA に一致する時だけ** authority を返す。一致しない・読めない・導けない時は `undefined`（settle の結果は変えない）。
+   */
+  async function refundPayerOf(offer: InboundOffer, credential: PaymentCredential): Promise<string | undefined> {
+    try {
+      const policy = policyOf();
+      const memo = offer.extra["memo"];
+      const checked = checkSvmTransaction(credential.payload["transaction"], policy, offer.amount, typeof memo === "string" ? memo : undefined);
+      if (!checked.ok) return undefined;
+      const ata = String((await findAssociatedTokenPda({ mint: address(policy.mint), owner: address(checked.authority), tokenProgram: address(policy.tokenProgram) }))[0]);
+      return ata === checked.source ? checked.authority : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  /** `pending` は settle の最初（facilitator へ送る前）に読み始めた返金先: 送った transaction と同じ値から導く（待ちの間に credential が変わっても動かない）。 */
+  const withPayer = async (result: SettleResult, pending: Promise<string | undefined>): Promise<SettleResult> => {
+    if (result.outcome !== "settled") return result;
+    const payer = await pending;
+    return payer === undefined ? result : { ...result, payer };
+  };
+
   /** facilitator へ送る requirements。**Router 発行の offer からのみ組む。** */
   function requirementsOf(offer: InboundOffer): unknown {
     return { scheme: offer.scheme, network: offer.network, asset: offer.asset, amount: offer.amount, payTo: offer.payTo, maxTimeoutSeconds: offer.maxTimeoutSeconds, extra: offer.extra };
@@ -497,6 +520,8 @@ export function createX402SvmInbound(options: X402SvmInboundOptions): InboundRai
     async settle(offer: InboundOffer, credential: PaymentCredential, context?: InboundCallContext): Promise<SettleResult> {
       // 例外・タイムアウトは core が `unknown` にする。自動再 settle はしない。
       const routeId = context?.routeId ?? "-";
+      // 返金先は、送る本文を組むのと同じ時点の credential・policy から読む（async 関数は最初の await まで同期で走る）。
+      const payerPending = refundPayerOf(offer, credential);
       const { status, json, elapsedMs } = await post("/settle", requestTextOf(offer, credential), { routeId, operation: "facilitator_settle" }, settleTimeoutMs);
       // 診断の記録は結果を作った後（追跡があればその後）に 1 回。分類は facilitator の応答の形だけ（追跡の結果は core の記録が持つ）。
       const emitResponse = (): void => {
@@ -516,7 +541,7 @@ export function createX402SvmInbound(options: X402SvmInboundOptions): InboundRai
             })()
           : undefined;
       if (wellFormedSuccess !== undefined) {
-        return record({ outcome: "settled", txRef: wellFormedSuccess });
+        return record(await withPayer({ outcome: "settled", txRef: wellFormedSuccess }, payerPending));
       }
       // 形どおりの成功でない。署名を含むなら期限つきの追跡（設計 §5.8）。含まなければ `unknown`。
       const signature = svmFollowUpSignatureOf(json, offer);
@@ -531,7 +556,7 @@ export function createX402SvmInbound(options: X402SvmInboundOptions): InboundRai
         emitResponse();
         throw error;
       }
-      return record(followed);
+      return record(await withPayer(followed, payerPending));
     },
   };
 }

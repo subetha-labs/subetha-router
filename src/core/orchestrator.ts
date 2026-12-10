@@ -273,6 +273,11 @@ export interface RouterCoreOptions {
    */
   readonly note?: (message: string) => void;
   /**
+   * MPP の credential から、買い手が既に送った取引の参照を読む（`docs/refund-design.md` §5。adapter の `mppClaimRefOf`）。
+   * 省略時は申告を書かない。投げてはならない（投げても core は握る）。
+   */
+  readonly claimRefOf?: (credential: PaymentCredential) => { readonly tx: string; readonly rail: string } | undefined;
+  /**
    * 支払い元の残高（base units。送信の設計 §2.6、D-15）。`routeId`（静的）または `profileId`（動的）と送信資産で引く。
    * `undefined` を返せば「その経路に検査なし」。省略時は検査しない。throw・`bigint` でない・不足は「不足」。
    */
@@ -1780,6 +1785,40 @@ export async function createRouterCore(options: RouterCoreOptions): Promise<Rout
     return outcome;
   }
 
+  /**
+   * MPP の申告の記録（`docs/refund-design.md` §5）。購入の結果が決まった後、応答を返す前に 1 回。買い手が既に送った取引の参照を credential から
+   * 読めた時だけ、store に 1 行頼む。その取引が settle 済みとして記録されていれば store が書かない（成立した購入では行が増えない）。
+   * `network`・`asset`・`payTo` は credential の封筒の値（買い手の申告。検証していない）。結果・状態・予算は変えない。投げない。
+   */
+  async function recordInboundClaim(input: PurchaseRequest, outcome: PurchaseOutcome): Promise<void> {
+    try {
+      if (options.claimRefOf === undefined || input.credential === undefined) return;
+      const ref = options.claimRefOf(input.credential);
+      if (ref === undefined) return;
+      const accepted: unknown = input.credential.accepted;
+      const offer = accepted !== null && typeof accepted === "object" ? (accepted as Record<string, unknown>) : {};
+      const intent = store.byQuoteId(input.quoteId);
+      const own = intent !== undefined && intent.principalId === input.principalId && intent.source.network === offer["network"];
+      const reason = outcome.code ?? outcome.terminalReason ?? outcome.status;
+      const result = await store.recordInboundClaim(
+        {
+          network: offer["network"],
+          asset: offer["asset"],
+          payTo: offer["payTo"],
+          tx: ref.tx,
+          ...(own ? { quoteId: input.quoteId, paymentId: intent.paymentId } : {}),
+          reason: /^[a-z0-9_\-]{1,64}$/.test(reason) ? reason : "refused",
+          rail: ref.rail,
+        },
+      );
+      // 書けなかった申告は運用者向けの記録に 1 行（固定文だけ。値は出さない）。買い手への応答は変えない。
+      if (result === "limited") options.note?.("refund: an inbound claim was not recorded (rate limit reached)");
+      if (result === "unavailable") options.note?.("refund: an inbound claim was not recorded (journal append failed)");
+    } catch {
+      // 申告の記録は購入の結果に影響させない。
+    }
+  }
+
   return {
     refunds: {
       activePurchases: () => store.activePurchases,
@@ -1794,7 +1833,12 @@ export async function createRouterCore(options: RouterCoreOptions): Promise<Rout
       const input = snapshotInput(request);
       // 実行中の購入の計数（`docs/refund-design.md` §6.2 の 7）: credential を受け取った処理の最初から終わりまで。journal に行の無い間も数える。
       const done = store.beginPurchase();
-      return withKey(`purchase\u0000${input.quoteId}`, () => purchaseDispatch(input)).finally(done);
+      return withKey(`purchase\u0000${input.quoteId}`, () => purchaseDispatch(input))
+        .then(async (outcome) => {
+          await recordInboundClaim(input, outcome);
+          return outcome;
+        })
+        .finally(done);
     },
     status(paymentId: string, principalId: string, ownerKey?: string): Projection | undefined {
       const intent = readable(store.byPaymentId(paymentId) ?? dynamicCore?.ledgerIntentByPaymentId(paymentId), principalId, ownerKey);

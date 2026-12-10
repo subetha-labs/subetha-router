@@ -51,6 +51,32 @@ testnet の実購入（T-12 として分け、許可を待つ）、hosted への
 - 返金用の連絡先（R Q5）: T-10 までに値が要る。無ければ、設定の欄だけ作り、文書には「配備の時に設定する」と書く。
 - T-0 で `mppx` が送り主を返さないと分かった場合: 購入ごとに RPC を 1 回足す（D §3.1）。足したくなければ、Tempo は「返金先の記録なし」のまま申告で受ける。どちらにするかを戻す。
 
+## 実施の記録
+
+基準（T-0、`origin/main` `5d6a70e`）: `npm run types` は通る。`npm test` は 4909 通過・4 失敗・57 skip。失敗は環境に依るもので、この変更の前からある（`tests/wire/guarded-transport.test.ts` の T-A5・T-A6・T-A8、`tests/wire/multirail-compose.test.ts` の 1 件。後者は通る回もある）。
+
+| タスク | 状態 | 確かめたこと |
+|---|---|---|
+| T-0 | 済 | 基準の記録。署名の呼び出しは `x402.ts` の静的の署名者と `x402-dynamic.ts` の `createRebuildingSigner` の 2 か所。`mppx` は検証した Tempo の送り主を返さない |
+| T-1〜T-3 | 済（`54f9711`） | 新しい試験 26 件。sabotage: 鍵の小文字化を外す、記録を待たずに署名する。全試験は基準と同じ失敗だけ |
+| T-4 | 済 | x402（EVM）・MPP Solana・x402 Solana（送金元が authority の ATA の時だけ）で `payer` を返す。sabotage: ATA の照合を外す |
+| T-5 | 済 | 試験 15 件。sabotage: settle 済みの支払いとの照合を外す。全試験は基準と同じ失敗だけ（3 件） |
+| T-6a | 済 | 試験 41 件。sabotage: 条件 3、「すべての nonce」、Solana・MPP の送信の確認 |
+| T-6b | 済 | 試験 12 件 |
+
+設計の文面と違えた点（どれも厳しい側、または文面の誤りの訂正）:
+
+1. 実行中の購入の計数は、受取先ごとではなく全体で 1 つ（store の `beginPurchase`）。別の受取先の購入が動いている間も予定を書けない。
+2. 「署名の前の記録が必須」は、部品の既定ではなく本番の組み立て（`src/main.ts`）で指定する。部品だけを使う既存の試験が callback なしで動くため。core は常に callback を渡す。
+3. network の種類は、設定の表ではなく CAIP-2 の形で決める（表から外した network の古い行も同じ鍵に読める）。
+4. 静的・動的の `source_settled` の行に `eventId` は足していない（今までどおり）。
+5. `rv` と署名の記録は `Intent` ではなく store の別の表（`PurchaseFacts`）に持つ（公開の射影に出さない）。`destination_pending` の行に印は足していない。
+6. 申告の行の `network` の上限は 32 字ではなく 64 字。Solana の CAIP-2 は 39 字あり、32 字では Solana の申告が 1 行も書けない（設計 §5 の誤り）。
+7. 申告を書くのは、買い手が自分で送出した形（Tempo の `hash` 型、Solana の `signature` 型）だけ。`network`・`asset`・`payTo` は credential の封筒の値（買い手の申告）。購入の結果が決まった後、その取引が settle 済みとして記録されていなければ書く。
+8. 判定の関数は `src/core/refund.ts` ではなく `src/core/refund-eligibility.ts` に置いた。
+9. `evidence.outbound` は購入を名指しした確認の並び（`paymentId` ごと）。`unused_after_expiry` は確認のブロックの時刻（`validBefore` 以上）が要る。`refund_sent` は `refund_signed` の後にだけ書ける。
+10. MPP Tempo の受信は返金先を記録しない（`mppx` が返さない）。「オーナーに戻す点」の 2 つ目。
+
 ## 独立レビューの記録
 
 | # | 日付 | reviewer | 結果 |
