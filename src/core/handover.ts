@@ -118,8 +118,19 @@ export const HANDOVER_USDC_DISCLOSURE: HandoverDisclosure = Object.freeze({
   text: "With USDC the payment signature is not cryptographically bound to this order: whoever holds it can present it to another USDC order of the same amount whose order value and principal they know.",
 });
 
-export function handoverDisclosuresOf(pay: HandoverPay): readonly HandoverDisclosure[] {
-  return pay === "usdc" ? [...HANDOVER_DISCLOSURES, HANDOVER_USDC_DISCLOSURE] : HANDOVER_DISCLOSURES;
+/**
+ * 返金の方針が `manual` の配備で、USDC で払う注文に `no_refund` の代わりに出す文（`docs/refund-requirements.md` FR-R9）。
+ * zUSDC で払う注文は返金の範囲外なので、今の文のまま。
+ */
+export const HANDOVER_MANUAL_REFUND_DISCLOSURE: HandoverDisclosure = Object.freeze({
+  id: "refund_manual_only_if_no_credential_usable",
+  text: "There is no refund while a credential issued for your payment can still be used, or after it was used. If no usable credential exists for your payment, the operator refunds it by hand after checking the chain; this is not automatic, takes time, and is not guaranteed when it cannot be confirmed.",
+});
+
+export function handoverDisclosuresOf(pay: HandoverPay, refundsManual = false): readonly HandoverDisclosure[] {
+  if (pay !== "usdc") return HANDOVER_DISCLOSURES;
+  const base = refundsManual ? HANDOVER_DISCLOSURES.map((entry) => (entry.id === "no_refund" ? HANDOVER_MANUAL_REFUND_DISCLOSURE : entry)) : HANDOVER_DISCLOSURES;
+  return [...base, HANDOVER_USDC_DISCLOSURE];
 }
 
 /** `402` の `resource.url`（設計 §3）。注文の値と上流の URL を含まない。 */
@@ -250,6 +261,8 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
   const { handover, store, budget, ledger, vault, gate, outbound, now, note } = deps;
   const randomBytes = deps.randomBytes ?? ((size: number): Uint8Array => cryptoRandomBytes(size));
   const denyHosts = deps.denyHosts ?? [];
+  /** 開示の文。返金の方針が `manual` の配備では、USDC の注文の `no_refund` を差し替える（`docs/refund-requirements.md` FR-R9）。 */
+  const disclosuresFor = (pay: HandoverPay): readonly HandoverDisclosure[] => handoverDisclosuresOf(pay, deps.refundsManual === true);
   let closed = false;
   /**
    * 上限の検査を通り、昇格の途中にある購入の paymentId。未決済の昇格の上限には、このうち **まだ store に無いもの** だけを足して比べる
@@ -328,7 +341,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
       header: { name: headerName, value: headerValue },
       expiresAt: expiresAtMs,
       view: handoverViewOf(intent, now()),
-      disclosures: handoverDisclosuresOf(intent.handover?.pay ?? "usdc"),
+      disclosures: disclosuresFor(intent.handover?.pay ?? "usdc"),
     };
   }
 
@@ -338,7 +351,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
   function stateOfPromoted(intent: Intent): HandoverStateResult {
     const nowMs = now();
     const view = handoverViewOf(intent, nowMs);
-    const disclosures = handoverDisclosuresOf(intent.handover?.pay ?? "usdc");
+    const disclosures = disclosuresFor(intent.handover?.pay ?? "usdc");
     switch (intent.status) {
       case "credential_issued":
         if (view.handover === undefined || view.handover.artifact !== "stored") return { kind: "handover_credential_expired", view };
@@ -588,7 +601,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
         upstream: { url: stored.url, method: "GET" },
         pricing: stored.pricing,
         deadlines: { acceptBy: stored.acceptBy, offerExpiresAt: writtenOffer.extra.expiresAt * 1000, issueBy: stored.issueBy },
-        disclosures: handoverDisclosuresOf(stored.pay),
+        disclosures: disclosuresFor(stored.pay),
       };
     });
   }
@@ -809,6 +822,8 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
 
     // 4. 発行の予約（注文ごと + 受信支払いごと。行を fsync してから署名へ）。ここから先の失敗は全て `unknown`。
     const reserved = await store.reserveHandoverIssuance(paymentId, recorded.orderDigest, inboundIdentity);
+    // 返金の保留（`docs/refund-design.md` §6.3）: 予約していない = 署名は作られていない。未発行の終端にする（`unknown` ではない）。
+    if (reserved === "held") return undelivered("refund_hold");
     if (reserved === "collision") return unknown("handover_issuance_duplicate", "none");
     if (reserved !== "reserved") return unknown("handover_issuance_unknown");
     await stop("issue_after_reservation", paymentId);
@@ -888,7 +903,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     return {
       kind: "paid_no_credential",
       view: { ...view, status: "unknown", terminalReason: reason, legs: { source: view.legs.source, issuance: view.legs.issuance === "none" ? issuance : view.legs.issuance } },
-      disclosures: handoverDisclosuresOf(intent.handover?.pay ?? "usdc"),
+      disclosures: disclosuresFor(intent.handover?.pay ?? "usdc"),
     };
   }
 
@@ -1198,7 +1213,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
       reason,
       paymentId,
       ...(presentedValidBefore === undefined ? {} : { presentedValidBefore }),
-      disclosures: handoverDisclosuresOf(pay),
+      disclosures: disclosuresFor(pay),
     });
     if (recorded === undefined) {
       // 記録が読めない注文は実行しない。昇格済みで先へ進んだものは状態だけを返す。
@@ -1325,7 +1340,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     // 実行中の購入の計数（`docs/refund-design.md` §6.2 の 7）: `created` のまま上流を読みに行く間も数える。
     const purchaseDone = store.beginPurchase();
     // 注文の鍵（注文の作成と同じ鍵）の中で、記録を読み直して判断する（鍵の前の写しで判断しない）。
-    return withOrder(orderDigest, async (): Promise<HandoverPurchaseResult> => {
+    const running = withOrder(orderDigest, async (): Promise<HandoverPurchaseResult> => {
       if (closed) return { kind: "handover_unavailable", reason: "closed" };
       // 受付は再起動の照合が済むまで開かない（設計 §8）。
       if (!vault.snapshot().reconciled) return { kind: "handover_unavailable", reason: "not_reconciled" };
@@ -1342,7 +1357,10 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
       const admitted = gate.admitPurchase(sourceTag ?? input.principalId);
       if (!admitted.ok) return { kind: "rate_limited", reason: admitted.reason, retryAfterMs: retryAfterOf(admitted.reason, now()) };
       return withLease(admitted.lease, () => purchaseAdmitted(input, orderDigest, found));
-    }).finally(purchaseDone);
+    });
+    // 返すのは `withOrder` の Promise そのもの（今までと同じ。計数を戻す枝は別に付ける）。
+    void running.then(purchaseDone, purchaseDone);
+    return running;
   }
 
   function describe(): HandoverDescription {
@@ -1356,7 +1374,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
         destination: { scheme: profile.destination.scheme, network: profile.destination.network, asset: profile.destination.asset, decimals: profile.destination.decimals },
         maxUpstreamAmount: profile.maxUpstreamAmount,
         fee: { flat: profile.fee.flat, bps: profile.fee.bps, min: profile.fee.min },
-        disclosures: handoverDisclosuresOf(profile.pay),
+        disclosures: disclosuresFor(profile.pay),
       })),
       acceptSeconds: handover.acceptSeconds,
       issueGraceMs: handover.issueGraceMs,

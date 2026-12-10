@@ -74,7 +74,8 @@ afterEach(async () => {
 
 async function serve(script: Script) {
   const core: RouterCore = {
-    refunds: { activePurchases: () => 0, factsOf: () => ({ rv: false, reachedDestination: false, authorizations: [], handoverReserved: false, privateReserved: false }) },
+    // 返金の運用の口はこの試験では使わない。
+    refunds: {} as never,
     quote: async () => script.quote ?? quoteDocument(),
     purchase: async () => script.purchase ?? { paymentId: "pay-1", status: "rejected", code: "approval_required" },
     status: () => script.status,
@@ -194,6 +195,19 @@ describe("purchase の応答の開示", () => {
     expect(execution).toEqual({ outcome: "payment_required", error: "verify_failed", paymentId: "pay-1" });
     expect(tool).not.toHaveProperty("awaitingPaymentDoesNotMeanUnpaid");
     expect(tool).not.toHaveProperty("nextStep");
+  });
+});
+
+describe("返金の運用者の経路（`docs/refund-design.md` §7.1）", () => {
+  test("公開の listener に `/operator/` の経路は無い（認証の有無に依らず 404。core の返金の口は呼ばれない）", async () => {
+    const served = await serve({});
+    for (const path of ["/operator/refunds/candidates", "/operator/refunds/plan", "/operator/refunds/signed", "/operator/refunds/sent", "/operator/refunds/cancel", "/operator", "/operator/"]) {
+      for (const method of ["GET", "POST"]) {
+        const init = { method, headers: { ...served.headers, "content-type": "application/json" }, ...(method === "POST" ? { body: JSON.stringify({ refundId: "x" }) } : {}) };
+        expect((await fetch(`${served.baseUrl}${path}`, init)).status, `${method} ${path}`).toBe(404);
+        expect((await fetch(`${served.baseUrl}${path}`, { method })).status, `${method} ${path} (no auth)`).toBeGreaterThanOrEqual(401);
+      }
+    }
   });
 });
 

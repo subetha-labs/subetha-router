@@ -895,3 +895,55 @@ describe("発行の停止点と再起動（設計 §8、要件 FR-H11・AC-6）:
     });
   }
 });
+
+describe("返金の保留（`docs/refund-design.md` §6.3）", () => {
+  /** その注文の受信の支払い（settle が返す取引）に、購入の無い支払いとして返金の予定を書く。 */
+  async function hold(h: Harness): Promise<string> {
+    // 署名を返す形の注文は、購入の時まで journal に無い。受取先は設定の値として渡す。
+    const network = "eip155:84532";
+    const asset = "0x036CbD53842c5426634e7929541eC2318f3dCF7e";
+    const payTo = "0x00000000000000000000000000000000000000d1";
+    const from = `0x${"22".repeat(20)}`;
+    const planned = await h.store.planRefund(
+      { inboundKey: `${network}|${TX_REF}`, to: from, amount: "1", asset, network, reason: "claim", manualClaim: true, evidence: { inbound: { block: { number: "1", hash: "0xab" }, amount: "1", payTo, tx: TX_REF, asset, from } } },
+      { policy: "manual", sourceRailOf: () => "x402", recipients: [{ network, asset, payTo }] },
+    );
+    if (!planned.ok) throw new Error(planned.code);
+    return planned.refund.refundId;
+  }
+
+  test("受信の支払いに返金の予定があれば、発行を予約しない。未発行の終端（refund_hold）で、署名は 0 回。再起動しても同じ", async () => {
+    const h = await start();
+    const o = await order(h, "usdc");
+    await hold(h);
+    const result = await buy(h, o.presented, "usdc");
+    expect(result.kind).toBe("paid_no_credential");
+    expect(viewOf(result)).toMatchObject({ paymentId: o.paymentId, status: "paid_data_unavailable", terminalReason: "refund_hold", legs: { source: "settled", issuance: "none" } });
+    expect(h.store.byPaymentId(o.paymentId)).toMatchObject({ status: "paid_undelivered", terminalReason: "refund_hold" });
+    expect(rowsOf(h, "handover_issuance_reserved")).toEqual([]);
+    expect(rowsOf(h, "handover_authorization")).toEqual([]);
+    expect(h.outbound.issueCalls).toBe(0);
+    expect(vaultFilesOf(h)).toEqual([]);
+    expect(eventsOf(h, o.paymentId).at(-1)).toBe("paid_undelivered");
+    // 再起動のあとに同じ支払いを出し直しても、発行しない（終端のまま。行は増えない）。
+    const h2 = await restart(h);
+    const again = await buy(h2, o.presented, "usdc");
+    expect(viewOf(again)).toMatchObject({ paymentId: o.paymentId, status: "paid_data_unavailable", terminalReason: "refund_hold" });
+    expect(h2.outbound.issueCalls).toBe(0);
+    expect(rowsOf(h2, "handover_issuance_reserved")).toEqual([]);
+    expect(vaultFilesOf(h2)).toEqual([]);
+  });
+
+  test("予定を書いたあとに再起動しても保留は残る: 再起動のあとの最初の購入が、発行を予約せずに refund_hold で終わる", async () => {
+    const h = await start();
+    const o = await order(h, "usdc");
+    await hold(h);
+    const h2 = await restart(h);
+    const result = await buy(h2, o.presented, "usdc");
+    expect(viewOf(result)).toMatchObject({ paymentId: o.paymentId, status: "paid_data_unavailable", terminalReason: "refund_hold", legs: { source: "settled", issuance: "none" } });
+    expect(h2.outbound.issueCalls).toBe(0);
+    expect(rowsOf(h2, "handover_issuance_reserved")).toEqual([]);
+    expect(rowsOf(h2, "handover_authorization")).toEqual([]);
+    expect(vaultFilesOf(h2)).toEqual([]);
+  });
+});

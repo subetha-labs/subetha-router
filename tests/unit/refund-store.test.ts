@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
 import { Budget } from "../../src/core/budget.js";
 import { openJournal, type Journal } from "../../src/core/journal.js";
-import { IntentStore, type RefundEnv } from "../../src/core/store.js";
+import { IntentStore, RefundHoldError, type RefundEnv } from "../../src/core/store.js";
 
 const NET = "eip155:84532";
 const ASSET = "0x036CbD53842c5426634e7929541eC2318f3dCF7e";
@@ -231,6 +231,49 @@ describe("planRefund", () => {
     expect(journal.records.at(-1)!.paymentId).toBe(`claim:${KEY}`);
     // 予定のある支払いと同じ取引の購入が後から settle しても、保留は鍵で効く。
     expect(store.refundHeld(KEY)).toBe(true);
+  });
+});
+
+describe("署名の記録: 同じ範囲で期限の違う記録", () => {
+  test.each([["短い方が先", ["1800000100", "1800000200"]], ["長い方が先", ["1800000200", "1800000100"]]])("%s: 遅い方の期限を残す。その前の時刻の確認では予定を書けない", async (_name, order) => {
+    const { store } = await load();
+    await store.append("pay-1", "created", created(1));
+    await store.append("pay-1", "source_pending", {});
+    await store.append("pay-1", "source_settled", { txRef: TX, rv: 1, payer: PAYER });
+    await store.append("pay-1", "destination_pending", { attempt: 1 });
+    for (const validBefore of order) await store.append("pay-1", "destination_authorization", { network: NET, asset: ASSET, from: SIGNER, nonce: NONCE, validBefore, attempt: 1 });
+    await store.append("pay-1", "dest_failed", { outcome: "rejected", reason: "destination_rejected" });
+    expect(store.factsOf("pay-1").authorizations.map((fact) => fact.validBefore)).toEqual(["1800000200"]);
+    const unused = (time: string) => [{ network: NET, asset: ASSET, from: SIGNER, nonce: NONCE, result: "unused_after_expiry", block: { ...BLOCK, time } }];
+    expect(await store.planRefund(plan({ evidence: evidence({ unused: unused("1800000150") }) }), env())).toEqual({ ok: false, code: "authorization_unconfirmed" });
+    expect((await store.planRefund(plan({ evidence: evidence({ unused: unused("1800000200") }) }), env())).ok).toBe(true);
+    // 再起動しても同じ期限。
+    const again = await reload();
+    expect(again.store.factsOf("pay-1").authorizations.map((fact) => fact.validBefore)).toEqual(["1800000200"]);
+  });
+});
+
+describe("保留（§6.3）: 送信の開始の行", () => {
+  test("保留に入った受信の支払いの購入には `destination_pending` を書かない（1 バイトも）。予定を取り消せば書ける", async () => {
+    const { store, journal } = await load();
+    const seen = { block: BLOCK, amount: "1500", payTo: PAY_TO, tx: TX, asset: ASSET, from: PAYER };
+    const planned = await store.planRefund({ inboundKey: KEY, to: PAYER, amount: "1500", asset: ASSET, network: NET, reason: "claim", manualClaim: true, evidence: { inbound: seen } }, env({ recipients: [{ network: NET, asset: ASSET, payTo: PAY_TO }] }));
+    if (!planned.ok) throw new Error(planned.code);
+    await store.append("pay-1", "created", created(1));
+    await store.append("pay-1", "source_pending", {});
+    await store.append("pay-1", "source_settled", { txRef: TX, rv: 1, payer: PAYER });
+    const before = journal.records.length;
+    await expect(store.append("pay-1", "destination_pending", { attempt: 1 })).rejects.toBeInstanceOf(RefundHoldError);
+    expect(journal.records.length).toBe(before);
+    expect(store.byPaymentId("pay-1")?.status).toBe("source_settled");
+    // 別の支払いの購入は止めない。
+    await store.append("pay-2", "created", created(2));
+    await store.append("pay-2", "source_pending", {});
+    await store.append("pay-2", "source_settled", { txRef: TX2, rv: 1, payer: PAYER });
+    await store.append("pay-2", "destination_pending", { attempt: 1 });
+    await store.cancelRefund(planned.refund.refundId);
+    await store.append("pay-1", "destination_pending", { attempt: 1 });
+    expect(store.byPaymentId("pay-1")?.status).toBe("destination_pending");
   });
 });
 

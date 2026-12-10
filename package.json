@@ -18,6 +18,7 @@
     "wallet:balance": "tsx tools/wallet-balance.ts",
     "sign": "tsx tools/sign-payment.ts",
     "outbound:unused": "tsx tools/outbound-unused.ts",
+    "refunds": "tsx tools/refunds.ts",
     "wallet:new:solana": "tsx tools/wallet-new-solana.ts",
     "subetha-exact:inspect": "tsx tools/subetha-exact-inspect.ts"
   },

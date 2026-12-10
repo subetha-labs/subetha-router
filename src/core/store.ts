@@ -24,12 +24,16 @@ import {
   type InternalStatus,
   type ProxyReservation,
 } from "./intent.js";
-import type { Journal } from "./journal.js";
+import type { Journal, JournalRecord } from "./journal.js";
 import { claimPaymentIdOf, inboundKeyOf, isPayerShape } from "./inbound-key.js";
 import {
   applyRefundRow,
+  classifyRefundCandidate,
   decideRefund,
   isRefundId,
+  type RefundClass,
+  type RefundClassNote,
+  type RefundState,
   REFUND_CANCELLED_EVENT,
   REFUND_EVENTS,
   REFUND_PLANNED_EVENT,
@@ -954,6 +958,39 @@ function recipientKey(network: string, asset: string, payTo: string): string {
   return `${network}\u0000${asset.toLowerCase()}\u0000${payTo.toLowerCase()}`;
 }
 
+/** 返金の保留に入った受信の支払いの購入に、送信の開始（`destination_pending`）を書こうとした（1 バイトも書かない。`docs/refund-design.md` §6.3）。 */
+export class RefundHoldError extends Error {
+  readonly code = "refund_hold";
+
+  constructor() {
+    super("the inbound payment of this purchase is on refund hold");
+    this.name = "RefundHoldError";
+  }
+}
+
+/** 返金の一覧の 1 件（`docs/refund-design.md` §7・§8）。受信の支払いごと。鍵を作れない購入は 1 件ずつ。 */
+export interface RefundCandidate {
+  readonly inboundKey?: string;
+  /** その受信の支払いを参照する購入。申告だけの支払いは空。 */
+  readonly paymentIds: readonly string[];
+  readonly class: RefundClass;
+  readonly notes: readonly RefundClassNote[];
+  readonly network: string;
+  readonly asset: string;
+  /** 受信の額（base units）。申告だけの支払いには無い（チェーンで確かめる）。 */
+  readonly amount?: string;
+  readonly payTo: string;
+  /** 記録した返金先（兄弟の全員で 1 つに決まる時だけ）。 */
+  readonly payer?: string;
+  /** 最初の settle の行の時刻。 */
+  readonly settledAt?: string;
+  /** 申告の行の時刻（申告だけの支払い）。 */
+  readonly claimedAt?: string;
+  /** `source_pending` の行の時刻（受信の settle の結果が不明の購入）。 */
+  readonly pendingAt?: string;
+  readonly refund?: { readonly refundId: string; readonly state: RefundState; readonly txRef?: string };
+}
+
 /** 返金の判定に、store の外から渡す値（`docs/refund-design.md` §6.2。設定は core が持つ）。 */
 export interface RefundEnv {
   readonly policy: "none" | "manual";
@@ -1016,6 +1053,10 @@ export class IntentStore {
   readonly #handoverRecipients = new Map<string, HandoverRecipient>();
   /** 受信の支払いの鍵 → それを参照する `paymentId`（`docs/refund-design.md` §2。`source_settled` の行から復元・追記で更新）。 */
   readonly #inboundIndex = new Map<string, Set<string>>();
+  /** 最初の `source_settled` の行の時刻（一覧の「支払いからの日数」に使う）。 */
+  readonly #settledAt = new Map<string, string>();
+  /** 最初の `source_pending` の行の時刻（受信の settle に進んだ購入。settle の結果が不明のまま終わったものを一覧に出すため）。 */
+  readonly #sourcePendingAt = new Map<string, string>();
   /** 返金の記録（同 §6.1。`refundId` → 今の状態）と、保留に入っている受信の支払い（取り消されていない予定・送金済み。§6.3）。 */
   readonly #refunds = new Map<string, RefundRecord>();
   readonly #refundHolds = new Set<string>();
@@ -1044,6 +1085,23 @@ export class IntentStore {
       [Symbol.iterator]: () => backing.values(),
     }) as unknown as ReadonlySet<string>;
     this.#settledSourceTxRefsView = view;
+  }
+
+  /**
+   * 行を読むだけの写し（運用者の道具の `list` 用。`docs/refund-design.md` §7.2）。journal を開かず、排他も取らず、1 バイトも書かない。
+   * 途中で止まった購入を `unknown` に確定しない（Router が動いている最中かもしれない）ので、一覧では「進行中」に出る。追記は全て失敗する。
+   */
+  static replayReadOnly(records: readonly JournalRecord[]): IntentStore {
+    const frozen = [...records];
+    const readOnly = {
+      get records(): readonly JournalRecord[] {
+        return frozen;
+      },
+      append: () => Promise.reject(new Error("read-only replay: nothing is written")),
+    };
+    const store = new IntentStore(readOnly as unknown as Journal);
+    for (const record of frozen) store.#applyRecord(record.paymentId, record.event, record.patch, record.at);
+    return store;
   }
 
   static async load(journal: Journal): Promise<IntentStore> {
@@ -1214,10 +1272,12 @@ export class IntentStore {
       return;
     }
     this.#intents.set(paymentId, reduce(current, event, patch, at));
+    if (event === "source_pending" && !this.#sourcePendingAt.has(paymentId)) this.#sourcePendingAt.set(paymentId, at);
     if (event === "source_settled") {
       const txRef = patch["txRef"];
       if (typeof txRef === "string" && txRef !== "") this.#settledSourceTxRefs.add(txRef);
       if (this.#handoverCreatedAt.has(paymentId)) this.#handoverSettled.add(paymentId);
+      if (!this.#settledAt.has(paymentId)) this.#settledAt.set(paymentId, at);
       // 返金の照合の鍵は、記録した network と txRef から store が導く（渡された鍵は使わない）。版の印は最初の `source_settled` の行のものだけ。
       const facts = this.#facts.get(paymentId);
       if (facts === undefined || facts.inboundKey === undefined) {
@@ -1238,8 +1298,15 @@ export class IntentStore {
     // 同じ署名（チェーン・token・署名者・nonce が全て同じ）だけを 1 つにまとめる。どれかが違えば別の署名で、別々に確認が要る。
     const same = (entry: AuthorizationFact): boolean =>
       entry.nonce === fact.nonce && entry.network === fact.network && entry.asset.toLowerCase() === fact.asset.toLowerCase() && entry.from.toLowerCase() === fact.from.toLowerCase();
-    if (existing.some(same)) return;
-    this.#patchFacts(paymentId, { authorizations: Object.freeze([...existing, fact]) });
+    const known = existing.find(same);
+    if (known === undefined) {
+      this.#patchFacts(paymentId, { authorizations: Object.freeze([...existing, fact]) });
+      return;
+    }
+    // 同じ署名の範囲で期限が違う記録があれば、**遅い方**を残す（確認は、最後まで使える署名の期限のあとでなければならない）。
+    if (BigInt(fact.validBefore) > BigInt(known.validBefore)) {
+      this.#patchFacts(paymentId, { authorizations: Object.freeze(existing.map((entry) => (entry === known ? fact : entry))) });
+    }
   }
 
   /**
@@ -1422,6 +1489,75 @@ export class IntentStore {
     };
   }
 
+  /**
+   * 返金の一覧（`docs/refund-design.md` §7・§8）。受信が settle 済みの購入を、受信の支払いごとにまとめて区分する。購入の無い申告も 1 件ずつ出す。
+   * 読むだけ。返金先（`payer`）と受取先は出すが、credential・`ownerKey`・根拠は出さない。
+   */
+  refundCandidates(env: RefundEnv): readonly RefundCandidate[] {
+    const running = [...this.#intents.values()].filter((intent) => !isTerminal(intent.status) && intent.status !== "created");
+    const refundOf = (key: string): RefundCandidate["refund"] => {
+      const refunds = [...this.#refunds.values()].filter((refund) => refund.inboundKey === key);
+      const live = refunds.find((refund) => refund.state !== "cancelled") ?? refunds.at(-1);
+      return live === undefined ? undefined : { refundId: live.refundId, state: live.state, ...(live.txRef === undefined ? {} : { txRef: live.txRef }) };
+    };
+    const groups = new Map<string, string[]>();
+    for (const paymentId of this.#settledAt.keys()) {
+      const key = this.#facts.get(paymentId)?.inboundKey;
+      const group = key ?? `payment:${paymentId}`;
+      groups.set(group, [...(groups.get(group) ?? []), paymentId]);
+    }
+    const out: RefundCandidate[] = [];
+    for (const [group, members] of groups) {
+      const siblings = members.map((paymentId) => this.#siblingOf(paymentId, env));
+      const inboundKey = group.startsWith("payment:") ? undefined : group;
+      // 自分自身は「同じ受取先の進行中の購入」に数えない（自分が進行中なら `not_terminal` で出る）。
+      const others = running.filter((intent) => !members.includes(intent.paymentId)).map(recipientOfIntent);
+      const { class: cls, notes } = classifyRefundCandidate(siblings, others, inboundKey !== undefined);
+      const first = siblings[0]!;
+      const payers = [...new Set(siblings.map((sibling) => sibling.source.payer).filter((payer): payer is string => payer !== undefined))];
+      const refund = inboundKey === undefined ? undefined : refundOf(inboundKey);
+      out.push({
+        ...(inboundKey === undefined ? {} : { inboundKey }),
+        paymentIds: members,
+        class: cls,
+        notes,
+        network: first.source.network,
+        asset: first.source.asset,
+        amount: first.source.amount,
+        payTo: first.source.payTo,
+        ...(payers.length === 1 ? { payer: payers[0]! } : {}),
+        settledAt: members.map((paymentId) => this.#settledAt.get(paymentId)!).sort()[0]!,
+        ...(refund === undefined ? {} : { refund }),
+      });
+    }
+    // 受信の settle に進んだが、settle の行が無い購入（要件 §3.2・FR-R5「受信の settle が不明のもの」）: チェーンでは入金しているかもしれない。
+    // 終端が `unknown` なら U（`payTo` への入金を確かめる）、まだ終端でなければ進行中。settle しなかったと確定した終端（`source_failed` など）は出さない。
+    for (const [paymentId, pendingAt] of this.#sourcePendingAt) {
+      if (this.#settledAt.has(paymentId)) continue;
+      const sibling = this.#siblingOf(paymentId, env);
+      const terminal = isTerminal(sibling.status);
+      if (terminal && sibling.status !== "unknown") continue;
+      const outOfScope = sibling.kind === "private" || (sibling.sourceRail !== undefined && sibling.sourceRail !== "x402" && sibling.sourceRail !== "mpp");
+      out.push({
+        paymentIds: [paymentId],
+        class: outOfScope ? "out_of_scope" : terminal ? "U" : "in_progress",
+        notes: outOfScope ? ["zusdc_or_private"] : terminal ? ["inbound_settle_unknown", "no_inbound_key"] : ["not_terminal"],
+        network: sibling.source.network,
+        asset: sibling.source.asset,
+        amount: sibling.source.amount,
+        payTo: sibling.source.payTo,
+        pendingAt,
+      });
+    }
+    for (const claim of this.#claims.values()) {
+      if (this.#inboundIndex.has(claim.key)) continue;
+      const { class: cls, notes } = classifyRefundCandidate([], [], true);
+      const refund = refundOf(claim.key);
+      out.push({ inboundKey: claim.key, paymentIds: [], class: cls, notes, network: claim.network, asset: claim.asset, payTo: claim.payTo, claimedAt: claim.at, ...(refund === undefined ? {} : { refund }) });
+    }
+    return out;
+  }
+
   /** 申告の一覧（読取だけの写し。書いた順）。 */
   get inboundClaims(): readonly RecordedInboundClaim[] {
     return [...this.#claims.values()];
@@ -1494,6 +1630,8 @@ export class IntentStore {
       const digest = handoverDigestOf(patch);
       if (digest !== undefined && this.#handoverOrders.has(digest)) throw new HandoverOrderCollisionError();
     }
+    // 返金の保留（`docs/refund-design.md` §6.3）: 送信の開始の行は、保留に入った受信の支払いの購入には書かない（`deliver` の検査の後に予定が書かれた場合のため）。
+    if (event === "destination_pending" && this.#heldPayment(paymentId)) throw new RefundHoldError();
     await this.#journal.append({ paymentId, event, patch });
 
     // journal が凍結して保持している行を読み戻して適用する。
@@ -1556,7 +1694,8 @@ export class IntentStore {
       const checked = proxyReservationOf({ providerAddr: proxy.providerAddr, vettedAddress: proxy.vettedAddress });
       if (checked === undefined || checked === "malformed") return "unavailable";
     }
-    if (this.#issuedIntents.has(intentSha256) || this.#consumedInbound.has(inboundIdentity)) return "collision";
+    // 返金の保留（`docs/refund-design.md` §6.3）は、使用済みの受信支払いと同じ扱い（予約しない）。
+    if (this.#issuedIntents.has(intentSha256) || this.#consumedInbound.has(inboundIdentity) || this.#heldPayment(paymentId)) return "collision";
     try {
       await this.#appendLocked(paymentId, PRIVATE_RESERVED_EVENT, { intentSha256, inboundIdentity, ...(proxy === undefined ? {} : { proxy: { providerAddr: proxy.providerAddr, vettedAddress: proxy.vettedAddress } }) });
     } catch {
@@ -1571,15 +1710,22 @@ export class IntentStore {
    * どちらかが使用済みなら `collision`。journal に書けなければ `unavailable`（集合には入れない。呼び出し側は `unknown` に写す）。
    * 対象の intent が `source_settled` でこの注文の `handover` 欄を持つのでなければ `unavailable`。
    */
-  reserveHandoverIssuance(paymentId: string, orderDigest: string, inboundIdentity: string): Promise<MessageReservation> {
+  reserveHandoverIssuance(paymentId: string, orderDigest: string, inboundIdentity: string): Promise<MessageReservation | "held"> {
     return this.#locked(() => this.#reserveHandoverLocked(paymentId, orderDigest, inboundIdentity));
   }
 
-  async #reserveHandoverLocked(paymentId: string, orderDigest: string, inboundIdentity: string): Promise<MessageReservation> {
+  /** その購入の受信の支払いが返金の保留に入っているか（同じ queue の中で読む）。 */
+  #heldPayment(paymentId: string): boolean {
+    return this.refundHeld(this.#facts.get(paymentId)?.inboundKey);
+  }
+
+  async #reserveHandoverLocked(paymentId: string, orderDigest: string, inboundIdentity: string): Promise<MessageReservation | "held"> {
     if (!HEX64.test(orderDigest) || inboundIdentity === "") return "unavailable";
     const intent = this.#intents.get(paymentId);
     if (intent === undefined || intent.status !== "source_settled" || intent.handover === undefined || intent.handover.orderDigest !== orderDigest) return "unavailable";
     if (intent.handover.reservation !== undefined || this.#handoverReserved.has(paymentId)) return "unavailable";
+    // 返金の保留（`docs/refund-design.md` §6.3）: この受信の支払いに返金の予定・送金済みがあれば、発行を予約しない（署名に進まない）。
+    if (this.#heldPayment(paymentId)) return "held";
     if (this.#issuedOrders.has(orderDigest) || this.#consumedInbound.has(inboundIdentity)) return "collision";
     try {
       await this.#appendLocked(paymentId, HANDOVER_RESERVED_EVENT, { orderDigest, inboundIdentity });

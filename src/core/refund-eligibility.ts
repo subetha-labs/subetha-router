@@ -340,6 +340,67 @@ export function decideRefund(request: RefundPlanRequest, context: RefundContext)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// 一覧の区分（`docs/refund-design.md` §8）。運用者の口の `candidates` と、CLI の `list` が同じ関数を使う。
+// 既定は U。R は、行から「送信・発行に進んでいない」と言える時だけ。R でも、予定には受信の確認が要る（`decideRefund`）。
+// ---------------------------------------------------------------------------------------------------------------------
+
+export type RefundClass = "R" | "U" | "N" | "in_progress" | "out_of_scope";
+
+export type RefundClassNote =
+  | "zusdc_or_private"
+  | "source_rail_unknown"
+  | "not_terminal"
+  | "recipient_busy"
+  | "delivered"
+  | "private_issuance_reserved"
+  | "no_inbound_key"
+  | "inbound_settle_unknown"
+  | "legacy_row"
+  | "authorization_recorded"
+  | "outbound_unrecorded_rail"
+  | "unreadable"
+  | "claim_only"
+  | "inbound_confirmation_required"
+  | "no_payer_recorded"
+  | "payer_disagrees";
+
+export interface RefundClassification {
+  readonly class: RefundClass;
+  /** 区分の理由と、運用者が次に確かめること（固定の語）。 */
+  readonly notes: readonly RefundClassNote[];
+}
+
+/**
+ * 同じ受信の支払いの兄弟をまとめて区分する（表の上から順）。
+ * `hasInboundKey` が `false` なら、受信の支払いを 1 つに決められない（`txRef` が無い・形が違う）。兄弟が 0 件なら申告だけの支払い。
+ */
+export function classifyRefundCandidate(siblings: readonly RefundSibling[], inProgress: readonly RefundRecipient[], hasInboundKey: boolean): RefundClassification {
+  if (siblings.length === 0) return { class: "U", notes: ["claim_only", "inbound_confirmation_required"] };
+  if (siblings.some((sibling) => sibling.kind === "private" || (sibling.sourceRail !== undefined && !IN_SCOPE_RAILS.has(sibling.sourceRail)))) return { class: "out_of_scope", notes: ["zusdc_or_private"] };
+  if (siblings.some((sibling) => !isTerminal(sibling.status))) return { class: "in_progress", notes: ["not_terminal"] };
+  const busy = siblings.some((sibling) => inProgress.some((other) => sameRecipient(other, { network: sibling.source.network, asset: sibling.source.asset, payTo: sibling.source.payTo })));
+  if (busy) return { class: "in_progress", notes: ["recipient_busy"] };
+  if (siblings.some((sibling) => sibling.status === "delivered" || sibling.status === "delivered_private" || sibling.destinationOutcome === "paid")) return { class: "N", notes: ["delivered"] };
+  const unsure: RefundClassNote[] = [];
+  if (siblings.some((sibling) => sibling.facts.privateReserved)) unsure.push("private_issuance_reserved");
+  if (!hasInboundKey) unsure.push("no_inbound_key");
+  if (siblings.some((sibling) => !sibling.facts.rv)) unsure.push("legacy_row");
+  if (siblings.some((sibling) => sibling.facts.authorizations.length > 0)) unsure.push("authorization_recorded");
+  if (siblings.some((sibling) => (sibling.kind === "static" || sibling.kind === "dynamic") && sibling.facts.reachedDestination && !sibling.destinationRecorded)) unsure.push("outbound_unrecorded_rail");
+  // 既定は U: R にできるのは、知っている 3 つの種類だけ（読めない intent、あとから増えた種類は R にしない）。
+  if (siblings.some((sibling) => sibling.kind !== "static" && sibling.kind !== "dynamic" && sibling.kind !== "handover")) unsure.push("unreadable");
+  // 受信のレールが設定から引けない購入は、範囲を言えない（R にしない）。
+  if (siblings.some((sibling) => sibling.sourceRail === undefined)) unsure.push("source_rail_unknown");
+  // 発行まで進んだのに署名の行が無い（今の版では起きない）: 行を信じない。
+  if (siblings.some((sibling) => sibling.kind === "handover" && sibling.status === "credential_issued" && sibling.facts.authorizations.length === 0)) unsure.push("unreadable");
+  if (unsure.length > 0) return { class: "U", notes: [...new Set(unsure)] };
+  const payers = siblings.map((sibling) => sibling.source.payer).filter((payer): payer is string => payer !== undefined);
+  const network = siblings[0]!.source.network;
+  const payerNote: RefundClassNote[] = payers.length === 0 ? ["no_payer_recorded"] : payers.every((payer) => sameAddress(network, payer, payers[0])) ? [] : ["payer_disagrees"];
+  return { class: "R", notes: ["inbound_confirmation_required", ...payerNote] };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // 返金の行（`docs/refund-design.md` §6.1）。書く前と再生の時の両方で、同じ関数で形を確かめる。
 // ---------------------------------------------------------------------------------------------------------------------
 

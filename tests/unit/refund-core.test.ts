@@ -4,7 +4,9 @@
  */
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+
+import { IntentStore, RefundHoldError } from "../../src/core/store.js";
 
 import type { RouterConfig } from "../../src/config.js";
 import { refundSettlePatch } from "../../src/core/inbound-key.js";
@@ -96,8 +98,8 @@ let ids = 0;
 const clock = 1_800_000_000_000;
 const opened: RouterCore[] = [];
 
-async function boot(): Promise<RouterCore> {
-  const core = await createRouterCore({ journalPath, config: CONFIG, inbound, outbound, now: () => clock, nextPaymentId: () => `pay-${(ids += 1)}` });
+async function boot(config: RouterConfig = CONFIG): Promise<RouterCore> {
+  const core = await createRouterCore({ journalPath, config, inbound, outbound, now: () => clock, nextPaymentId: () => `pay-${(ids += 1)}` });
   opened.push(core);
   return core;
 }
@@ -243,5 +245,90 @@ describe("実行中の購入の計数（T-2）", () => {
     gate.resolve({ isValid: true });
     await Promise.all(both);
     expect(core.refunds.activePurchases()).toBe(0);
+  });
+});
+
+describe("返金の保留（§6.3）と方針（§9）: 静的な購入", () => {
+  const MANUAL: RouterConfig = { ...CONFIG, refunds: { policy: "manual", contact: "refunds@example.test" } };
+  /** settle が返す取引（`TX`）に、購入の無い支払いとして返金の予定を書く（受取先は発行済みの offer の `payTo`）。 */
+  const claimPlan = { inboundKey: `${SRC_NETWORK}|${TX}`, to: PAYER, amount: "1500", asset: SRC_ASSET, network: SRC_NETWORK, reason: "claim", manualClaim: true, evidence: { inbound: { block: { number: "1", hash: "0xab" }, amount: "1500", payTo: "0xrouter", tx: TX, asset: SRC_ASSET, from: PAYER } } };
+
+  test("方針が無指定（none）なら予定を受けない。manual なら受ける", async () => {
+    const off = await boot();
+    await quoteOk(off, "r1");
+    expect(off.refunds.policy()).toBe("none");
+    expect(await off.refunds.plan(claimPlan)).toEqual({ ok: false, code: "policy_off" });
+    expect(await rows("refund_planned")).toEqual([]);
+    await off.close();
+    opened.splice(0);
+    const on = await boot(MANUAL);
+    expect(on.refunds.policy()).toBe("manual");
+    expect(await on.refunds.plan(claimPlan)).toMatchObject({ ok: true, refund: { state: "planned", paymentId: `claim:${SRC_NETWORK}|${TX}` } });
+    expect(on.refunds.list()).toHaveLength(1);
+  });
+
+  test("受信の支払いに返金の予定があれば、送信に進まない: 上流への支払いは 0 回、終端は paid_undelivered / refund_hold。再起動しても送らない", async () => {
+    const core = await boot(MANUAL);
+    const quote = await quoteOk(core, "r1");
+    const planned = await core.refunds.plan(claimPlan);
+    expect(planned.ok).toBe(true);
+    const outcome = await core.purchase(purchaseArgs(quote, "r1"));
+    expect(outcome).toMatchObject({ paymentId: quote.paymentId, status: "paid_data_unavailable", terminalReason: "refund_hold" });
+    expect(outbound.requests).toHaveLength(0);
+    expect(await rows("destination_pending")).toEqual([]);
+    expect(await rows("destination_authorization")).toEqual([]);
+    expect((await rows("paid_undelivered")).map((row) => row.patch)).toEqual([{ outcome: "not_sent", reason: "refund_hold" }]);
+    // 受信は記録どおり settle 済み（返金の対象として見える）。
+    expect(core.refunds.factsOf(quote.paymentId)).toMatchObject({ rv: true, inboundKey: `${SRC_NETWORK}|${TX}`, reachedDestination: false });
+    await core.close();
+    opened.splice(0);
+    const again = await boot(MANUAL);
+    expect(again.status(quote.paymentId, "alice")).toMatchObject({ status: "paid_data_unavailable" });
+    const retry = await again.purchase(purchaseArgs(quote, "r1"));
+    expect(retry.status).toBe("paid_data_unavailable");
+    expect(outbound.requests).toHaveLength(0);
+    expect(again.refunds.list()).toHaveLength(1);
+  });
+
+  test("最初の検査のあとに予定が書かれた場合: store が送信の開始の行を拒み、core は送信に進まずに refund_hold で終える", async () => {
+    const core = await boot(MANUAL);
+    const quote = await quoteOk(core, "r1");
+    // 予定は公開の口からは購入の実行中に書けない（条件 7）。store の検査だけが効く場面を、行の追記の直前に予定が入った形で作る。
+    const original = IntentStore.prototype.append;
+    const spy = vi.spyOn(IntentStore.prototype, "append").mockImplementation(async function (this: IntentStore, paymentId: string, event: string, patch: Record<string, unknown>) {
+      if (event === "destination_pending") throw new RefundHoldError();
+      return original.call(this, paymentId, event, patch);
+    } as typeof original);
+    try {
+      const outcome = await core.purchase(purchaseArgs(quote, "r1"));
+      expect(outcome).toMatchObject({ paymentId: quote.paymentId, status: "paid_data_unavailable", terminalReason: "refund_hold" });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(outbound.requests).toHaveLength(0);
+    expect(await rows("destination_pending")).toEqual([]);
+    expect((await rows("paid_undelivered")).map((row) => row.patch)).toEqual([{ outcome: "not_sent", reason: "refund_hold" }]);
+    // ほかの失敗（journal が使えないなど）は今までどおり投げる（refund_hold に読み替えない）。
+    const other = await quoteOk(core, "r2");
+    inbound.settleImpl = async () => ({ outcome: "settled", txRef: `0x${"12".repeat(32)}`, payer: PAYER });
+    const failing = vi.spyOn(IntentStore.prototype, "append").mockImplementation(async function (this: IntentStore, paymentId: string, event: string, patch: Record<string, unknown>) {
+      if (event === "destination_pending") throw new Error("disk full");
+      return original.call(this, paymentId, event, patch);
+    } as typeof original);
+    try {
+      await expect(core.purchase(purchaseArgs(other, "r2"))).rejects.toThrow("disk full");
+    } finally {
+      failing.mockRestore();
+    }
+    expect(outbound.requests).toHaveLength(0);
+  });
+
+  test("保留の無い購入は今までどおり届く（方針が manual でも）", async () => {
+    const core = await boot(MANUAL);
+    const quote = await quoteOk(core, "r1");
+    expect((await core.purchase(purchaseArgs(quote, "r1"))).status).toBe("delivered");
+    expect(outbound.requests).toHaveLength(1);
+    // 届けた購入の支払いは返せない。
+    expect(await core.refunds.plan({ ...claimPlan, manualClaim: undefined, paymentId: quote.paymentId, reason: "not_sent", evidence: { inbound: { block: { number: "1", hash: "0xab" }, amount: "1500", payTo: "0xrouter" } } })).toEqual({ ok: false, code: "out_of_scope" });
   });
 });

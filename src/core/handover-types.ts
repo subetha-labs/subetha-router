@@ -328,6 +328,8 @@ export interface HandoverCoreDeps {
   readonly handover: HandoverConfig;
   /** 公開の base URL（末尾の `/` なし）。`resource.url` の組み立てに使う。 */
   readonly canonicalBaseUrl: string;
+  /** 返金の方針が `manual` の配備（`router.refunds.policy`）。開示の文だけを切り替える。無指定は今の文のまま。 */
+  readonly refundsManual?: boolean;
   readonly store: IntentStore;
   /** **この口の**予算（`Budget.loadHandover`）。 */
   readonly budget: Budget;

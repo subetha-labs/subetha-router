@@ -40,7 +40,9 @@ import { DISABLED_PURCHASE_DIAGNOSTICS, withPurchaseDiagnostics, type PurchaseDi
 import { createPrivateCore, type AttestOutcome, type FactsOutcome, type HandoverView, type PrivateCore, type PrivateCoreOptions, type PrivateHooksForTest, type PrivateQuoteFields, type RecordOutcome } from "./private.js";
 import type { PrivateOutboundRail } from "../ports/private-outbound.js";
 import type { VerifierRunner } from "../private/verifier.js";
-import { IntentCollisionError, IntentStore, type HandoverRecipient } from "./store.js";
+import { IntentCollisionError, IntentStore, RefundHoldError, type HandoverRecipient, type RefundCandidate, type RefundEnv, type RefundStepResult } from "./store.js";
+import type { RefundPlanRequest, RefundRecord } from "./refund-eligibility.js";
+import { refundEnvOf } from "./refund-env.js";
 import { refundSettlePatch } from "./inbound-key.js";
 import type { PurchaseFacts } from "./refund.js";
 
@@ -190,6 +192,8 @@ export interface Projection {
   readonly private?: PrivateProjection;
   /** credential handover の購入だけ（`docs/credential-handover-design.md` §7）。署名の値・注文の値・その digest は決して含めない。 */
   readonly handover?: HandoverProjection;
+  /** 返金の行がある購入だけ（`docs/refund-design.md` §9）。`signed` は `planned` として出す。宛先と根拠は含めない。 */
+  readonly refund?: { readonly state: "planned" | "sent" | "cancelled"; readonly amount: string; readonly asset: string; readonly network: string; readonly txRef?: string };
 }
 
 /** core が credential handover の実体へ渡すもの（store の load の直後、受付を開く前に 1 回）。 */
@@ -342,6 +346,16 @@ export interface RefundAccess {
   activePurchases(): number;
   /** 購入ごとの、返金の判定に使う事実。 */
   factsOf(paymentId: string): PurchaseFacts;
+  /** 設定の方針（`router.refunds.policy`。無指定は `none`）。 */
+  policy(): "none" | "manual";
+  /** 返金の予定（`docs/refund-design.md` §6.2。判定と追記は store の同じ queue の中）。 */
+  plan(request: RefundPlanRequest): ReturnType<IntentStore["planRefund"]>;
+  signed(refundId: string): Promise<RefundStepResult>;
+  sent(refundId: string, txRef: unknown): Promise<RefundStepResult>;
+  cancel(refundId: string, evidence?: unknown): Promise<RefundStepResult>;
+  list(): readonly RefundRecord[];
+  /** 一覧（受信の支払いごとの区分。`docs/refund-design.md` §8）。 */
+  candidates(): readonly RefundCandidate[];
 }
 
 export interface RouterCore {
@@ -1478,6 +1492,12 @@ export async function createRouterCore(options: RouterCoreOptions): Promise<Rout
     // ので終了状態は `paid_undelivered`（理由 `quote_changed`）で、再課金も再購入もしない。
     // 動的の intent で上流が読めない形なら、送信しない（読めない値で払わない）。秘匿購入の intent は静的・動的の送信レグに**決して**流さない
     // （dispatch は privateCore へ渡す。ここに届くのは到達し得ない経路。未発行なので `paid_undelivered`）。
+    // 返金の保留（`docs/refund-design.md` §6.3）: この受信の支払いに返金の予定・送金済みがあれば、release・読み直し・送信のどれにも進まない。
+    if (store.refundHeld(store.factsOf(paymentId).inboundKey)) {
+      await store.append(paymentId, "paid_undelivered", { outcome: "not_sent", reason: "refund_hold" });
+      destNote("not_sent", "refund_hold");
+      return { paymentId, status: "paid_data_unavailable", terminalReason: "refund_hold" };
+    }
     if (intent.dynamicInvalid === true || intent.dynamicCapInvalid === true || intent.private !== undefined || intent.privateInvalid === true || intent.pricingInvalid === true) {
       await store.append(paymentId, "paid_undelivered", { outcome: "not_sent", reason: "quote_changed" });
       destNote("not_sent", "quote_changed");
@@ -1542,7 +1562,16 @@ export async function createRouterCore(options: RouterCoreOptions): Promise<Rout
     }
 
     const attempt = intent.destination.attempt + 1;
-    await store.append(paymentId, "destination_pending", { attempt });
+    try {
+      await store.append(paymentId, "destination_pending", { attempt });
+    } catch (error) {
+      // 返金の保留（`docs/refund-design.md` §6.3）: 最初の検査の後に返金の予定が書かれた。store が行を拒んだので、送信に進まずに終端にする。
+      if (!(error instanceof RefundHoldError)) throw error;
+      await store.append(paymentId, "paid_undelivered", { outcome: "not_sent", reason: "refund_hold" });
+      destNote("not_sent", "refund_hold");
+      await reportComplete(paymentId);
+      return { paymentId, status: "paid_data_unavailable", terminalReason: "refund_hold" };
+    }
 
     // 宣言型ではなく実際の値として扱う。
     let result: unknown;
@@ -1786,6 +1815,11 @@ export async function createRouterCore(options: RouterCoreOptions): Promise<Rout
   }
 
   /**
+   * 返金の判定に渡す、設定から決まる値（`docs/refund-design.md` §6.2。中身は `refund-env.ts`: 運用者の道具と同じ関数）。
+   */
+  const refundEnv: RefundEnv = refundEnvOf(config);
+
+  /**
    * MPP の申告の記録（`docs/refund-design.md` §5）。購入の結果が決まった後、応答を返す前に 1 回。買い手が既に送った取引の参照を credential から
    * 読めた時だけ、store に 1 行頼む。その取引が settle 済みとして記録されていれば store が書かない（成立した購入では行が増えない）。
    * `network`・`asset`・`payTo` は credential の封筒の値（買い手の申告。検証していない）。結果・状態・予算は変えない。投げない。
@@ -1823,6 +1857,13 @@ export async function createRouterCore(options: RouterCoreOptions): Promise<Rout
     refunds: {
       activePurchases: () => store.activePurchases,
       factsOf: (paymentId) => store.factsOf(paymentId),
+      policy: () => refundEnv.policy,
+      plan: (request) => store.planRefund(request, refundEnv),
+      signed: (refundId) => store.markRefundSigned(refundId),
+      sent: (refundId, txRef) => store.recordRefundSent(refundId, txRef),
+      cancel: (refundId, evidence) => store.cancelRefund(refundId, evidence),
+      list: () => store.refunds,
+      candidates: () => store.refundCandidates(refundEnv),
     },
     quote(request: QuoteRequest): Promise<QuoteOutcome> {
       // キューに入る前に入力を切り離す（await 中の呼び出し側の変更を持ち込まない）。
@@ -1833,16 +1874,27 @@ export async function createRouterCore(options: RouterCoreOptions): Promise<Rout
       const input = snapshotInput(request);
       // 実行中の購入の計数（`docs/refund-design.md` §6.2 の 7）: credential を受け取った処理の最初から終わりまで。journal に行の無い間も数える。
       const done = store.beginPurchase();
-      return withKey(`purchase\u0000${input.quoteId}`, () => purchaseDispatch(input))
-        .then(async (outcome) => {
+      // 返すのは `withKey` の Promise そのもの（今までと同じ。`.then`・`.finally` で作り直すと、結果を待たない呼び出し側での失敗の扱いが変わる）。
+      return withKey(`purchase\u0000${input.quoteId}`, async () => {
+        try {
+          const outcome = await purchaseDispatch(input);
           await recordInboundClaim(input, outcome);
           return outcome;
-        })
-        .finally(done);
+        } finally {
+          done();
+        }
+      });
     },
     status(paymentId: string, principalId: string, ownerKey?: string): Projection | undefined {
       const intent = readable(store.byPaymentId(paymentId) ?? dynamicCore?.ledgerIntentByPaymentId(paymentId), principalId, ownerKey);
-      return intent === undefined ? undefined : projectionOf(intent, now());
+      if (intent === undefined) return undefined;
+      // 返金の行がある購入だけ（`docs/refund-design.md` §9）。宛先（`to`）と根拠は出さない。取り消されていない予定を優先し、無ければ最後の取り消し。
+      const refunds = store.refunds.filter((refund) => refund.paymentId === intent.paymentId);
+      const refund = refunds.find((entry) => entry.state !== "cancelled") ?? refunds.at(-1);
+      const projection = projectionOf(intent, now());
+      if (refund === undefined) return projection;
+      const state = refund.state === "signed" ? "planned" : refund.state;
+      return { ...projection, refund: { state, amount: refund.amount, asset: refund.asset, network: refund.network, ...(refund.state === "sent" && refund.txRef !== undefined ? { txRef: refund.txRef } : {}) } };
     },
     offerFor(quoteId: string, principalId: string, routeId?: string, ownerKey?: string): InboundOffer | undefined {
       const intent = readable(store.byQuoteId(quoteId) ?? dynamicCore?.ledgerIntent(quoteId), principalId, ownerKey);
@@ -1888,7 +1940,13 @@ export async function createRouterCore(options: RouterCoreOptions): Promise<Rout
       const quoteId = standardByPayTo.get(lowerHex(input.presented.authorization.to));
       if (typeof quoteId !== "string") return Promise.resolve({ kind: "not_found" });
       const done = store.beginPurchase();
-      return withKey(`purchase\u0000${quoteId}`, () => purchaseStandardLocked(quoteId, input)).finally(done);
+      return withKey(`purchase\u0000${quoteId}`, async () => {
+        try {
+          return await purchaseStandardLocked(quoteId, input);
+        } finally {
+          done();
+        }
+      });
     },
     async privateQuote(request): Promise<PrivateQuoteOutcome> {
       if (privateCore === undefined) return { ok: false, code: "private_disabled" };

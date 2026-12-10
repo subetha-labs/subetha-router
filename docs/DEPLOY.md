@@ -1801,6 +1801,49 @@ Router は journal を `flock(2)` で排他する。**同一ホストで 2 つ�
 - 上限に達すると `bucket_limit` で止まる。**止まること自体が安全機構**。
 - `unknown` は「送金済みか確定できない」状態。**自動再送しない**（二重支払いを避けるため）。
 
+## 6b. 返金の運用（方針が `manual` の配備だけ。`docs/refund-requirements.md`・`docs/refund-design.md`）
+
+**testnet の配備では設定しない**（`router.refunds` を書かなければ、返金の行は受けず、運用者の口も立たず、案内文は今のまま）。
+どの配備でも、返金の記録（settle の行の `rv`・`payer`、署名の前の記録、MPP の申告の行）と保留の検査は動く。
+
+### 設定
+
+| 場所 | 値 |
+|---|---|
+| 設定ファイル `router.refunds` | `{ "policy": "manual", "contact": "<返金用の連絡先>" }`。`manual` は連絡先が必須。公開の `GET /v1/routes` の `refunds` に出る |
+| env `ROUTER_REFUND_OPERATOR_PORT` | 運用者の口の port。**常に `127.0.0.1`**。公開の port・facts の port と別にする |
+| env `ROUTER_REFUND_OPERATOR_TOKEN` | 32 バイト以上の乱数。無い・短い時は口を立てない（stderr に理由が出る） |
+
+- **運用者の口の port を外へ出さない。** proxy・トンネル・セキュリティグループ・compose の `ports` のどれにも載せない。使うのは Router のホストの中からだけ。
+  公開の listener に `/operator/` の経路は無い。
+- この口は鍵を持たず、送金もしない。書くのは journal の返金の行だけ。**返金の送金は、オーナーが受取用の wallet から行う**（その鍵を Router のホストに置かない）。
+- **返金の行を書いたあとに、古い版の Router へ戻さない。** 古い版は保留を守らず、返金した支払いで上流に払いうる。
+
+### 決まり（オーナーの決定 2026-12-11）
+
+- 返すのは、Router が上流に払っていない場合だけ。上流に払ったうえでデータが返らなかった場合は返さない。署名を返す形では、渡した署名が使えるうちは返さない。
+- 全額を返す（手数料を引かない）。少額でも返す。宛先は、引き落とされたアドレスだけ（買い手が申告した別のアドレスには送らない）。
+- 一覧を**週に 1 回以上**見る。R は支払いから **7 日以内**に返す（一覧が `overdue` を出す）。申告は支払いから **90 日**まで受ける。
+- zUSDC の受信と秘匿購入は対象外。確かめられない支払いは返さない（U のまま）。
+
+### 手順
+
+1. 一覧: `npm run refunds -- list --journal <journal> --config <設定ファイル>`（読むだけ。Router が止まっていても使える）。動いている Router には
+   `npm run refunds -- candidates --port <port>`。区分は R（行から返せる形）・U（確認が要る）・N（返さない）・`in_progress`・`out_of_scope`。`notes` が次に確かめることを示す。
+2. チェーンの確認（運用者の手作業と `npm run outbound:unused`）:
+   - **受信の入金**（どの区分でも必須）: `payTo` への入金を、確定したブロックで確かめる。額・受取先・取引・ブロックを控える。
+   - `authorization_recorded`: `npm run outbound:unused -- --journal <journal> --payment <paymentId> --rpc <https URL> --all`。**全部**が `unused_after_expiry` になるまで待つ
+     （`too_early` は期限の前）。`used_or_canceled` は `Transfer` を確かめ、上流が受け取っていれば返さない。出力の `evidence` を控える。
+   - `legacy_row`・`outbound_unrecorded_rail`・`private_issuance_reserved`: Router の送信用のアドレスの取引を、署名を作りえた時刻から期限の上限までの窓で確かめる。確かめられなければ返さない。
+   - `no_payer_recorded`・`payer_disagrees`・`claim_only`: 引き落とされた口座の持ち主をチェーンで確かめる。
+3. 予定: 確認の出力を `evidence` に入れた JSON を作り、`npm run refunds -- plan --port <port> --request <file>`。拒否は理由の語が返る（行は書かれない）。
+   予定が書かれると、その受信の支払いは保留に入り、Router は以後その支払いで上流に払わず、署名も発行しない。
+4. 署名の直前: `npm run refunds -- signed --port <port> --refund <refundId>`。
+5. 送金（オーナー）。確定を確かめる。
+6. 送金済み: `npm run refunds -- sent --port <port> --refund <refundId> --tx <取引>`。
+- やめる時: 署名の前は `cancel --refund <refundId>`。署名のあとは、成立しておらず今後も成立しえないことの根拠（`--evidence <file>`）が要る。
+- token は env `ROUTER_REFUND_OPERATOR_TOKEN` で道具に渡す（引数に書かない）。
+
 ## 7. 検証済みの実績
 
 このイメージを `docker run` して、リモート MCP 経由で**実決済が通ることを確認済み**:

@@ -464,7 +464,8 @@ GET /x402/v1/handover/{usdc|zusdc}/{order}/{target}    the order
   `{ paymentId, status: "credential_issued", upstream: { url, method }, header: { name, value }, expiresAt }`.
   Send `header` to `upstream.url` yourself before `expiresAt`. zUSDC needs `spendControls.allowedAssets` as in the example above.
 - A plain `GET` of the same URL afterwards returns the same header again (no new payment, no new signature) until it expires
-  (**410** `handover_credential_expired`). Nothing is refunded if the upstream refuses the header or it expires unused.
+  (**410** `handover_credential_expired`). Nothing is refunded if the upstream refuses the header or it expires unused
+  (testnet deployments never refund; a deployment whose route list carries a `refunds` block follows the terms listed there).
 - A response to a request that carries `PAYMENT-SIGNATURE` is never a 402. Anything other than an issued header is **409** with the
   public status; `payment_unresolved` and `payment_not_completed` are **not proof that nothing was paid**.
 - The returned header is a bearer value: the Router keeps it only in a private directory (`handover.vaultDir`, 0600 files) until it
