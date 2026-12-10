@@ -132,6 +132,7 @@ function fakeRouterCore(calls: string[], status?: Projection): RouterCore {
     return value;
   };
   return {
+    refunds: { activePurchases: () => 0, factsOf: () => ({ rv: false, reachedDestination: false, authorizations: [], handoverReserved: false, privateReserved: false }) },
     quote: async () => seen("quote", { ok: false, code: "quote_failed" }),
     purchase: async () => seen("purchase", { status: "rejected", code: "unknown_quote" }),
     status: () => seen("status", status),

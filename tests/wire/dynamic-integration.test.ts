@@ -584,7 +584,7 @@ test("受信が成立した後に送信が上流に拒否されたら、終端�
   const credential = await credentialFor(fixtures, quote);
   expect(await purchase(router, quote, credential, "r1")).toMatchObject({ outcome: "paid_data_unavailable", terminalReason: "destination_rejected" });
   expect(outboundCalls(fixtures).x402Payments).toBe(1);
-  expect(journalEvents(router)).toEqual(["created", "source_pending", "source_settled", "destination_pending", "dest_failed"]);
+  expect(journalEvents(router)).toEqual(["created", "source_pending", "source_settled", "destination_pending", "destination_authorization", "dest_failed"]);
   // 通常（非秘匿）の動的購入の `source_settled` の行は従来どおり（秘匿購入だけが `eventId` を持つ。`docs/zktls-router-design.md` §7.1）。
   const settledRow = readFileSync(router.journalPath, "utf8").split("\n").filter((line) => line.includes('"source_settled"')).map((line) => JSON.parse(line) as { patch: Record<string, unknown> })[0]!;
   expect(settledRow.patch).not.toHaveProperty("eventId");
@@ -834,7 +834,7 @@ describe("AC-12: 各接続点に loopback・内部に解決する公開名を当
     expect(blocked(router, "pay")).toBe(1);
     expect(fixtures.dialed.filter((host) => host === HOSTS.x402)).toHaveLength(4);
     expect(router.signatures().x402).toBe(1);
-    expect(journalEvents(router)).toEqual(["created", "source_pending", "source_settled", "destination_pending", "unknown"]);
+    expect(journalEvents(router)).toEqual(["created", "source_pending", "source_settled", "destination_pending", "destination_authorization", "unknown"]);
   });
 
   test("MPP 送信の RPC が内部に解決する（quote の後）: 再見積りが verify の前に止める。接続 0・署名 0・journal 0 行（受信は成立しない）", async () => {

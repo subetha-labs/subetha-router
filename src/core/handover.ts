@@ -53,6 +53,7 @@ import { fingerprintOf, handoverProjectionOf, stableJson, toPublicStatus, type I
 import { standardCredentialDigest } from "./orchestrator.js";
 import { LedgerDuplicateError, LedgerLifetimeError, LedgerRecordTooLargeError, MAX_QUOTE_LIFETIME_MS, type LedgerQuote } from "./quote-ledger.js";
 import { handoverBindingOf, handoverCreatedPatch, handoverFieldsOf } from "./store.js";
+import { refundSettlePatch } from "./inbound-key.js";
 
 export type * from "./handover-types.js";
 
@@ -818,7 +819,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     // 6. 署名（送らない。transport に触れない）。
     let issued: IssuedCredential;
     try {
-      const outcome = await outbound.issueCredential({ profileId: profile.profileId, offer: recorded.upstreamOffer, target, challenge: discovered.challenge, deadlineMs: recorded.issueBy });
+      const outcome = await outbound.issueCredential({ profileId: profile.profileId, offer: recorded.upstreamOffer, target, challenge: discovered.challenge, deadlineMs: recorded.issueBy, recordAuthorization: (sent) => store.recordHandoverAuthorization(paymentId, sent) });
       if (!isRecord(outcome) || outcome.ok !== true || !isRecord(outcome.issued)) return unknown("handover_issue_failed");
       issued = outcome.issued;
     } catch {
@@ -1172,7 +1173,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     const eventId = isRecord(settled) ? settled["eventId"] : undefined;
     if (outcome === "settled" && typeof txRef === "string" && txRef !== "") {
       try {
-        await store.append(paymentId, "source_settled", { txRef, ...(typeof eventId === "string" && eventId !== "" ? { eventId } : {}) });
+        await store.append(paymentId, "source_settled", { txRef, ...(typeof eventId === "string" && eventId !== "" ? { eventId } : {}), ...refundSettlePatch(settled) });
       } catch {
         // 受信は成立したが記録できなかった。別の行を書こうとせず、発行へ進まない（帰結は再起動の後、残った行で決まる）。
         note?.(`source_settled could not be journaled (paymentId=${paymentId}); answering unresolved`);
@@ -1321,6 +1322,8 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     if (closed) return { kind: "handover_unavailable", reason: "closed" };
     const orderDigest = handoverOrderDigestOf(input.principalId, input.order);
     if (orderDigest === undefined) return { kind: "invalid_order" };
+    // 実行中の購入の計数（`docs/refund-design.md` §6.2 の 7）: `created` のまま上流を読みに行く間も数える。
+    const purchaseDone = store.beginPurchase();
     // 注文の鍵（注文の作成と同じ鍵）の中で、記録を読み直して判断する（鍵の前の写しで判断しない）。
     return withOrder(orderDigest, async (): Promise<HandoverPurchaseResult> => {
       if (closed) return { kind: "handover_unavailable", reason: "closed" };
@@ -1339,7 +1342,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
       const admitted = gate.admitPurchase(sourceTag ?? input.principalId);
       if (!admitted.ok) return { kind: "rate_limited", reason: admitted.reason, retryAfterMs: retryAfterOf(admitted.reason, now()) };
       return withLease(admitted.lease, () => purchaseAdmitted(input, orderDigest, found));
-    });
+    }).finally(purchaseDone);
   }
 
   function describe(): HandoverDescription {

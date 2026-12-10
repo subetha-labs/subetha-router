@@ -221,7 +221,7 @@ describe("発行まで（設計 §5.4）: 行の並び、保管、応答", () =>
       expect(h.outbound.calls).toEqual(["discover", "discover", "discover", "issueCredential"]);
       expect(h.outbound.discoverCalls.every((call) => call.target.url === URL_A && call.target.method === "GET")).toBe(true);
       expect(h.outbound.issueArgs).toEqual([
-        { profileId: pay === "usdc" ? USDC_PROFILE_ID : ZUSDC_PROFILE_ID, offer: UPSTREAM_OFFER, target: { url: URL_A, method: "GET" }, challenge: { accepts: [UPSTREAM_OFFER], resource: { url: URL_A } }, deadlineMs: ISSUE_BY },
+        { profileId: pay === "usdc" ? USDC_PROFILE_ID : ZUSDC_PROFILE_ID, offer: UPSTREAM_OFFER, target: { url: URL_A, method: "GET" }, challenge: { accepts: [UPSTREAM_OFFER], resource: { url: URL_A } }, deadlineMs: ISSUE_BY, recordAuthorization: expect.any(Function) },
       ]);
       const inbound = inboundOf(h, pay);
       expect([inbound.verifyCalls, inbound.settleCalls]).toEqual([1, 1]);

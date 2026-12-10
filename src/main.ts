@@ -978,7 +978,7 @@ export function composeHandover(config: RuntimeConfig, deps: HandoverComposeDeps
       throw new SignerNotAuthorizedError();
     }
     const own = handover.profiles.filter((profile) => profile.destination.network === network);
-    const rail = createHandoverX402Rail(capability, { profiles: own, transport, denyHosts: deps.denyHosts, operatorAddresses: deps.operatorAddresses });
+    const rail = createHandoverX402Rail(capability, { profiles: own, transport, denyHosts: deps.denyHosts, operatorAddresses: deps.operatorAddresses, requireAuthorizationRecord: true });
     for (const profile of own) rails[profile.profileId] = rail;
   }
   const recipients: HandoverWiring["recipients"] = {
@@ -1351,6 +1351,8 @@ export function composeRails(
       const testnetDeadlines = evmTestnetDeadlinesOf(pair.network);
       const localOutbound = localPlan.outbound.get(pair.network);
       rails[key] = createX402Outbound({
+        // 上流用の署名は、core が渡す記録（`destination_authorization`）を書けた時だけ作る（`docs/refund-design.md` §4.2）。
+        requireAuthorizationRecord: true,
         ...(testnetDeadlines === undefined ? {} : { paidTimeoutMs: testnetDeadlines.outboundPaidMs }),
         upstreams: upstreamsFor(pair.rail, pair.network),
         capability,

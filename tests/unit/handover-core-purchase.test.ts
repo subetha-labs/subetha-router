@@ -160,7 +160,7 @@ describe("最初の credential から source_settled まで（設計 §5.1）", 
           ],
         },
       });
-      expect(rows[4]!.patch).toEqual({ txRef: TX_REF, eventId: EVENT_ID });
+      expect(rows[4]!.patch).toEqual({ txRef: TX_REF, eventId: EVENT_ID, rv: 1 });
 
       // 外への呼び出し: 上流の読み取りは注文の時と読み直し 2 回の計 3 回、verify・settle は 1 回ずつ。送らない署名は 1 件。
       const inbound = inboundOf(h, pay);
@@ -223,7 +223,7 @@ describe("最初の credential から source_settled まで（設計 §5.1）", 
     const o = await order(h);
     h.x402.settleImpl = async () => ({ outcome: "settled", txRef: TX_REF });
     expect((await buy(h, o.presented)).kind).toBe("paid_no_credential");
-    expect(h.journal.records.find((row) => row.event === "source_settled")!.patch).toEqual({ txRef: TX_REF });
+    expect(h.journal.records.find((row) => row.event === "source_settled")!.patch).toEqual({ txRef: TX_REF, rv: 1 });
   });
 
   test("注文の値と署名の値は journal・控え・保管・note のどこにも現れない（canary）", async () => {

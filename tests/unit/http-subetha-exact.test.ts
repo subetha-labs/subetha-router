@@ -74,6 +74,7 @@ afterEach(async () => {
 
 async function serve(script: Script) {
   const core: RouterCore = {
+    refunds: { activePurchases: () => 0, factsOf: () => ({ rv: false, reachedDestination: false, authorizations: [], handoverReserved: false, privateReserved: false }) },
     quote: async () => script.quote ?? quoteDocument(),
     purchase: async () => script.purchase ?? { paymentId: "pay-1", status: "rejected", code: "approval_required" },
     status: () => script.status,

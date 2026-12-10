@@ -132,7 +132,7 @@ test("AC-1／AC-2: 標準クライアントが URL と Bearer だけで 402 → 
   // journal: 前スライスの AC-1 の順に、結び付けの行が verify の前に入る。fixture の注文は release 済み・delivered。
   const journal = await h.journal();
   const events = journal.filter((r) => r.paymentId === paymentId).map((r) => r.event);
-  expect(events).toEqual(["created", "source_credential_bound", "source_pending", "budget_reserved", "source_settled", "source_released", "destination_pending", "delivered", "source_completed"]);
+  expect(events).toEqual(["created", "source_credential_bound", "source_pending", "budget_reserved", "source_settled", "source_released", "destination_pending", "destination_authorization", "delivered", "source_completed"]);
   const created = journal.find((r) => r.paymentId === paymentId && r.event === "created")!;
   const offer = (created.patch["source"] as { offer: { payTo: string; extra: Record<string, unknown> } }).offer;
   const orderId = String(offer.extra["challengeNonce"]);

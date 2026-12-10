@@ -26,6 +26,8 @@ export interface X402IssueProfile {
 }
 
 export interface X402IssueRailOptions<P extends X402IssueProfile> {
+  /** `true` なら、署名の前の記録（`IssueCredentialArgs.recordAuthorization`）が無い発行では署名しない（`docs/refund-design.md` §4.2。この口の本番の合成が立てる。秘匿購入は立てない）。 */
+  readonly requireAuthorizationRecord?: boolean;
   /** エラー文の名前（`private` / `handover`）。 */
   readonly label: string;
   /** 未払いの読取の transport の operation（診断の `op` の集合にある値）。 */
@@ -111,7 +113,7 @@ export function createX402IssueRail<P extends X402IssueProfile>(capability: EvmS
       if (checkDynamicX402Offer(args.offer, dynamicViewOf(profile), options.operatorAddressesOf(profile)) !== undefined) {
         return { ok: false, reason: "destination_offer_not_allowed", signed: false };
       }
-      const signed = await signX402PaymentOnly({ capability, profile: dynamicViewOf(profile), approved: args.offer, challenge, now, deadlineMs: args.deadlineMs });
+      const signed = await signX402PaymentOnly({ capability, profile: dynamicViewOf(profile), approved: args.offer, challenge, now, deadlineMs: args.deadlineMs, recordAuthorization: args.recordAuthorization, requireAuthorizationRecord: options.requireAuthorizationRecord });
       if (!signed.ok) {
         return { ok: false, reason: signed.reason, signed: signed.reason === "destination_payload_mismatch" };
       }
@@ -154,6 +156,8 @@ export interface HandoverX402Options {
   readonly now?: () => number;
   /** 設定の運用者アドレス。 */
   readonly operatorAddresses?: readonly string[];
+  /** `true` なら、署名の前の記録が無い発行では署名しない（`docs/refund-design.md` §4.2）。 */
+  readonly requireAuthorizationRecord?: boolean;
 }
 
 /** この口の運用者の集合（設計 §5.4）: `[Router の送信鍵, USDC の専用の受取先（あれば）, 設定の運用者アドレス]`。`undefined` を入れない。 */
@@ -179,5 +183,6 @@ export function createHandoverX402Rail(capability: EvmSigningCapability, options
     ...(options.denyHosts === undefined ? {} : { denyHosts: options.denyHosts }),
     ...(options.unpaidTimeoutMs === undefined ? {} : { unpaidTimeoutMs: options.unpaidTimeoutMs }),
     ...(options.now === undefined ? {} : { now: options.now }),
+    ...(options.requireAuthorizationRecord === true ? { requireAuthorizationRecord: true } : {}),
   });
 }

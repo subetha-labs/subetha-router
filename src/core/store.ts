@@ -6,7 +6,7 @@
 import { pricingMatches, type ExactPriceRecord } from "../shared/exact-pricing.js";
 import type { InboundOffer } from "../ports/inbound.js";
 import { networkFamilyOf } from "../config.js";
-import type { MessageReservation } from "../ports/outbound.js";
+import type { MessageReservation, SentAuthorization } from "../ports/outbound.js";
 import type { DestinationOffer } from "../ports/outbound.js";
 import { createHash } from "node:crypto";
 import { HANDOVER_BUDGET_RESERVED_EVENT } from "./budget.js";
@@ -24,6 +24,8 @@ import {
   type ProxyReservation,
 } from "./intent.js";
 import type { Journal } from "./journal.js";
+import { inboundKeyOf, isPayerShape } from "./inbound-key.js";
+import { authorizationFactOf, EMPTY_FACTS, type AuthorizationFact, type PurchaseFacts } from "./refund.js";
 import { parseIntent } from "../private/intent.js";
 
 type Patch = Readonly<Record<string, unknown>>;
@@ -625,7 +627,7 @@ function reduce(current: Intent, event: string, patch: Patch, at: string): Inten
       return {
         ...base,
         status: "source_settled",
-        source: { ...current.source, txRef: asString(patch["txRef"]), outcome: "settled", ...(typeof eventId === "string" && eventId !== "" ? { eventId } : {}), ...(typeof payer === "string" && /^0x[0-9a-fA-F]{40}$/.test(payer) ? { payer } : {}) },
+        source: { ...current.source, txRef: asString(patch["txRef"]), outcome: "settled", ...(typeof eventId === "string" && eventId !== "" ? { eventId } : {}), ...(isPayerShape(payer) ? { payer } : {}) },
       };
     }
     /*
@@ -854,6 +856,9 @@ export const MESSAGE_RESERVED_EVENT = "destination_message_reserved";
 /** 秘匿購入の発行予約の行（設計 §7.1）。状態を `private_issuance_reserved` に進め、二重一意性の集合に入れる。 */
 export const PRIVATE_RESERVED_EVENT = "private_issuance_reserved";
 /** この口（credential handover）の行（設計 `docs/credential-handover-design.md` §8）。 */
+/** 上流用の署名の記録（`docs/refund-design.md` §4。署名の**前**に書く。状態は変えない）。 */
+export const DESTINATION_AUTHORIZATION_EVENT = "destination_authorization";
+export const HANDOVER_AUTHORIZATION_EVENT = "handover_authorization";
 export const HANDOVER_RESERVED_EVENT = "handover_issuance_reserved";
 export const HANDOVER_ISSUED_EVENT = "handover_issued";
 export const HANDOVER_EXPIRED_EVENT = "handover_credential_expired";
@@ -961,6 +966,10 @@ export class IntentStore {
   readonly #handoverOrders = new Map<string, string | typeof AMBIGUOUS>();
   /** 登録済みの（今または過去の）この口の受取先（設計 §5.3）。 */
   readonly #handoverRecipients = new Map<string, HandoverRecipient>();
+  /** 受信の支払いの鍵 → それを参照する `paymentId`（`docs/refund-design.md` §2。`source_settled` の行から復元・追記で更新）。 */
+  readonly #inboundIndex = new Map<string, Set<string>>();
+  /** 購入ごとの、返金の判定に使う事実（同 §4.3。行から復元・追記で更新）。 */
+  readonly #facts = new Map<string, PurchaseFacts>();
   /** 追記の直列化（同一性検査 → append → 反映を不可分にする）。 */
   #queue: Promise<void> = Promise.resolve();
 
@@ -1059,7 +1068,21 @@ export class IntentStore {
       }
       this.#issuedIntents.add(intentSha256);
       this.#consumedInbound.add(inboundIdentity);
+      this.#patchFacts(paymentId, { privateReserved: true });
       // 状態の遷移は下の reduce で（intent が無ければ集合だけ）。
+    }
+    if (event === DESTINATION_AUTHORIZATION_EVENT || event === HANDOVER_AUTHORIZATION_EVENT) {
+      // 読めない署名の記録は無視しない（忘れると「記録が無い = 署名は作られていない」が偽になる）。起動を止める。
+      const fact = authorizationFactOf(patch, event);
+      if (fact === undefined) throw new Error(`journal: malformed ${event} row`);
+      this.#addAuthorization(paymentId, fact);
+      return;
+    }
+    if (event === "destination_pending") this.#patchFacts(paymentId, { reachedDestination: true });
+    if (event === "dest_failed") {
+      // 断られた送信の `authorization`（`docs/outbound-rejected-unused-check.md` U-1。この変更より前の版も書く）。形の違う値は今までどおり無視する。
+      const fact = authorizationFactOf(patch["authorization"], "dest_failed");
+      if (fact !== undefined) this.#addAuthorization(paymentId, fact);
     }
     if (event === HANDOVER_RECIPIENT_EVENT) {
       // 読めない登録は無視しない（過去の受取先を忘れると、入口をまたがない検査が弱くなる）。起動を止める。
@@ -1085,6 +1108,7 @@ export class IntentStore {
       this.#issuedOrders.add(orderDigest);
       this.#consumedInbound.add(inboundIdentity);
       this.#handoverReserved.add(paymentId);
+      this.#patchFacts(paymentId, { handoverReserved: true });
       // 欄の反映は下の reduce で（intent が無ければ集合だけ）。
     }
     if (event === HANDOVER_ISSUED_EVENT && handoverIssuanceOf(patch) === undefined) {
@@ -1119,7 +1143,97 @@ export class IntentStore {
       const txRef = patch["txRef"];
       if (typeof txRef === "string" && txRef !== "") this.#settledSourceTxRefs.add(txRef);
       if (this.#handoverCreatedAt.has(paymentId)) this.#handoverSettled.add(paymentId);
+      // 返金の照合の鍵は、記録した network と txRef から store が導く（渡された鍵は使わない）。版の印は最初の `source_settled` の行のものだけ。
+      const facts = this.#facts.get(paymentId);
+      if (facts === undefined || facts.inboundKey === undefined) {
+        const inboundKey = inboundKeyOf(current.source.network, txRef);
+        this.#patchFacts(paymentId, { ...(facts === undefined ? { rv: patch["rv"] === 1 } : {}), ...(inboundKey === undefined ? {} : { inboundKey }) });
+        if (inboundKey !== undefined) this.#indexInbound(inboundKey, paymentId);
+      }
     }
+  }
+
+  #patchFacts(paymentId: string, patch: Partial<PurchaseFacts>): void {
+    this.#facts.set(paymentId, Object.freeze({ ...(this.#facts.get(paymentId) ?? EMPTY_FACTS), ...patch }));
+  }
+
+  /** 署名の記録を足す（同じ nonce は 1 つ。最初の行が勝つ）。 */
+  #addAuthorization(paymentId: string, fact: AuthorizationFact): void {
+    const existing = this.factsOf(paymentId).authorizations;
+    if (existing.some((entry) => entry.nonce === fact.nonce && entry.from.toLowerCase() === fact.from.toLowerCase())) return;
+    this.#patchFacts(paymentId, { authorizations: Object.freeze([...existing, fact]) });
+  }
+
+  /**
+   * 静的・動的な購入の、上流用の署名の記録（`docs/refund-design.md` §4.2）。**署名の前に**呼ぶ: 同じ `#queue` の中で、状態の検査 → journal への追記（fsync）→ 事実の更新。
+   * 対象が `destination_pending` でない・値の形が違う・journal に書けない時は `unavailable`（呼び出した rail は署名しない）。署名そのものは受け取らない。
+   */
+  recordDestinationAuthorization(paymentId: string, sent: SentAuthorization, attempt: number): Promise<"recorded" | "unavailable"> {
+    return this.#locked(async () => {
+      const intent = this.#intents.get(paymentId);
+      const fact = authorizationFactOf(sent, DESTINATION_AUTHORIZATION_EVENT);
+      // 今の試行の記録だけを受ける（前の試行の遅れた callback で、別の試行の行を書かない）。
+      if (intent === undefined || intent.status !== "destination_pending" || fact === undefined || intent.destination.attempt !== attempt) return "unavailable";
+      try {
+        await this.#appendLocked(paymentId, DESTINATION_AUTHORIZATION_EVENT, { network: fact.network, asset: fact.asset, from: fact.from, nonce: fact.nonce, validBefore: fact.validBefore, attempt });
+      } catch {
+        return "unavailable";
+      }
+      return "recorded";
+    });
+  }
+
+  /**
+   * 署名を返す形の発行の、上流用の署名の記録（同 §4.2）。発行の予約の行があり、発行の記録がまだ無い `source_settled` の注文にだけ書ける。
+   */
+  recordHandoverAuthorization(paymentId: string, sent: SentAuthorization): Promise<"recorded" | "unavailable"> {
+    return this.#locked(async () => {
+      const intent = this.#intents.get(paymentId);
+      const fact = authorizationFactOf(sent, HANDOVER_AUTHORIZATION_EVENT);
+      if (intent === undefined || intent.status !== "source_settled" || intent.handover?.reservation === undefined || intent.handover.issuance !== undefined || fact === undefined) return "unavailable";
+      try {
+        await this.#appendLocked(paymentId, HANDOVER_AUTHORIZATION_EVENT, { network: fact.network, asset: fact.asset, from: fact.from, nonce: fact.nonce, validBefore: fact.validBefore });
+      } catch {
+        return "unavailable";
+      }
+      return "recorded";
+    });
+  }
+
+  #indexInbound(inboundKey: string, paymentId: string): void {
+    const members = this.#inboundIndex.get(inboundKey);
+    if (members === undefined) this.#inboundIndex.set(inboundKey, new Set([paymentId]));
+    else members.add(paymentId);
+  }
+
+  /**
+   * 実行中の購入の計数（`docs/refund-design.md` §6.2 の 7。メモリ上だけ）。credential を受け取った処理は、最初の検査の前から関数の終わりまでここに入る。
+   * 動的な購入は昇格の前（journal に行が無いうち）に verify を走らせ、署名を返す形は `created` のまま上流を読みに行くので、journal の状態だけでは見えない。
+   * 返金の予定は、この数が 0 の時だけ書ける。受取先ごとではなく全体で数える（設計より厳しい側）。返す関数は 1 回だけ効く。
+   */
+  beginPurchase(): () => void {
+    this.#activePurchases += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.#activePurchases -= 1;
+    };
+  }
+
+  get activePurchases(): number {
+    return this.#activePurchases;
+  }
+  #activePurchases = 0;
+
+  /** 返金の判定に使う事実（読取だけ。行の無い購入は空の事実 = 何も言えない）。 */
+  factsOf(paymentId: string): PurchaseFacts {
+    return this.#facts.get(paymentId) ?? EMPTY_FACTS;
+  }
+
+  /** その受信の支払いを参照する `paymentId`（読取だけの写し）。 */
+  paymentsOfInbound(inboundKey: string): readonly string[] {
+    return [...(this.#inboundIndex.get(inboundKey) ?? [])];
   }
 
   /**

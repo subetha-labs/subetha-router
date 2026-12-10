@@ -41,6 +41,8 @@ import { createPrivateCore, type AttestOutcome, type FactsOutcome, type Handover
 import type { PrivateOutboundRail } from "../ports/private-outbound.js";
 import type { VerifierRunner } from "../private/verifier.js";
 import { IntentCollisionError, IntentStore, type HandoverRecipient } from "./store.js";
+import { refundSettlePatch } from "./inbound-key.js";
+import type { PurchaseFacts } from "./refund.js";
 
 export interface QuoteRequest {
   readonly principalId: string;
@@ -326,7 +328,19 @@ export interface RouterCoreOptions {
 
 export type CoreStopPoint = "before_source_settle" | "after_source_settled" | "after_source_released" | "after_terminal" | "after_credential_bound";
 
+/**
+ * 返金の運用の口（`docs/refund-design.md` §6・§7）。**運用者だけが届く listener と道具のための入口**で、公開の HTTP・MCP からは呼ばない。
+ * 持ち主の照合をしない（運用者は全ての購入を見る）ので、買い手の要求の経路に配線しない。
+ */
+export interface RefundAccess {
+  /** 実行中の購入の数（journal に行の無い間も数える）。 */
+  activePurchases(): number;
+  /** 購入ごとの、返金の判定に使う事実。 */
+  factsOf(paymentId: string): PurchaseFacts;
+}
+
 export interface RouterCore {
+  readonly refunds: RefundAccess;
   quote(request: QuoteRequest): Promise<QuoteOutcome>;
   purchase(request: PurchaseRequest): Promise<PurchaseOutcome>;
   status(paymentId: string, principalId: string, ownerKey?: string): Projection | undefined;
@@ -1405,7 +1419,7 @@ export async function createRouterCore(options: RouterCoreOptions): Promise<Rout
     const txRef = isRecord(settled) ? settled["txRef"] : undefined;
     if (outcome === "settled" && typeof txRef === "string" && txRef !== "") {
       try {
-        await store.append(intent.paymentId, "source_settled", { txRef });
+        await store.append(intent.paymentId, "source_settled", { txRef, ...refundSettlePatch(settled) });
       } catch {
         /**
          * 受信は chain 上で settle 済みだが記録できなかった（journal はその後使えない）。別の行を書こうとせず `unknown` を返し、送信は始めない
@@ -1537,6 +1551,8 @@ export async function createRouterCore(options: RouterCoreOptions): Promise<Rout
         // 承認の期限（送信の設計 §2.4、FR-36）と、署名する message の hash の予約（§2.5、FR-37）。
         deadlineMs: intent.approvalDeadlineMs,
         reserveMessage: (messageHash) => store.reserveMessage(paymentId, messageHash),
+        // 上流用の署名の記録（`docs/refund-design.md` §4）: x402（EVM）の rail は署名器へ渡す直前にこれを呼び、書けなければ署名しない。
+        recordAuthorization: (sent) => store.recordDestinationAuthorization(paymentId, sent, attempt),
         ...(intent.upstream === undefined ? {} : { target: upstreamTargetOf(intent.upstream) }),
         // 動的 MPP 送信: quote が決めた署名時の上限（cap）。adapter は無ければ送らない。
         ...(intent.dynamic?.pricing.maxFee === undefined ? {} : { maxFee: intent.dynamic.pricing.maxFee }),
@@ -1765,6 +1781,10 @@ export async function createRouterCore(options: RouterCoreOptions): Promise<Rout
   }
 
   return {
+    refunds: {
+      activePurchases: () => store.activePurchases,
+      factsOf: (paymentId) => store.factsOf(paymentId),
+    },
     quote(request: QuoteRequest): Promise<QuoteOutcome> {
       // キューに入る前に入力を切り離す（await 中の呼び出し側の変更を持ち込まない）。
       const input = snapshotInput(request);
@@ -1772,7 +1792,9 @@ export async function createRouterCore(options: RouterCoreOptions): Promise<Rout
     },
     purchase(request: PurchaseRequest): Promise<PurchaseOutcome> {
       const input = snapshotInput(request);
-      return withKey(`purchase\u0000${input.quoteId}`, () => purchaseDispatch(input));
+      // 実行中の購入の計数（`docs/refund-design.md` §6.2 の 7）: credential を受け取った処理の最初から終わりまで。journal に行の無い間も数える。
+      const done = store.beginPurchase();
+      return withKey(`purchase\u0000${input.quoteId}`, () => purchaseDispatch(input)).finally(done);
     },
     status(paymentId: string, principalId: string, ownerKey?: string): Projection | undefined {
       const intent = readable(store.byPaymentId(paymentId) ?? dynamicCore?.ledgerIntentByPaymentId(paymentId), principalId, ownerKey);
@@ -1821,7 +1843,8 @@ export async function createRouterCore(options: RouterCoreOptions): Promise<Rout
       // どの quote かを決めるだけ（判断は鍵の中で読み直してから。設計 §4.2）。曖昧な `payTo`（null）・知らない `payTo` は存在しないのと同じ。
       const quoteId = standardByPayTo.get(lowerHex(input.presented.authorization.to));
       if (typeof quoteId !== "string") return Promise.resolve({ kind: "not_found" });
-      return withKey(`purchase\u0000${quoteId}`, () => purchaseStandardLocked(quoteId, input));
+      const done = store.beginPurchase();
+      return withKey(`purchase\u0000${quoteId}`, () => purchaseStandardLocked(quoteId, input)).finally(done);
     },
     async privateQuote(request): Promise<PrivateQuoteOutcome> {
       if (privateCore === undefined) return { ok: false, code: "private_disabled" };
