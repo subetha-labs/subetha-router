@@ -1,0 +1,114 @@
+# 上流に払っていない購入を手作業で返金する — タスク v2
+
+入力: 要件 `docs/refund-requirements.md` v3（R）、設計 `docs/refund-design.md` v3（D）。
+オーナーの承認（2026-12-11「タスク化に進む」）: タスク分解まで。**実装は、このタスク書をオーナーが確認してから始める。**
+含まない（別の承認）: testnet の実購入、push、PR、hosted への配備、mainnet の操作、返金の送金。
+
+各タスクは「実装 → その試験 → sabotage（対応する試験が落ちることを確かめて戻す）」で閉じる。順に行い、前のタスクの試験が通ってから次へ進む。
+タスクごとに `npm run types` と、そのタスクの試験 + 隣の既存の試験を走らせる。commit はタスクごと（レビュー済みの差分）。実装の独立レビュー（Codex、`gpt-6-astra`）は T-6b の後と T-11 で行う。
+書き手は 1 人で、タスクは表の順に 1 つずつ進める（`AGENTS.md` の「one writer」。受信と送信の adapter は wire の試験を共有するので、同時には進めない）。
+**完了は 2 段**: T-11 までが「ローカルの実装の完了」。R §7 の受け入れのうち testnet の実購入が要る項は T-12 で、オーナーの許可のあとに行う。fixture で代えない。
+
+| # | 内容 | 触るファイル | 完了の条件 |
+|---|---|---|---|
+| T-0 | 基準の記録: `npm ci`（`package.json` と lockfile は変えない）、`npm run types` と `npm test` の今の結果（既知の flake を含む）。`signTypedData` を呼ぶ箇所と、`source_settled`・`destination_pending` を書く箇所の一覧。返金の文言を持つファイル（Router と `packages/payer` の表示・schema）と、それを確かめている試験の一覧（T-10 の入力）。`mppx` が Tempo の検証済みの送り主を返すかの確認（D §3.1） | なし（記録は `.claude_workflow/local/refund/`） | 基準の数字、2 つの一覧、`mppx` の答えがある |
+| T-1 | store（読む側）: `inboundKeyOf`（D §2）、索引 `inboundKey → paymentId`（`source_settled` の行から。intent の無い `paymentId` の行も早い return の前で扱う土台）、reducer が `payer` の Solana の形、`eventId`、`rv` を受ける | `src/core/store.ts`、`src/core/intent.ts`、新規 `src/core/inbound-key.ts`、`tests/unit/refund-inbound-key.test.ts` | EVM の大文字の hash が同じ鍵。形の違う値・表に無い network は鍵なし。古い journal の fixture がそのまま読める。sabotage: 小文字化を外す |
+| T-2 | core（書く側）: `source_settled` に `payer`・`eventId`・`rv: 1`（静的 `orchestrator.ts`、動的 `dynamic.ts`、署名を返す形）。`SettleResult.settled` に `payer?`（port だけ。adapter は T-4）。**実行中の計数**（D §6.2 の 7: 受取先ごと、credential を受け取った処理の最初から関数の終わりまで。静的・動的・署名を返す形・秘匿購入） | `src/ports/inbound.ts`、`src/core/orchestrator.ts`、`src/core/dynamic.ts`、`src/core/handover.ts`、`src/core/private.ts`、新規 `src/core/activity.ts`、試験 | 3 つの経路の行に `rv` が入る。偽の rail が返した `payer` が行に入り、形の違う値は落ちる。計数が、昇格の前の動的な verify の最中と `created` のままの発行の最中に 1、例外で終わっても 0 に戻る。既存の journal の期待値は増えた欄だけを直す |
+| T-3 | 送信: 署名の前の記録（D §4）。`signTypedData` の呼び出しを 1 つの関数にまとめ、その直前で `recordAuthorization`。option `authorizationRecord`（既定 `required`、callback が無ければ署名しない）。行 `destination_authorization`（`attempt` つき）と `handover_authorization`。秘匿購入の発行は `off`。起動の合成が静的・動的・署名を返す形に callback を渡す | `src/ports/outbound.ts`、`src/ports/private-outbound.ts`（`IssueCredentialArgs`）、`src/adapters/outbound/x402.ts`、`x402-dynamic.ts`、`x402-issue.ts`、`private-x402.ts`、`src/core/orchestrator.ts`、`src/core/handover.ts`、`src/core/store.ts`、`src/main.ts`、試験 | 記録の前に署名器が呼ばれない。記録の失敗で署名しない（`destination_authorization_unrecorded`／`handover_issue_failed`）。payload の不一致・期限・保管の失敗でも行が残る。署名を行に書いていない。秘匿購入の既存の試験が無変更で通る。sabotage: 記録と署名の順を入れ替える |
+| T-4 | 受信 adapter の `payer`（D §3.1）: x402（EVM）、MPP（Solana）、x402（Solana。ATA に一致する時だけ）、MPP（Tempo。T-0 の答えに従い、`mppx` の値か receipt の読み取り 1 回・上限 3 秒） | `src/adapters/inbound/x402.ts`、`mpp-solana.ts`、`x402-svm.ts`、`mpp.ts`、それぞれの試験 | rail ごとに、検証できた時だけ値が返る。x402 Solana の ATA 不一致、Tempo の `Transfer` が 0 個・2 個・timeout で欄なし。どの失敗でも settle の結果が変わらない。sabotage: ATA の照合を外す |
+| T-5 | 申告の行（D §5）: `recordInboundClaim`、行 `inbound_claim`、欄の上限、同じ鍵の重複、journal の時刻から数える量の上限（1 分 10 行、24 時間 1,000 行）、`claim:<inboundKey>` の索引。HTTP と MCP の入口で、MPP の credential を断る前に呼ぶ | `src/core/store.ts`、`src/http/app.ts`（と購入の core の関数）、`src/adapters/inbound/mpp.ts`・`mpp-solana.ts`（参照を読む関数）、試験 | 参照を読めた拒否で 1 行、同じ取引の 2 回目は 0 行。上限を超えると書かず、運用者向けの記録に 1 行残り、再起動しても数が戻らない。応答・状態・予算が変わらない。読めない封筒は書かない |
+| T-6a | 返金の条件の判定（D §6.2 の 9 条件と §6.2b）を純粋な関数として: 入力は「その鍵を参照する購入の行」「`evidence`」「`policy`」「今と過去の受取先の集合」「実行中の計数」。どれも引数で受け取り、設定の配線（T-8）を待たない | 新規 `src/core/refund.ts`、`tests/unit/refund-eligibility.test.ts` | 9 条件と §6.2b の条件を 1 つずつ外して拒否（D §11 の列挙どおり）。読めない形の兄弟で拒否。sabotage: 条件 3、条件 9 の「すべての nonce」、Solana・MPP の送信の確認 |
+| T-6b | store（返金）: 行 `refund_planned`・`refund_signed`・`refund_sent`・`refund_cancelled`、`planRefund`（T-6a の判定を同じ queue の中で呼び、T-2 の計数を読む）、`markRefundSigned`・`recordRefundSent`・`cancelRefund`、`#refundHolds`、起動時の厳しい検査 | `src/core/store.ts`、`tests/unit/refund-store.test.ts` | 同じ鍵に 2 つ目の予定が書けない。`cancel` の 2 つの道。replay で保留と索引が戻る。壊れた `refund_*` の行で起動が止まる。返金の行を書いても予算の数字が変わらない。計数が 0 でない間は拒否 |
+| T-7 | core（保留、D §6.3）: `deliver` の最初、`destination_pending` の追記、`#reserveHandoverLocked`、`#reservePrivateLocked`。理由 `refund_hold` | `src/core/orchestrator.ts`、`src/core/store.ts`、`src/core/handover.ts`、`src/core/private.ts`、`tests/unit/refund-hold.test.ts` | 4 つの点で止まり、外への呼び出しが 0 回。`deliver` の検査のあとに予定が書かれた場合も `destination_pending` で止まる。再起動の回復が保留を破らない。sabotage: 4 つの検査を 1 つずつ外す |
+| T-8 | 設定と運用者の口（D §7.1・§9）: `router.refunds { policy, contact }`、`http.refundOperatorPort`、env `ROUTER_REFUND_OPERATOR_TOKEN`、loopback の listener、5 つの経路（`candidates` の区分は、ここで `src/core/refund.ts` に置く関数が出し、T-9 の `list` が同じ関数を使う）、本文 16 KiB、`policy` が `manual` でなければ立てない | `src/config.ts`、新規 `src/http/refund-operator.ts`、`src/main.ts`、試験 | 無指定の config golden が byte 単位で不変。token なし・32 バイト未満の token・`policy: none` で listener が無い。応答と記録に credential・`ownerKey`・token が出ない。公開の listener に `/operator/` が無い。token の誤りで 401、定数時間の比較。`manual` で `contact` が無ければ起動しない |
+| T-9 | 道具（D §7.2・§8）: `npm run refunds`（`list` は journal を読むだけ、`plan`・`signed`・`sent`・`cancel` は運用者の口へ）、区分の表、7 日を過ぎた R の印。`npm run outbound:unused` が `destination_authorization`・`handover_authorization` を読む | 新規 `tools/refunds.ts`、`tools/outbound-unused.ts`、`package.json`（script の行だけ）、`tests/unit/refund-list.test.ts` | D §8 の表の全行に fixture。既定が U（知らない形は R にならない）。古い journal がすべて U か範囲外。改行で終わらない最後の行を無視。`list` が排他を取らず、Router の動作中に読める。道具が鍵を読まず、RPC を呼ばない（import と通信の試験） |
+| T-10 | 射影と文書（D §9、R FR-R8・FR-R9）: `status` の `refund` 欄、案内文の切り替え（`policy`）、`docs/credential-handover-requirements.md` の FR-H11・FR-H17、`docs/requirements.md` の FR-13・D-01、`docs/dynamic-upstream-requirements.md` §7、`docs/DEPLOY.md` の運用の節（手順、7 日・90 日、古い版へ戻さない、port を外へ出さない） | `src/http/projection.ts`、案内文を持つファイル（`src/mcp/tools.ts`、`src/mcp/server.ts`、`src/shared/payment-reasons.ts`、`src/core/handover.ts`、`src/core/private.ts`、`packages/payer/src/protocol/summary.ts`、`packages/payer/src/ui/render.ts`、`packages/payer/src/shim/server.ts`。T-0 で一覧を確定）、上の文書、それぞれの試験 | `policy: none` の応答と案内文が今と同じ。`manual` で `refund` の状態が出て、`to`・`evidence` が出ない。`manual` の配備で、無条件の「何も返金しない」の文（日本語・英語の両方。T-0 の一覧の 1 つずつ）が条件つきの文に置き換わっている。どちらの `policy` でも「上流が受け取ったあとにデータが返らなくても返金しない」の警告が残っている（肯定の試験）。連絡先の値は仮置きにせず、設定から読む |
+| T-11 | 全体（ローカルの実装の完了）: wire の試験（D §11: 上流が断る → U → 未使用 → `plan` → `sent`。2 つ目の発行が進行中は拒否、予定のあとは `refund_hold`）、全試験を T-0 の基準と比べる、Codex の実装レビュー、指摘の反映、本書の実施の記録 | `tests/wire/refund-flow.test.ts`、本書 | R §7 の受け入れのうち、ローカルで示せる各項に、通った試験の名前が対応する。実購入が要る項は「T-12 待ち」と書く。実装レビューが APPROVE |
+| T-12 | 実購入の受け入れ（**オーナーの許可のあとだけ**。範囲・額・チェーンを先に書いて確認をもらう）: testnet で x402（EVM）と MPP（Solana）の購入を行い `payer` が入ること、x402（Solana）と MPP（Tempo）がどちらになるか、上流が断った購入が一覧に出ること | なし（記録は本書と `.claude_workflow/local/refund/`） | R §7 の残りの項に実際の記録が対応する。返金の送金そのものはオーナーが行う |
+
+## 要件との対応
+
+| 要件 | タスク |
+|---|---|
+| FR-R1（返金先） | T-1、T-2、T-4 |
+| FR-R2（署名の記録） | T-3 |
+| FR-R3（古い行） | T-1（`rv`）、T-6a（条件 6）、T-9 |
+| FR-R4（MPP の申告） | T-5 |
+| FR-R5（U の振り分け） | T-9（`outbound:unused`）、T-10（手順） |
+| FR-R6（一覧） | T-9 |
+| FR-R7（返金の記録） | T-6a、T-6b、T-8 |
+| FR-R7b（実行を止める） | T-2（計数）、T-6b、T-7 |
+| FR-R8（申告の経路）・FR-R9（文の書き換え） | T-10 |
+| SR-R1〜R6 | T-3（署名を行に書かない）、T-6a（宛先・1 回・全額）、T-6b（予算を戻さない）、T-8（口の隔離、credential・`ownerKey` を出さない）、T-9（道具が鍵と RPC を使わない）、T-10（射影に `to`・`evidence` を出さない） |
+| R §7 の受け入れ | ローカルの分は T-11、実購入の分は T-12 |
+
+## やらないこと
+
+testnet の実購入（T-12 として分け、許可を待つ）、hosted への配備、mainnet の操作、返金の送金と鍵の操作（オーナーが行う）、D §12 の全項（自動の返金、zUSDC と秘匿購入の返金、Solana・MPP の上流の署名の記録、申告の検証、一部の返金、止めたままの書き込み、口の公開）。
+
+## オーナーに戻す点
+
+- 返金用の連絡先（R Q5）: T-10 までに値が要る。無ければ、設定の欄だけ作り、文書には「配備の時に設定する」と書く。
+- T-0 で `mppx` が送り主を返さないと分かった場合: 購入ごとに RPC を 1 回足す（D §3.1）。足したくなければ、Tempo は「返金先の記録なし」のまま申告で受ける。どちらにするかを戻す。
+
+## 実施の記録
+
+基準（T-0、`origin/main` `5d6a70e`）: `npm run types` は通る。`npm test` は 4909 通過・4 失敗・57 skip。失敗は環境に依るもので、この変更の前からある（`tests/wire/guarded-transport.test.ts` の T-A5・T-A6・T-A8、`tests/wire/multirail-compose.test.ts` の 1 件。後者は通る回もある）。
+
+| タスク | 状態 | 確かめたこと |
+|---|---|---|
+| T-0 | 済 | 基準の記録。署名の呼び出しは `x402.ts` の静的の署名者と `x402-dynamic.ts` の `createRebuildingSigner` の 2 か所。`mppx` は検証した Tempo の送り主を返さない |
+| T-1〜T-3 | 済（`54f9711`） | 新しい試験 26 件。sabotage: 鍵の小文字化を外す、記録を待たずに署名する。全試験は基準と同じ失敗だけ |
+| T-4 | 済 | x402（EVM）・MPP Solana・x402 Solana（送金元が authority の ATA の時だけ）で `payer` を返す。sabotage: ATA の照合を外す |
+| T-5 | 済 | 試験 15 件。sabotage: settle 済みの支払いとの照合を外す。全試験は基準と同じ失敗だけ（3 件） |
+| T-6a | 済 | 試験 41 件。sabotage: 条件 3、「すべての nonce」、Solana・MPP の送信の確認 |
+| T-6b | 済（T-4〜T-6b は `b2ab7b9`） | 試験 14 件 |
+| T-7 | 済 | 保留の 4 か所（`deliver` の最初、`destination_pending` の追記、署名を返す形の発行の予約、秘匿購入の発行の予約）。理由は `refund_hold`。sabotage: store の検査を外す（4 件が落ちる）、`deliver` の検査も外す（core の試験が落ちる）。試験は `refund-hold` の 1 ファイルではなく、既存の 5 ファイルに足した |
+| T-8 | 済 | `router.refunds`、env `ROUTER_REFUND_OPERATOR_PORT`・`ROUTER_REFUND_OPERATOR_TOKEN`、`src/http/refund-operator.ts`（loopback だけ、5 経路、16 KiB）。公開の listener に `/operator/` が無い試験 |
+| T-9 | 済 | 区分（`classifyRefundCandidate`）、`npm run refunds`、`npm run outbound:unused -- --all`。区分の表の全行に試験。試験が「知らない種類が R に落ちる」を見つけ、既定を U に直した |
+| T-10 | 一部 | 済: `status` の `refund` 欄、一覧（`GET /v1/routes`）の `refunds`（`manual` だけ）、署名を返す形の開示の差し替え（USDC の注文、`manual` だけ）、既存の要件 4 文書・`README.md`・`CLAUDE.md` の例外、`docs/DEPLOY.md` §6b。**していない**: 見積もりごとの動的な `disclosures`・`src/mcp/tools.ts`・`@subetha/payer` の文（下の 13） |
+| T-11 | 済（ローカル） | `tests/wire/refund-flow.test.ts`（合成レール + 実際の運用者の口 + 道具）。全試験: 基準と同じ 4 件の失敗だけ（下） |
+| T-12 | 未着手 | testnet の実購入。オーナーの許可のあと |
+
+設計の文面と違えた点（どれも厳しい側、または文面の誤りの訂正）:
+
+1. 実行中の購入の計数は、受取先ごとではなく全体で 1 つ（store の `beginPurchase`）。別の受取先の購入が動いている間も予定を書けない。
+2. 「署名の前の記録が必須」は、部品の既定ではなく本番の組み立て（`src/main.ts`）で指定する。部品だけを使う既存の試験が callback なしで動くため。core は常に callback を渡す。
+3. network の種類は、設定の表ではなく CAIP-2 の形で決める（表から外した network の古い行も同じ鍵に読める）。
+4. 静的・動的の `source_settled` の行に `eventId` は足していない（今までどおり）。
+5. `rv` と署名の記録は `Intent` ではなく store の別の表（`PurchaseFacts`）に持つ（公開の射影に出さない）。`destination_pending` の行に印は足していない。
+6. 申告の行の `network` の上限は 32 字ではなく 64 字。Solana の CAIP-2 は 39 字あり、32 字では Solana の申告が 1 行も書けない（設計 §5 の誤り）。
+7. 申告を書くのは、買い手が自分で送出した形（Tempo の `hash` 型、Solana の `signature` 型）だけ。`network`・`asset`・`payTo` は credential の封筒の値（買い手の申告）。購入の結果が決まった後、その取引が settle 済みとして記録されていなければ書く。
+8. 判定の関数は `src/core/refund.ts` ではなく `src/core/refund-eligibility.ts` に置いた。
+9. `evidence.outbound` は購入を名指しした確認の並び（`paymentId` ごと）。`unused_after_expiry` は確認のブロックの時刻（`validBefore` 以上）が要る。`refund_sent` は `refund_signed` の後にだけ書ける。
+10. MPP Tempo の受信は返金先を記録しない（`mppx` が返さない）。「オーナーに戻す点」の 2 つ目。
+11. `evidence.unused` の 1 件は nonce だけでなく、network・asset・from・nonce の 4 つで署名を指す。同じ 4 つで期限の違う記録があれば、遅い方の期限を使う（store と道具の両方）。
+12. 申告の行の量の上限は、呼び出し側の時計ではなく、store の queue の中の壁時計で数える。
+13. 運用者の口の port は設定ファイルではなく env `ROUTER_REFUND_OPERATOR_PORT`（証人向けの facts の listener と同じ作り）。token は設定に写さず、`src/main.ts` が env から直接読む。
+14. 道具の `list` は「store を開かない」ではなく、store の読むだけの写し（`IntentStore.replayReadOnly`）を使う。journal のファイルは開かず、排他も取らず、追記は全て失敗する。中断した購入を `unknown` に確定しないので、一覧では進行中に出る。連番（1 から、欠け・重複なし）は Router の読み込みと同じに検査する。`--config` が無いと静的な購入の受信レールを引けず、U（`source_rail_unknown`）になる。
+15. 一覧は、settle の行が無いまま `unknown` で終わった購入（受信の settle の結果が不明）も U として出す（要件 §3.2・FR-R5）。
+16. 見積もりごとの動的な `disclosures`・`src/mcp/tools.ts`・`@subetha/payer` の文は変えていない。`@subetha/payer` は `disclosures` を `strict()` の schema で検査しており、欄を足すと testnet の payer が壊れる。payer は testnet 専用。`manual` の配備の方針は一覧の `refunds` に出す。**mainnet の配備の前に、payer と MCP の文をどうするかを決める必要がある。**
+17. 署名を返す形の status（`handover` の view）には `refund` の欄を出していない（静的・動的の `status` だけ）。
+18. 通しの試験（T-11）は合成レール。実物の x402 クライアントでの確認は T-12。
+19. 購入の入口は、計数を戻す処理を鍵つきの実行の中に入れ、今までと同じ Promise を返す（`.then`・`.finally` で作り直した版は、結果を待たない呼び出し側で未処理の失敗になり、`tests/wire/multirail-integration.test.ts` に基準に無いエラーが出ていた。T-5 の時点から出ていたのを T-11 の全試験で見つけて直した）。
+
+全試験（T-11 の後、ほかに何も走らせない状態で）: `npm run types` は通る。`npm test` は 5071 通過・4 失敗・57 skip。失敗は基準と同じ 4 件（`tests/wire/guarded-transport.test.ts` の T-A5・T-A6・T-A8、`tests/wire/multirail-compose.test.ts` の 1 件。環境に依る）。未処理のエラーは 0。Codex のレビューを同時に走らせた回は、時間の上限を見る試験が追加で落ちた（`diagnostics-sink` の p99、`mcp-ingress` の 408、`sign-diagnostics-entry` の「送出の後に応答が止まる」。どれもこの変更が触っていないファイルで、単独の回では通る。基準の版で同じ負荷をかけた確認はしていない）。
+
+実装の独立レビュー（`gpt-6-astra`、Codex CLI、read-only。生の出力は `.claude_workflow/local/refund/impl-review-*`）:
+
+| # | 範囲 | 結果 |
+|---|---|---|
+| I-1 | T-1〜T-3 | **APPROVE**（推奨 2 点を反映） |
+| I-2 | T-4〜T-6b | **CHANGES_REQUIRED**（必須 3 点: 未使用の確認が nonce だけで照合、申告の上限が呼び出し側の時計、再生が拒む行を書きうる）。反映 |
+| I-3 | 同（読み直し） | **CHANGES_REQUIRED**（必須 1 点: 署名の記録の重複の判定が 2 欄だけ）。反映 |
+| I-4 | 同（読み直し） | **APPROVE** |
+| I-5 | T-7〜T-11 | **CHANGES_REQUIRED**（必須 4 点: `--all` が壊れた行を飛ばす、重複で期限の遅い方を落とす、`list` が連番を見ない、settle の結果が不明の購入が一覧に出ない。推奨 1 点: 保留の試験が再起動していない）。反映 |
+| I-6 | 同（読み直し） | **CHANGES_REQUIRED**（必須 1 点: `--all` が `patch` の形の壊れた行をまだ飛ばす。ほかの 4 点は解決）。反映 |
+| I-7 | 同（残り 1 点の読み直し） | **APPROVE**（指摘なし） |
+
+## 独立レビューの記録
+
+| # | 日付 | reviewer | 結果 |
+|---|---|---|---|
+| K-1 | 2026-12-11 | `gpt-6-astra`（Codex CLI、read-only。v1） | **CHANGES_REQUIRED**（必須 3 点: 実購入の受け入れが割り当てられていない、T-3 と T-4 の同時進行は「書き手は 1 人」に反する、「返金しない」の grep は残すべき警告と矛盾する。推奨 3 点: 依存の境界、ファイルの割り当て、SR の完了条件）。**v2 で反映** |
+| K-2 | 2026-12-11 | `gpt-6-astra`（v2 の読み直し） | **APPROVE**（妨げにならない指摘 2 点: T-10 の payer の schema と試験の名前、T-0 に文言の一覧。後者は反映、前者は T-0 の一覧で確定する） |

@@ -132,6 +132,8 @@ function fakeRouterCore(calls: string[], status?: Projection): RouterCore {
     return value;
   };
   return {
+    // 返金の運用の口はこの試験では使わない。
+    refunds: {} as never,
     quote: async () => seen("quote", { ok: false, code: "quote_failed" }),
     purchase: async () => seen("purchase", { status: "rejected", code: "unknown_quote" }),
     status: () => seen("status", status),

@@ -22,7 +22,8 @@ import { DYNAMIC_RESPONSE_LIMITS, readJsonObjectBody } from "../../net/bounded-b
 import { discardBody, type GuardedTransport } from "../../net/guarded-fetch.js";
 import { parseUpstreamUrl } from "../../net/upstream-url.js";
 import { base58ByteLength, EVM_RECEIPT_FORM, receiptClassOfHeader, type ReceiptClassResult, type ReceiptForm } from "../../shared/x402-receipt.js";
-import type { DestinationOffer, EvmSigningCapability, PayRequest, PayResult, UpstreamTarget } from "../../ports/outbound.js";
+import type { DestinationOffer, EvmSigningCapability, PayRequest, PayResult, RecordAuthorization, SentAuthorization, UpstreamTarget } from "../../ports/outbound.js";
+import { AUTHORIZATION_UNRECORDED_REASON } from "../../ports/outbound.js";
 import type { DiagnosticsSink } from "../../shared/diagnostics.js";
 import { diagStart, evmCidInputOf, outboundDiagnosticsEnabled, recordChallengeFailure, recordPaid, recordPayTransportFailure, recordSignNotSent, type PayDiagnostics } from "./outbound-diagnostics.js";
 
@@ -168,6 +169,8 @@ async function paidOutcomeDecisionOf(response: Response, receipt: Receipt, deps:
 
 
 export interface X402DynamicOptions {
+  /** `true` なら、署名の前の記録（`PayRequest.recordAuthorization`）が無い要求では署名しない（`docs/refund-design.md` §4.2。本番の合成が立てる）。 */
+  readonly requireAuthorizationRecord?: boolean;
   /**
    * 運用者の集合（送信の設計 §2.3、FR-38）: 受信の受取先・送信の署名者・それらの ATA。ここへ払う offer は候補にしない。
    * EVM は小文字化して比較する。無ければ「この能力の署名者と、プロファイルの受信の受取先」だけ（従来）。
@@ -351,6 +354,27 @@ export class SigningRefusedError extends Error {
   }
 }
 
+/**
+ * 署名の前の記録（`docs/refund-design.md` §4.1）。`recorded` 以外・例外・（必須なのに）callback なしは、署名の拒否として投げる。
+ * 呼び出し側は**この関数が返ってから**元の署名器を呼ぶ。
+ */
+export async function recordBeforeSigning(
+  args: { readonly recordAuthorization?: RecordAuthorization | undefined; readonly requireAuthorizationRecord?: boolean | undefined },
+  sent: SentAuthorization,
+): Promise<void> {
+  if (args.recordAuthorization === undefined) {
+    if (args.requireAuthorizationRecord === true) throw new SigningRefusedError(AUTHORIZATION_UNRECORDED_REASON);
+    return;
+  }
+  let recorded: unknown;
+  try {
+    recorded = await args.recordAuthorization(sent);
+  } catch {
+    throw new SigningRefusedError(AUTHORIZATION_UNRECORDED_REASON);
+  }
+  if (recorded !== "recorded") throw new SigningRefusedError(AUTHORIZATION_UNRECORDED_REASON);
+}
+
 export interface RebuildingSigner {
   /** SDK に渡す署名者。持つのは `address` と `signTypedData` だけ。 */
   readonly signer: ClientEvmSigner;
@@ -373,6 +397,10 @@ export function createRebuildingSigner(args: {
   readonly now: () => number;
   /** 承認の絶対期限（FR-36）。**実際の署名の委譲の直前**に見る。無ければ期限なし（試験用）。 */
   readonly deadlineMs?: number;
+  /** 署名の前の記録（`docs/refund-design.md` §4.1）。あれば、元の署名器を呼ぶ直前に呼び、`recorded` でなければ署名しない。 */
+  readonly recordAuthorization?: RecordAuthorization | undefined;
+  /** `true` なら、`recordAuthorization` が無い時に署名しない（本番の合成が立てる。秘匿購入の発行と試験の fixture は立てない）。 */
+  readonly requireAuthorizationRecord?: boolean | undefined;
 }): RebuildingSigner {
   const { destination, offer } = args;
   const tokenDomain = destination.tokenDomain;
@@ -448,7 +476,9 @@ export function createRebuildingSigner(args: {
       ) {
         throw new SigningRefusedError("destination_signing_validity_out_of_range");
       }
-      // 検査の間に期限を越えたかもしれない。**実際の委譲の直前**にもう一度（送信の設計 §2.4）。
+      // 署名の前の記録（`docs/refund-design.md` §4.1）: 全ての検査を通った値を、元の署名器に渡す前に耐久に書く。書けなければ署名しない。
+      await recordBeforeSigning(args, { network: destination.network, asset: destination.asset, from, nonce: nonce.toLowerCase(), validBefore: validBefore.toString() });
+      // 検査と記録の間に期限を越えたかもしれない。**実際の委譲の直前**にもう一度（送信の設計 §2.4）。
       if (args.deadlineMs !== undefined && !(args.now() < args.deadlineMs)) {
         throw new SigningRefusedError("destination_deadline");
       }
@@ -575,7 +605,7 @@ export function createX402ChallengeReader(deps: { readonly transport: GuardedTra
 
 export type X402SignOnlyResult =
   | { readonly ok: true; readonly payload: PaymentPayloadLike; readonly headers: Record<string, string>; readonly validBefore: bigint }
-  | { readonly ok: false; readonly reason: "destination_deadline" | "destination_not_signed" | "destination_offer_changed" | "destination_payload_mismatch"; readonly payload?: PaymentPayloadLike };
+  | { readonly ok: false; readonly reason: "destination_deadline" | "destination_not_signed" | "destination_offer_changed" | "destination_payload_mismatch" | typeof AUTHORIZATION_UNRECORDED_REASON; readonly payload?: PaymentPayloadLike };
 
 export interface PaymentPayloadLike {
   readonly x402Version: number;
@@ -595,6 +625,8 @@ export async function signX402PaymentOnly(args: {
   readonly challenge: DynamicChallenge;
   readonly now: () => number;
   readonly deadlineMs: number;
+  readonly recordAuthorization?: RecordAuthorization | undefined;
+  readonly requireAuthorizationRecord?: boolean | undefined;
 }): Promise<X402SignOnlyResult> {
   const { capability, profile, approved, challenge, now } = args;
   const approvedJson = stableJson(approved);
@@ -606,7 +638,7 @@ export async function signX402PaymentOnly(args: {
   // SDK には写しを渡す（SDK が書き換えても、照合に使う値は変わらない）。
   const selected = JSON.parse(JSON.stringify(current)) as PaymentRequired["accepts"][number];
 
-  const guard = createRebuildingSigner({ signer: capability.signer, destination: profile.destination, offer: approved, now, deadlineMs: args.deadlineMs });
+  const guard = createRebuildingSigner({ signer: capability.signer, destination: profile.destination, offer: approved, now, deadlineMs: args.deadlineMs, recordAuthorization: args.recordAuthorization, requireAuthorizationRecord: args.requireAuthorizationRecord });
   const client = new x402Client((_version, requirements) => {
     if (requirements.length !== 1 || stableJson(requirements[0]) !== approvedJson) {
       throw new SigningRefusedError("destination_selected_offer_mismatch");
@@ -633,7 +665,7 @@ export async function signX402PaymentOnly(args: {
     payload = await httpClient.createPaymentPayload({ x402Version: 2, resource: challenge.resource, accepts: [selected] } as PaymentRequired);
   } catch (error) {
     // payload 生成の失敗は送信前。署名の境界で止めた場合もここに来る。期限の拒否は理由をそのまま出す。
-    return { ok: false, reason: isSigningRefusal(error, "destination_deadline") ? "destination_deadline" : "destination_not_signed" };
+    return { ok: false, reason: isSigningRefusal(error, AUTHORIZATION_UNRECORDED_REASON) ? AUTHORIZATION_UNRECORDED_REASON : isSigningRefusal(error, "destination_deadline") ? "destination_deadline" : "destination_not_signed" };
   }
   const like = payload as unknown as PaymentPayloadLike;
   if (guard.signatures() !== 1 || stableJson((payload as { accepted?: unknown }).accepted) !== approvedJson || payload.x402Version !== 2) {
@@ -735,7 +767,7 @@ export function createX402DynamicPath(capability: EvmSigningCapability, options:
         return { outcome: "not_sent", reason: "destination_challenge_unreadable" };
       }
       // 署名だけ（送らない）。秘匿購入の `issueCredential` と同じ関数（切り出しだけで挙動は不変）。
-      const signed = await signX402PaymentOnly({ capability, profile, approved, challenge, now, deadlineMs: request.deadlineMs });
+      const signed = await signX402PaymentOnly({ capability, profile, approved, challenge, now, deadlineMs: request.deadlineMs, recordAuthorization: request.recordAuthorization, requireAuthorizationRecord: options.requireAuthorizationRecord });
       if (!signed.ok) {
         if (signed.reason === "destination_offer_changed") {
           return { outcome: "not_sent", reason: "destination_offer_changed" };

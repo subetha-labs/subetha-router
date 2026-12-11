@@ -180,7 +180,7 @@ describe("追跡（facilitator の confirm の timeout → settlement_pending �
     const { result, signature } = await settleAfterTimeout(b, ["null", "null", "confirmed"]);
     expect((b.fac.seen.lastSettle as { success: boolean; errorReason: string }).success).toBe(false);
     expect((b.fac.seen.lastSettle as { errorReason: string }).errorReason).toBe("settlement_pending");
-    expect(result).toEqual({ outcome: "settled", txRef: signature });
+    expect(result).toEqual({ outcome: "settled", txRef: signature, payer: payer.address });
     const calls = followUpCalls(b.rpc);
     expect(calls.map((c) => c.method)).toEqual(["getSignatureStatuses", "getSignatureStatuses", "getSignatureStatuses"]);
     for (const c of calls) expect(c.params).toEqual([[signature], { searchTransactionHistory: true }]);
@@ -191,7 +191,7 @@ describe("追跡（facilitator の confirm の timeout → settlement_pending �
   it("finalized が最初から → settled、要求 1 回。処理済み（processed）だけが続く → 完了の期限で unknown、要求は ⌈total/interval⌉+1 以下", async () => {
     const b = await boot();
     const first = await settleAfterTimeout(b, ["finalized"]);
-    expect(first.result).toEqual({ outcome: "settled", txRef: first.signature });
+    expect(first.result).toEqual({ outcome: "settled", txRef: first.signature, payer: payer.address });
     expect(followUpCalls(b.rpc)).toHaveLength(1);
     // 決定的な時計（sleep が時計を進める）: 要求は t = 0・500・1000 の**ちょうど 3 回**、待ちは 500・500・200（残りで切る）、期限で unknown。
     const time = fakeTime();
@@ -245,11 +245,11 @@ describe("追跡（facilitator の confirm の timeout → settlement_pending �
     }
     const c = await boot();
     const recovered = await settleAfterTimeout(c, ["empty", "confirmed"]);
-    expect(recovered.result).toEqual({ outcome: "settled", txRef: recovered.signature });
+    expect(recovered.result).toEqual({ outcome: "settled", txRef: recovered.signature, payer: payer.address });
     expect(followUpCalls(c.rpc)).toHaveLength(2);
     const d = await boot();
     const noErrKey = await settleAfterTimeout(d, ["no-err-key", "confirmed"]);
-    expect(noErrKey.result).toEqual({ outcome: "settled", txRef: noErrKey.signature });
+    expect(noErrKey.result).toEqual({ outcome: "settled", txRef: noErrKey.signature, payer: payer.address });
     expect(followUpCalls(d.rpc)).toHaveLength(2);
   });
 
@@ -299,7 +299,7 @@ describe("追跡（facilitator の confirm の timeout → settlement_pending �
       const offer = await issue(b.rail);
       const credential = await credentialFor(b.policy, offer);
       const result = await b.rail.settle(offer, credential, { routeId: ROUTE_ID });
-      expect(result, String(status)).toEqual({ outcome: "settled", txRef: (b.fac.seen.lastSettle as { transaction: string }).transaction });
+      expect(result, String(status)).toEqual({ outcome: "settled", txRef: (b.fac.seen.lastSettle as { transaction: string }).transaction, payer: payer.address });
       expect(followUpCalls(b.rpc), String(status)).toHaveLength(1);
     }
   });
@@ -334,5 +334,44 @@ describe("追跡（facilitator の confirm の timeout → settlement_pending �
     expect(plain.result).toEqual({ outcome: "unknown", reason: "source_settle_unknown" });
     expect(followUpCalls(none.rpc)).toHaveLength(0);
     expect(plain.elapsedMs).toBeLessThan(1_000);
+  }, 20_000);
+});
+
+describe("返金先（`docs/refund-design.md` §3.1）", () => {
+  it("送金元が authority の ATA の時だけ authority を返す。ほかの token account（委任の可能性）なら欄が無い。settle の結果は変わらない", async () => {
+    const b = await boot();
+    const own = await settleAfterTimeout(b, ["confirmed"]);
+    expect(own.result).toEqual({ outcome: "settled", txRef: own.signature, payer: payer.address });
+
+    // 送金元だけを別の token account にした transaction（authority の署名は正しい）。
+    const other = await generateKeyPairSigner();
+    const otherAta = String((await findAssociatedTokenPda({ mint: address(MINT), owner: other.address, tokenProgram: TOKEN_PROGRAM_ADDRESS }))[0]);
+    b.fac.state.confirm = "timeout";
+    b.rpc.state.signatureStatuses = ["confirmed"];
+    const offer = await issue(b.rail);
+    const credential: PaymentCredential = { x402Version: 2, accepted: offer, payload: { challengeNonce: offer.extra.challengeNonce, transaction: await payer.build(b.policy, offer.amount, offer.extra["memo"] as string, { source: otherAta }) } };
+    expect(b.rail.preflight(offer, credential, Date.now())).toEqual({ ok: true });
+    const result = await b.rail.settle(offer, credential, { routeId: ROUTE_ID });
+    const signature = String((b.fac.seen.lastSettle as { transaction?: unknown })?.transaction);
+    expect(result).toEqual({ outcome: "settled", txRef: signature });
+  }, 20_000);
+
+  it("返金先は、送った transaction と同じ時点の値から読む: settle を待つ間に credential が書き換わっても動かない", async () => {
+    const b = await boot();
+    const other = await generateKeyPairSigner();
+    const otherAta = String((await findAssociatedTokenPda({ mint: address(MINT), owner: other.address, tokenProgram: TOKEN_PROGRAM_ADDRESS }))[0]);
+    b.fac.state.confirm = "timeout";
+    b.rpc.state.signatureStatuses = ["confirmed"];
+    const offer = await issue(b.rail);
+    const memo = offer.extra["memo"] as string;
+    const sentTx = await payer.build(b.policy, offer.amount, memo);
+    const laterTx = await payer.build(b.policy, offer.amount, memo, { source: otherAta });
+    const payload: Record<string, unknown> & { challengeNonce: string } = { challengeNonce: offer.extra.challengeNonce, transaction: sentTx };
+    const pending = b.rail.settle(offer, { x402Version: 2, accepted: offer, payload }, { routeId: ROUTE_ID });
+    // 送った後（応答を待つ間）に、返金先の出ない transaction に書き換える。
+    payload["transaction"] = laterTx;
+    const result = await pending;
+    expect(String((b.fac.seen.lastSettle as { transaction?: unknown })?.transaction)).not.toBe("");
+    expect(result).toMatchObject({ outcome: "settled", payer: payer.address });
   }, 20_000);
 });

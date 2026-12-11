@@ -1,0 +1,492 @@
+import { networkFamilyOf } from "../shared/networks.js";
+import { claimPaymentIdOf, inboundKeyOf, isPayerShape } from "./inbound-key.js";
+import { isTerminal, stableJson, type DestinationOutcome, type InternalStatus } from "./intent.js";
+import type { AuthorizationFact, PurchaseFacts } from "./refund.js";
+
+/**
+ * 返金の予定を書いてよいかの判定（`docs/refund-design.md` §6.2 の 9 条件と §6.2b）。**純粋な関数**: 入力は全て引数で、journal・設定・時計・チェーンを読まない。
+ *
+ * - 除外の一覧ではなく、満たすべき条件の積で決める。1 つでも言えなければ拒否する（既定は拒否）。
+ * - `evidence` は**形と網羅**だけを見る（どの nonce にも確認があるか、ブロックの欄があるか）。中身の真偽（チェーンの状態）は運用者の責任で、根拠は行に残る。
+ * - 通した時は、行に書く値（正規化した `evidence` を含む）を返す。呼び出し側（store）は、この判定と追記を同じ queue の中で行う。
+ */
+
+/** 判定に使う、兄弟（同じ受信の支払いを参照する購入）の 1 件。store が intent と行の事実から組み立てる。 */
+export interface RefundSibling {
+  readonly paymentId: string;
+  /** 経路。どれにも読めない intent（欄が壊れている等）は `unreadable`。 */
+  readonly kind: "static" | "dynamic" | "handover" | "private" | "unreadable";
+  /** 受信のレール（設定から引けた時だけ）。引けない購入は範囲を言えない。 */
+  readonly sourceRail?: string;
+  readonly status: InternalStatus;
+  readonly destinationOutcome: DestinationOutcome;
+  readonly source: { readonly network: string; readonly asset: string; readonly amount: string; readonly payTo: string; readonly payer?: string };
+  /** 送信が x402（EVM）で、署名の前の記録（§4）が効く種類か。Solana・MPP の送信は `false`。 */
+  readonly destinationRecorded: boolean;
+  readonly facts: PurchaseFacts;
+}
+
+export interface RefundRecipient {
+  readonly network: string;
+  readonly asset: string;
+  readonly payTo: string;
+}
+
+export interface RefundContext {
+  readonly policy: "none" | "manual";
+  /** その `inboundKey` を参照する全ての購入。 */
+  readonly siblings: readonly RefundSibling[];
+  /** その `inboundKey` に、`refund_sent` か、取り消されていない `refund_planned` がある。 */
+  readonly held: boolean;
+  /** その `inboundKey` の `inbound_claim` の行がある。 */
+  readonly claimRecorded: boolean;
+  /** journal 上で進行中の購入（終端でなく、`created` でもない）の受取先。 */
+  readonly inProgress: readonly RefundRecipient[];
+  /** プロセスの中で実行中の購入の数（§6.2 の 7）。 */
+  readonly activePurchases: number;
+  /** Router が受取先として使ったことのあるアドレス（今の設定と journal の `created` の行）。§6.2b だけが使う。 */
+  readonly knownRecipients: readonly RefundRecipient[];
+}
+
+export interface RefundPlanRequest {
+  readonly inboundKey: unknown;
+  /** 返金の対象の購入。購入が journal に無い支払い（§6.2b）では省く。 */
+  readonly paymentId?: unknown;
+  readonly to: unknown;
+  readonly amount: unknown;
+  readonly asset: unknown;
+  readonly network: unknown;
+  readonly reason: unknown;
+  readonly evidence: unknown;
+  /** §6.2b: `inbound_claim` の行が無い申告を、運用者が自分の確認で通す。 */
+  readonly manualClaim?: unknown;
+}
+
+export interface RefundBlockRef {
+  readonly number: string;
+  readonly hash: string;
+  /** ブロックの時刻（unix 秒）。期限の後の未使用を示す時に要る。 */
+  readonly time?: string;
+}
+
+export interface RefundEvidence {
+  readonly inbound: { readonly block: RefundBlockRef; readonly amount: string; readonly payTo: string; readonly tx?: string; readonly asset?: string; readonly from?: string };
+  readonly payer?: { readonly from: string; readonly basis: string };
+  readonly legacy?: { readonly basis: string };
+  /** 署名ごとの確認。署名は `network`・`asset`（token の contract）・`from`（署名者）・`nonce` の組で決まる: 4 つとも書く。 */
+  readonly unused?: readonly { readonly network: string; readonly asset: string; readonly from: string; readonly nonce: string; readonly result: "unused_after_expiry" | "cancelled_without_transfer"; readonly block: RefundBlockRef }[];
+  readonly outbound?: readonly { readonly paymentId: string; readonly basis: string }[];
+}
+
+export interface RefundPlan {
+  readonly paymentId: string;
+  readonly inboundKey: string;
+  readonly to: string;
+  readonly amount: string;
+  readonly asset: string;
+  readonly network: string;
+  readonly reason: string;
+  readonly evidence: RefundEvidence;
+}
+
+export type RefundRefusal =
+  | "malformed"
+  | "evidence_malformed"
+  | "evidence_too_large"
+  | "policy_off"
+  | "out_of_scope"
+  | "inbound_unconfirmed"
+  | "already_planned_or_sent"
+  | "amount_mismatch"
+  | "payer_mismatch"
+  | "legacy_unconfirmed"
+  | "sibling_not_terminal"
+  | "recipient_busy"
+  | "purchases_active"
+  | "delivered"
+  | "authorization_unconfirmed"
+  | "outbound_unconfirmed"
+  | "sibling_unreadable"
+  | "claim_not_recorded"
+  | "claim_unknown_recipient";
+
+export type RefundDecision = { readonly ok: true; readonly plan: RefundPlan } | { readonly ok: false; readonly code: RefundRefusal };
+
+/** `evidence` の全体の上限（canonical JSON の UTF-8 の長さ）。 */
+export const REFUND_EVIDENCE_MAX_BYTES = 8_192;
+/** 受信が返金の範囲に入るレール（zUSDC の `subetha`・`subetha-exact` は範囲外）。 */
+const IN_SCOPE_RAILS: ReadonlySet<string> = new Set(["x402", "mpp"]);
+
+const DECIMAL = /^(0|[1-9][0-9]{0,77})$/;
+const TOKEN = /^[a-z0-9_\-]{1,64}$/;
+const NONCE = /^0x[0-9a-f]{64}$/;
+const HASH_TEXT = /^[A-Za-z0-9]{1,96}$/;
+const EVM_ADDRESS = /^0x[0-9a-fA-F]{40}$/;
+/** 運用者が書く根拠の文（制御文字なし、1〜1024 字）。 */
+const BASIS_MAX = 1_024;
+
+const refuse = (code: RefundRefusal): RefundDecision => ({ ok: false, code });
+
+function recordOf(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+}
+
+function basisOf(value: unknown): string | undefined {
+  // eslint-disable-next-line no-control-regex
+  return typeof value === "string" && value.trim().length >= 1 && value.length <= BASIS_MAX && !/[\u0000-\u001f\u007f]/.test(value) ? value : undefined;
+}
+
+function blockOf(value: unknown): RefundBlockRef | undefined {
+  const record = recordOf(value);
+  if (record === undefined) return undefined;
+  const { number, hash, time } = record;
+  if (typeof number !== "string" || !DECIMAL.test(number) || typeof hash !== "string" || !HASH_TEXT.test(hash)) return undefined;
+  if (time !== undefined && (typeof time !== "string" || !DECIMAL.test(time))) return undefined;
+  return { number, hash, ...(time === undefined ? {} : { time }) };
+}
+
+/** 同じアドレスか（EVM は大文字小文字を無視、Solana はそのまま）。形の違う値は等しくない。 */
+export function sameAddress(network: string, a: unknown, b: unknown): boolean {
+  if (typeof a !== "string" || typeof b !== "string" || a === "" || b === "") return false;
+  return networkFamilyOf(network) === "evm" ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+/** 返金先の形が、その network の種類のアドレスか。 */
+function addressOn(network: string, value: unknown): value is string {
+  if (!isPayerShape(value)) return false;
+  return networkFamilyOf(network) === "evm" ? value.startsWith("0x") : !value.startsWith("0x");
+}
+
+function sameRecipient(a: RefundRecipient, b: RefundRecipient): boolean {
+  return a.network === b.network && sameAddress(a.network, a.asset, b.asset) && sameAddress(a.network, a.payTo, b.payTo);
+}
+
+/** `evidence` を読み、知っている欄だけの形に直す。形の違う欄が 1 つでもあれば `undefined`（黙って捨てない）。 */
+export function refundEvidenceOf(raw: unknown): RefundEvidence | undefined {
+  const record = recordOf(raw);
+  const inboundRaw = recordOf(record?.["inbound"]);
+  if (record === undefined || inboundRaw === undefined) return undefined;
+  const known = new Set(["inbound", "payer", "legacy", "unused", "outbound"]);
+  if (Object.keys(record).some((key) => !known.has(key))) return undefined;
+
+  const block = blockOf(inboundRaw["block"]);
+  const { amount, payTo, tx, asset, from } = inboundRaw;
+  if (block === undefined || typeof amount !== "string" || !DECIMAL.test(amount) || typeof payTo !== "string" || payTo === "" || payTo.length > 64) return undefined;
+  for (const optional of [tx, asset, from]) if (optional !== undefined && (typeof optional !== "string" || optional === "" || optional.length > 96)) return undefined;
+  const inbound = { block, amount, payTo, ...(tx === undefined ? {} : { tx: tx as string }), ...(asset === undefined ? {} : { asset: asset as string }), ...(from === undefined ? {} : { from: from as string }) };
+
+  let payer: RefundEvidence["payer"];
+  if (record["payer"] !== undefined) {
+    const p = recordOf(record["payer"]);
+    const basis = basisOf(p?.["basis"]);
+    if (p === undefined || basis === undefined || !isPayerShape(p["from"])) return undefined;
+    payer = { from: p["from"], basis };
+  }
+  let legacy: RefundEvidence["legacy"];
+  if (record["legacy"] !== undefined) {
+    const basis = basisOf(recordOf(record["legacy"])?.["basis"]);
+    if (basis === undefined) return undefined;
+    legacy = { basis };
+  }
+  let unused: RefundEvidence["unused"];
+  if (record["unused"] !== undefined) {
+    if (!Array.isArray(record["unused"])) return undefined;
+    const entries: NonNullable<RefundEvidence["unused"]>[number][] = [];
+    for (const item of record["unused"] as unknown[]) {
+      const u = recordOf(item);
+      const nonce = typeof u?.["nonce"] === "string" ? u["nonce"].toLowerCase() : undefined;
+      const result = u?.["result"];
+      const at = blockOf(u?.["block"]);
+      if (nonce === undefined || !NONCE.test(nonce) || at === undefined || (result !== "unused_after_expiry" && result !== "cancelled_without_transfer")) return undefined;
+      const scope = { network: u?.["network"], asset: u?.["asset"], from: u?.["from"] };
+      if (typeof scope.network !== "string" || scope.network === "" || scope.network.length > 64) return undefined;
+      if (typeof scope.asset !== "string" || !EVM_ADDRESS.test(scope.asset) || typeof scope.from !== "string" || !EVM_ADDRESS.test(scope.from)) return undefined;
+      entries.push({ network: scope.network, asset: scope.asset, from: scope.from, nonce, result, block: at });
+    }
+    unused = entries;
+  }
+  let outbound: RefundEvidence["outbound"];
+  if (record["outbound"] !== undefined) {
+    if (!Array.isArray(record["outbound"])) return undefined;
+    const entries: NonNullable<RefundEvidence["outbound"]>[number][] = [];
+    for (const item of record["outbound"] as unknown[]) {
+      const o = recordOf(item);
+      const basis = basisOf(o?.["basis"]);
+      const paymentId = o?.["paymentId"];
+      if (basis === undefined || typeof paymentId !== "string" || paymentId === "" || paymentId.length > 128) return undefined;
+      entries.push({ paymentId, basis });
+    }
+    outbound = entries;
+  }
+  return { inbound, ...(payer === undefined ? {} : { payer }), ...(legacy === undefined ? {} : { legacy }), ...(unused === undefined ? {} : { unused }), ...(outbound === undefined ? {} : { outbound }) };
+}
+
+/** その nonce に、署名が残っていないことの確認があるか。期限の後の未使用は、確認のブロックの時刻が `validBefore` 以降であることも要る。 */
+function authorizationConfirmed(evidence: RefundEvidence, fact: AuthorizationFact): boolean {
+  const { nonce, validBefore } = fact;
+  return (evidence.unused ?? []).some((entry) => {
+    // 同じ nonce でも、チェーン・token・署名者が違えば別の署名。4 つとも合う確認だけを数える。
+    if (entry.nonce !== nonce || entry.network !== fact.network || entry.asset.toLowerCase() !== fact.asset.toLowerCase() || entry.from.toLowerCase() !== fact.from.toLowerCase()) return false;
+    if (entry.result === "cancelled_without_transfer") return true;
+    // EIP-3009 は `now < validBefore` の間だけ実行できる。ブロックの時刻が `validBefore` 以上なら、以後は実行できない。
+    return entry.block.time !== undefined && BigInt(entry.block.time) >= BigInt(validBefore);
+  });
+}
+
+/** 兄弟 1 件について、上流用の署名が残っていないと言えるか（§6.2 の 9）。 */
+function siblingOutboundClear(sibling: RefundSibling, evidence: RefundEvidence): RefundRefusal | undefined {
+  const confirmedOutbound = (evidence.outbound ?? []).some((entry) => entry.paymentId === sibling.paymentId);
+  const authorizations = sibling.facts.authorizations;
+  // 署名の行が 1 つでもあれば、種類に依らず、その全ての nonce に確認が要る。
+  if (authorizations.some((fact) => !authorizationConfirmed(evidence, fact))) return "authorization_unconfirmed";
+  switch (sibling.kind) {
+    case "static":
+    case "dynamic":
+      if (!sibling.facts.reachedDestination) return undefined;
+      if (sibling.destinationRecorded) return undefined;
+      // Solana・MPP の送信: 署名の行が無いことは証拠にならない。
+      return confirmedOutbound ? undefined : "outbound_unconfirmed";
+    case "handover":
+      if (!sibling.facts.handoverReserved) return undefined;
+      // 発行まで進んだのに署名の行が無いことは、今の版では起きない。起きていれば行を信じない。
+      if (sibling.status === "credential_issued" && authorizations.length === 0) return "authorization_unconfirmed";
+      return undefined;
+    case "private":
+      if (!sibling.facts.privateReserved) return undefined;
+      return confirmedOutbound ? undefined : "outbound_unconfirmed";
+    default:
+      return "sibling_unreadable";
+  }
+}
+
+export function decideRefund(request: RefundPlanRequest, context: RefundContext): RefundDecision {
+  // --- 入力の形 ---
+  const { network, asset, amount, reason, to } = request;
+  if (typeof network !== "string" || typeof request.inboundKey !== "string" || typeof asset !== "string" || asset === "" || asset.length > 64) return refuse("malformed");
+  if (typeof amount !== "string" || !DECIMAL.test(amount) || amount === "0" || typeof reason !== "string" || !TOKEN.test(reason)) return refuse("malformed");
+  if (!request.inboundKey.startsWith(`${network}|`)) return refuse("malformed");
+  const inboundKey = inboundKeyOf(network, request.inboundKey.slice(network.length + 1));
+  // 鍵は正規化した形だけを受ける（§6.2 の 2: `inboundKey` が作れる）。
+  if (inboundKey === undefined || inboundKey !== request.inboundKey) return refuse("malformed");
+  if (!addressOn(network, to)) return refuse("malformed");
+  if (request.paymentId !== undefined && typeof request.paymentId !== "string") return refuse("malformed");
+  if (request.manualClaim !== undefined && typeof request.manualClaim !== "boolean") return refuse("malformed");
+  const evidence = refundEvidenceOf(request.evidence);
+  if (evidence === undefined) return refuse("evidence_malformed");
+  if (Buffer.byteLength(stableJson(evidence), "utf8") > REFUND_EVIDENCE_MAX_BYTES) return refuse("evidence_too_large");
+
+  // --- 1. 範囲（方針） ---
+  if (context.policy !== "manual") return refuse("policy_off");
+  // --- 3. 1 回だけ ---
+  if (context.held) return refuse("already_planned_or_sent");
+
+  const siblings = context.siblings;
+  let paymentId: string;
+  let recipient: RefundRecipient;
+
+  if (siblings.length === 0) {
+    // --- §6.2b: 購入が journal に無い支払い ---
+    if (request.paymentId !== undefined) return refuse("malformed");
+    const seen = evidence.inbound;
+    if (seen.tx === undefined || seen.asset === undefined || seen.from === undefined) return refuse("inbound_unconfirmed");
+    if (inboundKeyOf(network, seen.tx) !== inboundKey) return refuse("inbound_unconfirmed");
+    if (!sameAddress(network, seen.asset, asset)) return refuse("inbound_unconfirmed");
+    if (!context.claimRecorded && request.manualClaim !== true) return refuse("claim_not_recorded");
+    recipient = { network, asset, payTo: seen.payTo };
+    if (!context.knownRecipients.some((known) => sameRecipient(known, recipient))) return refuse("claim_unknown_recipient");
+    // 4. 全額 = 確かめた額。5. 宛先 = 確かめた送り主。
+    if (seen.amount !== amount) return refuse("amount_mismatch");
+    if (!sameAddress(network, seen.from, to)) return refuse("payer_mismatch");
+    paymentId = claimPaymentIdOf(inboundKey);
+  } else {
+    const target = siblings.find((sibling) => sibling.paymentId === request.paymentId);
+    if (target === undefined) return refuse("malformed");
+    // --- 1. 範囲: 対象は静的・動的・署名を返す形。兄弟の全員の受信が範囲内のレール ---
+    if (target.kind !== "static" && target.kind !== "dynamic" && target.kind !== "handover") return refuse(target.kind === "unreadable" ? "sibling_unreadable" : "out_of_scope");
+    if (siblings.some((sibling) => sibling.sourceRail === undefined || !IN_SCOPE_RAILS.has(sibling.sourceRail))) return refuse("out_of_scope");
+    if (target.source.network !== network || !sameAddress(network, target.source.asset, asset)) return refuse("malformed");
+    // --- 2. 受信の確認: 確かめた額と受取先が購入の値と同じ ---
+    if (evidence.inbound.amount !== target.source.amount || !sameAddress(network, evidence.inbound.payTo, target.source.payTo)) return refuse("inbound_unconfirmed");
+    if (evidence.inbound.tx !== undefined && inboundKeyOf(network, evidence.inbound.tx) !== inboundKey) return refuse("inbound_unconfirmed");
+    // --- 4. 全額 ---
+    if (amount !== target.source.amount) return refuse("amount_mismatch");
+    // --- 5. 宛先: 記録した返金先が 1 つに決まり、それと同じ。決まらなければ運用者の根拠 ---
+    const recorded = siblings.map((sibling) => sibling.source.payer).filter((payer): payer is string => payer !== undefined);
+    const agreed = recorded.length > 0 && recorded.every((payer) => sameAddress(network, payer, recorded[0]));
+    if (agreed) {
+      if (!sameAddress(network, recorded[0], to)) return refuse("payer_mismatch");
+    } else if (evidence.payer === undefined || !sameAddress(network, evidence.payer.from, to)) {
+      return refuse("payer_mismatch");
+    }
+    // --- 6. 版 ---
+    if (siblings.some((sibling) => !sibling.facts.rv) && evidence.legacy === undefined) return refuse("legacy_unconfirmed");
+    recipient = { network, asset, payTo: target.source.payTo };
+    paymentId = target.paymentId;
+  }
+
+  // --- 7. 兄弟が全て終端、同じ受取先に進行中・実行中の購入が無い ---
+  if (siblings.some((sibling) => !isTerminal(sibling.status))) return refuse("sibling_not_terminal");
+  if (context.inProgress.some((busy) => sameRecipient(busy, recipient))) return refuse("recipient_busy");
+  if (context.activePurchases !== 0) return refuse("purchases_active");
+  // --- 8. 提供が無い ---
+  if (siblings.some((sibling) => sibling.status === "delivered" || sibling.status === "delivered_private" || sibling.destinationOutcome === "paid")) return refuse("delivered");
+  // --- 9. 上流用の署名が残っていない（兄弟のそれぞれ） ---
+  for (const sibling of siblings) {
+    const blocked = siblingOutboundClear(sibling, evidence);
+    if (blocked !== undefined) return refuse(blocked);
+  }
+
+  return { ok: true, plan: { paymentId, inboundKey, to, amount, asset, network, reason, evidence } };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 一覧の区分（`docs/refund-design.md` §8）。運用者の口の `candidates` と、CLI の `list` が同じ関数を使う。
+// 既定は U。R は、行から「送信・発行に進んでいない」と言える時だけ。R でも、予定には受信の確認が要る（`decideRefund`）。
+// ---------------------------------------------------------------------------------------------------------------------
+
+export type RefundClass = "R" | "U" | "N" | "in_progress" | "out_of_scope";
+
+export type RefundClassNote =
+  | "zusdc_or_private"
+  | "source_rail_unknown"
+  | "not_terminal"
+  | "recipient_busy"
+  | "delivered"
+  | "private_issuance_reserved"
+  | "no_inbound_key"
+  | "inbound_settle_unknown"
+  | "legacy_row"
+  | "authorization_recorded"
+  | "outbound_unrecorded_rail"
+  | "unreadable"
+  | "claim_only"
+  | "inbound_confirmation_required"
+  | "no_payer_recorded"
+  | "payer_disagrees";
+
+export interface RefundClassification {
+  readonly class: RefundClass;
+  /** 区分の理由と、運用者が次に確かめること（固定の語）。 */
+  readonly notes: readonly RefundClassNote[];
+}
+
+/**
+ * 同じ受信の支払いの兄弟をまとめて区分する（表の上から順）。
+ * `hasInboundKey` が `false` なら、受信の支払いを 1 つに決められない（`txRef` が無い・形が違う）。兄弟が 0 件なら申告だけの支払い。
+ */
+export function classifyRefundCandidate(siblings: readonly RefundSibling[], inProgress: readonly RefundRecipient[], hasInboundKey: boolean): RefundClassification {
+  if (siblings.length === 0) return { class: "U", notes: ["claim_only", "inbound_confirmation_required"] };
+  if (siblings.some((sibling) => sibling.kind === "private" || (sibling.sourceRail !== undefined && !IN_SCOPE_RAILS.has(sibling.sourceRail)))) return { class: "out_of_scope", notes: ["zusdc_or_private"] };
+  if (siblings.some((sibling) => !isTerminal(sibling.status))) return { class: "in_progress", notes: ["not_terminal"] };
+  const busy = siblings.some((sibling) => inProgress.some((other) => sameRecipient(other, { network: sibling.source.network, asset: sibling.source.asset, payTo: sibling.source.payTo })));
+  if (busy) return { class: "in_progress", notes: ["recipient_busy"] };
+  if (siblings.some((sibling) => sibling.status === "delivered" || sibling.status === "delivered_private" || sibling.destinationOutcome === "paid")) return { class: "N", notes: ["delivered"] };
+  const unsure: RefundClassNote[] = [];
+  if (siblings.some((sibling) => sibling.facts.privateReserved)) unsure.push("private_issuance_reserved");
+  if (!hasInboundKey) unsure.push("no_inbound_key");
+  if (siblings.some((sibling) => !sibling.facts.rv)) unsure.push("legacy_row");
+  if (siblings.some((sibling) => sibling.facts.authorizations.length > 0)) unsure.push("authorization_recorded");
+  if (siblings.some((sibling) => (sibling.kind === "static" || sibling.kind === "dynamic") && sibling.facts.reachedDestination && !sibling.destinationRecorded)) unsure.push("outbound_unrecorded_rail");
+  // 既定は U: R にできるのは、知っている 3 つの種類だけ（読めない intent、あとから増えた種類は R にしない）。
+  if (siblings.some((sibling) => sibling.kind !== "static" && sibling.kind !== "dynamic" && sibling.kind !== "handover")) unsure.push("unreadable");
+  // 受信のレールが設定から引けない購入は、範囲を言えない（R にしない）。
+  if (siblings.some((sibling) => sibling.sourceRail === undefined)) unsure.push("source_rail_unknown");
+  // 発行まで進んだのに署名の行が無い（今の版では起きない）: 行を信じない。
+  if (siblings.some((sibling) => sibling.kind === "handover" && sibling.status === "credential_issued" && sibling.facts.authorizations.length === 0)) unsure.push("unreadable");
+  if (unsure.length > 0) return { class: "U", notes: [...new Set(unsure)] };
+  const payers = siblings.map((sibling) => sibling.source.payer).filter((payer): payer is string => payer !== undefined);
+  const network = siblings[0]!.source.network;
+  const payerNote: RefundClassNote[] = payers.length === 0 ? ["no_payer_recorded"] : payers.every((payer) => sameAddress(network, payer, payers[0])) ? [] : ["payer_disagrees"];
+  return { class: "R", notes: ["inbound_confirmation_required", ...payerNote] };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 返金の行（`docs/refund-design.md` §6.1）。書く前と再生の時の両方で、同じ関数で形を確かめる。
+// ---------------------------------------------------------------------------------------------------------------------
+
+export const REFUND_PLANNED_EVENT = "refund_planned";
+export const REFUND_SIGNED_EVENT = "refund_signed";
+export const REFUND_SENT_EVENT = "refund_sent";
+export const REFUND_CANCELLED_EVENT = "refund_cancelled";
+export const REFUND_EVENTS: ReadonlySet<string> = new Set([REFUND_PLANNED_EVENT, REFUND_SIGNED_EVENT, REFUND_SENT_EVENT, REFUND_CANCELLED_EVENT]);
+
+export type RefundState = "planned" | "signed" | "sent" | "cancelled";
+
+/** 署名した返金をやめる時の根拠（要件 FR-R7）: すでに成立しておらず、今後も成立しえないことの**両方**。 */
+export interface RefundCancelEvidence {
+  readonly notSettled: string;
+  readonly cannotSettleLater: string;
+  readonly block: RefundBlockRef;
+}
+
+export interface RefundRecord extends Omit<RefundPlan, "evidence"> {
+  readonly refundId: string;
+  readonly evidence: RefundEvidence;
+  readonly state: RefundState;
+  readonly plannedAt: string;
+  readonly txRef?: string;
+  readonly cancelled?: { readonly why: "unsigned" | "cannot_settle"; readonly evidence?: RefundCancelEvidence };
+}
+
+const REFUND_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+export function isRefundId(value: unknown): value is string {
+  return typeof value === "string" && REFUND_ID.test(value);
+}
+
+/** `refund_planned` の行の欄を読む。形の違う欄が 1 つでもあれば `undefined`。 */
+export function refundPlannedRowOf(patch: unknown): (Omit<RefundPlan, "paymentId"> & { readonly refundId: string }) | undefined {
+  const record = recordOf(patch);
+  if (record === undefined) return undefined;
+  const { refundId, inboundKey, to, amount, asset, network, reason } = record;
+  if (!isRefundId(refundId) || typeof network !== "string" || typeof inboundKey !== "string" || !inboundKey.startsWith(`${network}|`)) return undefined;
+  if (inboundKeyOf(network, inboundKey.slice(network.length + 1)) !== inboundKey) return undefined;
+  if (!addressOn(network, to) || typeof amount !== "string" || !DECIMAL.test(amount) || amount === "0") return undefined;
+  if (typeof asset !== "string" || asset === "" || asset.length > 64 || typeof reason !== "string" || !TOKEN.test(reason)) return undefined;
+  const evidence = refundEvidenceOf(record["evidence"]);
+  if (evidence === undefined || Buffer.byteLength(stableJson(evidence), "utf8") > REFUND_EVIDENCE_MAX_BYTES) return undefined;
+  return { refundId, inboundKey, to, amount, asset, network, reason, evidence };
+}
+
+export function refundCancelEvidenceOf(raw: unknown): RefundCancelEvidence | undefined {
+  const record = recordOf(raw);
+  const notSettled = basisOf(record?.["notSettled"]);
+  const cannotSettleLater = basisOf(record?.["cannotSettleLater"]);
+  const block = blockOf(record?.["block"]);
+  if (record === undefined || notSettled === undefined || cannotSettleLater === undefined || block === undefined) return undefined;
+  if (Object.keys(record).some((key) => key !== "notSettled" && key !== "cannotSettleLater" && key !== "block")) return undefined;
+  return { notSettled, cannotSettleLater, block };
+}
+
+/**
+ * 返金の行を 1 つ、今の記録に当てる（書く前の検査と、再生の両方）。状態の合わない行・形の違う行は `undefined`（書かない／起動を止める）。
+ * - `refund_signed`: `planned` の時だけ。`refund_sent`: `signed` の時だけ（取引の参照は、その network の取引の形）。
+ * - `refund_cancelled`: `planned` なら `why: unsigned`。`signed` なら `why: cannot_settle` と根拠。`sent`・`cancelled` はやめられない。
+ */
+export function applyRefundRow(current: RefundRecord | undefined, event: string, patch: unknown, paymentId: string, at: string): RefundRecord | undefined {
+  if (event === REFUND_PLANNED_EVENT) {
+    const row = refundPlannedRowOf(patch);
+    if (row === undefined || current !== undefined || paymentId === "") return undefined;
+    return Object.freeze({ ...row, paymentId, state: "planned", plannedAt: at });
+  }
+  const record = recordOf(patch);
+  // 続きの行は、予定と同じ `refundId` と同じ `paymentId` の行だけ（別の購入の名前で書かれた行は受けない）。
+  if (current === undefined || record === undefined || record["refundId"] !== current.refundId || paymentId !== current.paymentId) return undefined;
+  if (event === REFUND_SIGNED_EVENT) return current.state === "planned" ? Object.freeze({ ...current, state: "signed" }) : undefined;
+  if (event === REFUND_SENT_EVENT) {
+    const txRef = record["txRef"];
+    const key = inboundKeyOf(current.network, txRef);
+    if (current.state !== "signed" || key === undefined) return undefined;
+    return Object.freeze({ ...current, state: "sent", txRef: key.slice(current.network.length + 1) });
+  }
+  if (event === REFUND_CANCELLED_EVENT) {
+    const why = record["why"];
+    if (current.state === "planned" && why === "unsigned" && record["evidence"] === undefined) return Object.freeze<RefundRecord>({ ...current, state: "cancelled", cancelled: { why: "unsigned" } });
+    if (current.state === "signed" && why === "cannot_settle") {
+      const evidence = refundCancelEvidenceOf(record["evidence"]);
+      return evidence === undefined ? undefined : Object.freeze<RefundRecord>({ ...current, state: "cancelled", cancelled: { why: "cannot_settle", evidence } });
+    }
+    return undefined;
+  }
+  return undefined;
+}

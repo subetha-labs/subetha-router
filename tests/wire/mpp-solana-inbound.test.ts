@@ -235,7 +235,7 @@ describe("MPP Solana 受信: transaction 型（pay-kit の client の既定）�
     b.rpc.state.signatureStatuses = ["confirmed"];
     const result = await b.rail.settle(offer, credential, { routeId: ROUTE_ID });
     const signature = signatureOfCredential(credential);
-    expect(result).toEqual({ outcome: "settled", txRef: signature });
+    expect(result).toEqual({ outcome: "settled", txRef: signature, payer: b.payer.address });
     expect(b.since(mark)).toEqual([
       { method: "sendTransaction", params: [transactionOfWire(wireOf(credential)), SEND_OPTIONS] },
       { method: "getSignatureStatuses", params: [[signature], { searchTransactionHistory: true }] },
@@ -289,7 +289,7 @@ describe("MPP Solana 受信: transaction 型（pay-kit の client の既定）�
     const credential = await b.payer.credentialFor(offer);
     b.rpc.state.signatureStatuses = ["confirmed"];
     const mark2 = b.mark();
-    expect(await b.rail.settle(offer, credential, { routeId: ROUTE_ID })).toEqual({ outcome: "settled", txRef: signatureOfCredential(credential) });
+    expect(await b.rail.settle(offer, credential, { routeId: ROUTE_ID })).toEqual({ outcome: "settled", txRef: signatureOfCredential(credential), payer: b.payer.address });
     expect(b.since(mark2).map((c) => c.method)).toEqual(["sendTransaction", "getSignatureStatuses"]);
   });
 
@@ -308,8 +308,8 @@ describe("MPP Solana 受信: transaction 型（pay-kit の client の既定）�
     // 証拠は 1 回の settle で使い切る: 同じ credential の 2 回目の settle（transaction 型）は RPC 無しの再検査を経てもう一度送出できる（重複の防御は core の journal）。
     b.rpc.state.signatureStatuses = ["confirmed"];
     expect(await b.rail.verify(offer, credential, { routeId: ROUTE_ID })).toMatchObject({ isValid: true });
-    expect(await b.rail.settle(offer, credential, { routeId: ROUTE_ID })).toEqual({ outcome: "settled", txRef: signatureOfCredential(credential) });
-    expect(await b.rail.settle(offer, credential, { routeId: ROUTE_ID })).toEqual({ outcome: "settled", txRef: signatureOfCredential(credential) });
+    expect(await b.rail.settle(offer, credential, { routeId: ROUTE_ID })).toEqual({ outcome: "settled", txRef: signatureOfCredential(credential), payer: b.payer.address });
+    expect(await b.rail.settle(offer, credential, { routeId: ROUTE_ID })).toEqual({ outcome: "settled", txRef: signatureOfCredential(credential), payer: b.payer.address });
     expect(b.rpc.state.sent).toHaveLength(2);
   });
 });
@@ -327,7 +327,7 @@ describe("MPP Solana 受信: transaction 型の settle の分岐（設計 §3.5 
     const p = await paid(b);
     b.rpc.state.sendReply = "already-processed";
     b.rpc.state.signatureStatuses = ["confirmed"];
-    expect(await b.rail.settle(p.offer, p.credential, { routeId: ROUTE_ID })).toEqual({ outcome: "settled", txRef: p.signature });
+    expect(await b.rail.settle(p.offer, p.credential, { routeId: ROUTE_ID })).toEqual({ outcome: "settled", txRef: p.signature, payer: b.payer.address });
     expect(b.since(p.mark).map((c) => c.method)).toEqual(["sendTransaction", "getSignatureStatuses"]);
     expect(b.since(p.mark)[1]!.params).toEqual([[p.signature], { searchTransactionHistory: true }]);
     expect(b.diagnostics).toEqual(["mpp_solana_send_rejected"]);
@@ -349,7 +349,7 @@ describe("MPP Solana 受信: transaction 型の settle の分岐（設計 §3.5 
     const p = await paid(b);
     b.rpc.state.sendReply = "rpc-error";
     b.rpc.state.signatureStatuses = ["err", "confirmed"];
-    expect(await b.rail.settle(p.offer, p.credential, { routeId: ROUTE_ID })).toEqual({ outcome: "settled", txRef: p.signature });
+    expect(await b.rail.settle(p.offer, p.credential, { routeId: ROUTE_ID })).toEqual({ outcome: "settled", txRef: p.signature, payer: b.payer.address });
     expect(b.since(p.mark).map((c) => c.method)).toEqual(["sendTransaction", "getSignatureStatuses", "getSignatureStatuses"]);
     expect(b.diagnostics).toEqual(["mpp_solana_send_rejected"]);
   });
@@ -422,7 +422,7 @@ describe("MPP Solana 受信: transaction 型の settle の分岐（設計 §3.5 
     const p = await paid(b);
     b.rpc.state.sendReply = "no-response";
     b.rpc.state.signatureStatuses = ["null", "confirmed"];
-    expect(await b.rail.settle(p.offer, p.credential, { routeId: ROUTE_ID })).toEqual({ outcome: "settled", txRef: p.signature });
+    expect(await b.rail.settle(p.offer, p.credential, { routeId: ROUTE_ID })).toEqual({ outcome: "settled", txRef: p.signature, payer: b.payer.address });
     expect(b.since(p.mark).map((c) => c.method)).toEqual(["sendTransaction", "getSignatureStatuses", "getSignatureStatuses"]);
     expect(b.rpc.state.sent).toHaveLength(1);
     expect(b.diagnostics).toEqual([]);
@@ -469,8 +469,8 @@ describe("MPP Solana 受信: transaction 型の settle の分岐（設計 §3.5 
     const p = await paid(b);
     b.rpc.state.signatureStatuses = ["confirmed"];
     const [first, second] = await Promise.all([b.rail.settle(p.offer, p.credential, { routeId: ROUTE_ID }), b.rail.settle(p.offer, p.credential, { routeId: ROUTE_ID })]);
-    expect(first).toEqual({ outcome: "settled", txRef: p.signature });
-    expect(second).toEqual({ outcome: "settled", txRef: p.signature });
+    expect(first).toEqual({ outcome: "settled", txRef: p.signature, payer: b.payer.address });
+    expect(second).toEqual({ outcome: "settled", txRef: p.signature, payer: b.payer.address });
     expect(b.rpc.state.sent).toHaveLength(2);
   });
 });
@@ -495,7 +495,7 @@ describe("MPP Solana 受信: signature 型（payer が送出済み。push）", (
     // verify の後に RPC が transaction を返さなくなり、さらに届かなくなっても、settle は証拠で判定する（payer は送金済み）。
     b.rpc.state.transactions.delete(p.signature);
     await b.rpc.close();
-    expect(await b.rail.settle(p.offer, p.credential, { routeId: ROUTE_ID })).toEqual({ outcome: "settled", txRef: p.signature });
+    expect(await b.rail.settle(p.offer, p.credential, { routeId: ROUTE_ID })).toEqual({ outcome: "settled", txRef: p.signature, payer: b.payer.address });
     expect(b.since(mark)).toEqual([]);
     expect(b.rpc.state.sent).toHaveLength(1); // payer の fixture の送出だけ
     expect(b.diagnostics).toEqual([]);
@@ -504,7 +504,7 @@ describe("MPP Solana 受信: signature 型（payer が送出済み。push）", (
     const q = await pushed(short);
     expect(await short.rail.verify(q.offer, q.credential, { routeId: ROUTE_ID })).toMatchObject({ isValid: true });
     await new Promise((resolve) => setTimeout(resolve, 1_100));
-    expect(await short.rail.settle(q.offer, q.credential, { routeId: ROUTE_ID })).toEqual({ outcome: "settled", txRef: q.signature });
+    expect(await short.rail.settle(q.offer, q.credential, { routeId: ROUTE_ID })).toEqual({ outcome: "settled", txRef: q.signature, payer: short.payer.address });
   });
 
   it("証拠は数では押し出されない: verify の後に他の purchase の verify が多数あっても、その signature 型の settle は RPC 無しで settled。同じ nonce で欄を変えた写しの下では throw", async () => {
@@ -518,7 +518,7 @@ describe("MPP Solana 受信: signature 型（payer が送出済み。push）", (
     await b.rpc.close();
     await expect(b.rail.settle({ ...p.offer, amount: "1" }, p.credential, { routeId: ROUTE_ID })).rejects.toThrow(/without a prior verify/);
     const mark = b.mark();
-    expect(await b.rail.settle(p.offer, p.credential, { routeId: ROUTE_ID })).toEqual({ outcome: "settled", txRef: p.signature });
+    expect(await b.rail.settle(p.offer, p.credential, { routeId: ROUTE_ID })).toEqual({ outcome: "settled", txRef: p.signature, payer: b.payer.address });
     expect(b.since(mark)).toEqual([]);
     // 使い切った証拠: もう一度は判定しない。
     await expect(b.rail.settle(p.offer, p.credential, { routeId: ROUTE_ID })).rejects.toThrow(/without a prior verify/);

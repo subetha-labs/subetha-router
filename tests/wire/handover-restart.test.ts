@@ -262,7 +262,7 @@ describe.each(PAYS)("再起動の照合（%s。実合成、`dynamic`・`private`
 
   test.each(["issue_after_reservation", "issue_after_vault_put"] as const)("%s で止まる: 再起動の後は `unknown`（予約は消費済み・署名を返さない）。残った保管のファイルは、受付が開く前に消えている", async (point) => {
     const s = await stopAt(pay, point);
-    const settledRows = ["created", "source_credential_bound", "source_pending", "handover_budget_reserved", "source_settled", ...(pay === "zusdc" ? ["source_released"] : []), "handover_issuance_reserved"];
+    const settledRows = ["created", "source_credential_bound", "source_pending", "handover_budget_reserved", "source_settled", ...(pay === "zusdc" ? ["source_released"] : []), "handover_issuance_reserved", ...(point === "issue_after_vault_put" ? ["handover_authorization"] : [])];
     expect(eventsOf(s.paymentId)).toEqual(settledRows);
     // 保管に書いた後で止まった場合だけ、発行の記録の無いファイルが残っている。
     const own = `${s.paymentId}.json`;
@@ -298,7 +298,7 @@ describe.each(PAYS)("再起動の照合（%s。実合成、`dynamic`・`private`
 
   test("発行の記録の後で止まる（200 は届いていない）: 再起動の後、同じ注文の値だけで同じ署名を取り直せる。再署名も再 settle もしない", async () => {
     const s = await stopAt(pay, "issue_after_recorded");
-    const issuedRows = ["created", "source_credential_bound", "source_pending", "handover_budget_reserved", "source_settled", ...(pay === "zusdc" ? ["source_released"] : []), "handover_issuance_reserved", "handover_issued"];
+    const issuedRows = ["created", "source_credential_bound", "source_pending", "handover_budget_reserved", "source_settled", ...(pay === "zusdc" ? ["source_released"] : []), "handover_issuance_reserved", "handover_authorization", "handover_issued"];
     expect(eventsOf(s.paymentId)).toEqual(issuedRows);
     const own = `${s.paymentId}.json`;
     expect(s.filesAtStop).toContain(own);

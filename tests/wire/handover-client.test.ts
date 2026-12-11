@@ -282,8 +282,8 @@ describe("A. `dynamic`・`private` の設定の無い構成（実合成・両方
     // journal: 結び付け → `source_pending` → （verify）→ 予算の予約 → settle →（zUSDC は release）→ 発行の予約 → 発行の記録（→ zUSDC は complete の報告）。
     expect(eventsOf(h, b.paymentId)).toEqual(
       pay === "usdc"
-        ? ["created", "source_credential_bound", "source_pending", "handover_budget_reserved", "source_settled", "handover_issuance_reserved", "handover_issued"]
-        : ["created", "source_credential_bound", "source_pending", "handover_budget_reserved", "source_settled", "source_released", "handover_issuance_reserved", "handover_issued", "source_completed"],
+        ? ["created", "source_credential_bound", "source_pending", "handover_budget_reserved", "source_settled", "handover_issuance_reserved", "handover_authorization", "handover_issued"]
+        : ["created", "source_credential_bound", "source_pending", "handover_budget_reserved", "source_settled", "source_released", "handover_issuance_reserved", "handover_authorization", "handover_issued", "source_completed"],
     );
     const issuedRow = h.journal().find((row) => row.paymentId === b.paymentId && row.event === "handover_issued")!;
     expect(issuedRow.patch).toMatchObject({ headerName: "PAYMENT-SIGNATURE", headerSha256: createHash("sha256").update(b.header.value, "utf8").digest("hex"), expiresAtMs: b.body["expiresAt"] });

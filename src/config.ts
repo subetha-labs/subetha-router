@@ -486,6 +486,15 @@ export interface RouterConfig {
   readonly private?: PrivateConfig;
   /** 上流用の支払いの署名を返す購入。**省略時は機能そのものが無い。** */
   readonly handover?: HandoverConfig;
+  /** 返金の方針（`docs/refund-design.md` §9）。**省略時は `policy: "none"`**（返金の行を受けず、運用者の口も立てない。記録と保留の検査は常に動く）。 */
+  readonly refunds?: RefundsConfig;
+}
+
+export interface RefundsConfig {
+  /** `none` = 返金しない配備（testnet の今の案内文）。`manual` = 上流に払っていない時だけ、運用者が手作業で返す。 */
+  readonly policy: "none" | "manual";
+  /** 返金用の連絡先（案内文に出す。`manual` の時は必須）。 */
+  readonly contact?: string;
 }
 
 /**
@@ -635,6 +644,11 @@ export interface HttpConfig {
    * always bound to 127.0.0.1. Absent (unset or empty) = no such listener. Must be 1..65535 and differ from the main port.
    */
   readonly privateFactsPort?: number;
+  /**
+   * 返金の運用者の口の port（env `ROUTER_REFUND_OPERATOR_PORT`。`docs/refund-design.md` §7.1）。常に 127.0.0.1。無指定（未設定・空）なら立てない。
+   * 立つのは `router.refunds.policy` が `manual` で、env `ROUTER_REFUND_OPERATOR_TOKEN`（32 バイト以上）がある時だけ。
+   */
+  readonly refundOperatorPort?: number;
 }
 
 /**
@@ -1528,7 +1542,26 @@ function parseRouterConfigUnchecked(raw: unknown): RouterConfig {
     ...(raw["private"] === undefined ? {} : { private: parsePrivate(raw["private"], dynamic) }),
     // 無指定なら欄そのものが無い（解析結果は今までと同じ。要件 SR-H2）。
     ...(raw["handover"] === undefined ? {} : { handover: parseHandover(raw["handover"], parsedRoutes, dynamic) }),
+    // 無指定なら欄そのものが無い（= `policy: "none"`。解析結果は今までと同じ）。
+    ...(raw["refunds"] === undefined ? {} : { refunds: parseRefunds(raw["refunds"]) }),
   };
+}
+
+/** 返金の方針（`docs/refund-design.md` §9）。`manual` は返金用の連絡先が必須。知らない欄は拒否する（書き間違いで方針が既定に落ちないように）。 */
+function parseRefunds(raw: unknown): RefundsConfig {
+  if (!isRecord(raw)) throw new ConfigError("router.refunds must be an object");
+  for (const key of Object.keys(raw)) {
+    if (key !== "policy" && key !== "contact") throw new ConfigError(`router.refunds.${key} is not a known field`);
+  }
+  const policy = raw["policy"];
+  if (policy !== "none" && policy !== "manual") throw new ConfigError('router.refunds.policy must be "none" or "manual"');
+  const contact = raw["contact"];
+  // eslint-disable-next-line no-control-regex
+  if (contact !== undefined && (typeof contact !== "string" || contact.trim() === "" || contact.length > 200 || /[\u0000-\u001f\u007f]/.test(contact))) {
+    throw new ConfigError("router.refunds.contact must be a non-empty single-line string of at most 200 characters");
+  }
+  if (policy === "manual" && contact === undefined) throw new ConfigError('router.refunds.contact is required when router.refunds.policy is "manual"');
+  return { policy, ...(contact === undefined ? {} : { contact }) };
 }
 
 const SHA256_HEX = /^[0-9a-f]{64}$/;
@@ -2114,6 +2147,16 @@ export function loadRuntimeConfig(
     }
     privateFactsPort = port;
   }
+  // 返金の運用者の口（`docs/refund-design.md` §7.1）: 明示した時だけ、専用の loopback の port。token は設定に写さない（`src/main.ts` が env から直接読む）。
+  const refundRaw = env["ROUTER_REFUND_OPERATOR_PORT"];
+  let refundOperatorPort: number | undefined;
+  if (refundRaw !== undefined && refundRaw !== "") {
+    const port = /^[0-9]{1,5}$/.test(refundRaw) ? Number(refundRaw) : Number.NaN;
+    if (!Number.isInteger(port) || port < 1 || port > 65_535 || port === httpPort || port === privateFactsPort) {
+      throw new ConfigError("ROUTER_REFUND_OPERATOR_PORT must be an integer in 1..65535 other than ROUTER_HTTP_PORT and ROUTER_PRIVATE_FACTS_PORT");
+    }
+    refundOperatorPort = port;
+  }
 
   const rails = mode === "synthetic"
     ? { synthetic: parseSynthetic(document["synthetic"], router) }
@@ -2133,6 +2176,7 @@ export function loadRuntimeConfig(
       canonicalBaseUrl,
       ...(x402EntryBaseUrl === undefined ? {} : { x402EntryBaseUrl }),
       ...(privateFactsPort === undefined ? {} : { privateFactsPort }),
+      ...(refundOperatorPort === undefined ? {} : { refundOperatorPort }),
     },
     journalPath: env["ROUTER_JOURNAL_PATH"] ?? "runtime/journal.ndjson",
     principals: parsePrincipals(env["ROUTER_PRINCIPAL_TOKENS"]),
