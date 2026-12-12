@@ -25,7 +25,7 @@ Router は上流の Provider の価格を確認し、手数料を足した価格
 | S-2 | 上流が **x402（EVM、EIP-3009 の `exact`）** の Provider への **GET** | 対象 |
 | S-3 | 既存の経路（静的 route、動的プロファイル、秘匿購入、標準入口 `subetha-exact`）の挙動 | **変えない**（golden で固定） |
 | S-4 | 上流への POST | 対象外（価格が本文に依存しないという Provider 側の契約が要る。受け入れてから別の増分） |
-| S-5 | 上流が MPP・Solana の Provider への署名の引き渡し | 対象外（§4 U-4） |
+| S-5 | 上流が MPP・Solana の Provider への署名の引き渡し | 対象外（§4 U-4）。**2026-12-12 以降、MPP の Tempo の `charge` は別の増分で扱う: `docs/handover-mpp-upstream-requirements.md`**。Solana は対象外のまま |
 | S-5b | **上流が SubEtha v2 に対応した Provider（zUSDC を受け、注文ごとに受取先が違う）** | 対象外（D-7）。返す署名の形は同じだが、zUSDC は今 Router の送信の資産ではなく（`src/shared/networks.ts:97` の `outbound: []`）、受取先が読み直しのたびに変わり得るので今の完全一致の規則（FR-H7・FR-H8）に合わず、未払いの価格の確認が上流の注文を作る。買い手が Router に zUSDC で払うこと（D-6）とは別の話 |
 | S-6 | 引き渡した署名が使われたこと・応答が届いたことの検証（zkTLS との組み合わせ） | 対象外（秘匿購入が別の口として残る。組み合わせは次の増分） |
 | S-7 | 予算付きの Agent 委託（発注元 A・受託 B、許可 Provider、通算の上限） | 対象外（本スライスを土台にする次の要件。§4 U-6） |
@@ -173,7 +173,7 @@ Router は上流の Provider の価格を確認し、手数料を足した価格
 | U-1 | （解決済み。通貨は D-6 で両方、USDC の結び付きは D-8。）設計の前の確認の結果: (a) zUSDC は、`subetha-exact` の adapter が額と任意の結び付けの文字列で注文を作れるので、上流の URL を指定する形にできる【事実】（`src/adapters/inbound/subetha-exact.ts:388`）。足すのは設定と配線（今は動的プロファイルで `subetha-exact` を拒む。`src/config.ts:855-857`）、発行の前の release、上限の数え方。facilitator への complete の報告で「署名を引き渡した」をどう送るかは【未確認】（設計で確かめる）。(b) USDC は D-8 のとおり | — |
 | U-2 | この口をどこで動かすか（手元の Router、hosted）。認証は今の Bearer の principal のままか | まず手元の Router で受入まで。hosted は別の承認 |
 | U-3 | POST をいつ足すか | 本スライスの後。上流の契約（価格が本文に依存しない）を受け入れてから |
-| U-4 | 上流が MPP の Provider をどう扱うか | 既存の経路（Router が実行する）をそのまま使う。新しい口には足さない |
+| U-4 | 上流が MPP の Provider をどう扱うか | 本スライスでは、既存の経路（Router が実行する）をそのまま使う。新しい口には足さない。**2026-12-12 のオーナーの決定で変更: 署名を返す形に含める（`docs/handover-mpp-upstream-requirements.md` D-M2）** |
 | U-5 | 署名が URL を固定しないこと（§7）を、ハッカソンの範囲で受け入れるか | 受け入れて開示する（FR-H17）。API が呼ばれたことまで示す必要が出たら秘匿購入と組み合わせる |
 | U-6 | 予算付きの Agent 委託（最初の相談）の 5 つの質問: Router を信用する前提か、応答を発注元も受け取るか、予算の委任の方式、配置、報酬 | 本スライスの後に、この口を土台にして要件を書く |
 | U-7 | ハッカソンの提出期限と、それまでに通す範囲 | 【未確認】期限を本書は知らない |
