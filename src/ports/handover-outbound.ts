@@ -119,6 +119,28 @@ export interface PrepareTempoArgs {
   readonly issueBy: number;
 }
 
+/** 発行した credential（設計 §5.2）。`value` は bearer: journal・射影・診断に書かない。 */
+export interface IssuedTempoCredential {
+  readonly name: "Authorization";
+  readonly value: string;
+  /** `min(validBefore × 1000, challenge の期限)`。 */
+  readonly expiresAtMs: number;
+  /** 署名済みの取引の keccak（Provider の領収の `reference` と照合する値）。 */
+  readonly expectedRef: string;
+}
+
+export type SignTempoOutcome =
+  | { readonly ok: true; readonly issued: IssuedTempoCredential }
+  /** `signed`: 元の鍵が呼ばれた後の失敗か（Router は何も送っていないが、署名が存在し得る。core は発行の予約の後なのでどちらも `unknown` に写す）。 */
+  | { readonly ok: false; readonly reason: string; readonly signed: boolean };
+
+export interface SignTempoOptions {
+  /** 署名の前の記録（journal の行 `handover_tempo_authorization` を書き、fsync まで待つ）。投げたら鍵は呼ばれない。 */
+  readonly beforeSign: (record: HandoverTempoAuthorizationRecord) => Promise<void>;
+  /** 発行の絶対期限（ミリ秒）。 */
+  readonly issueBy: number;
+}
+
 export interface HandoverTempoRail {
   readonly rail: "mpp";
   /**
@@ -131,4 +153,9 @@ export interface HandoverTempoRail {
   sizeBound(profileId: string, offer: DestinationOffer, challenge: unknown): number | undefined;
   /** 取引 P を組む（署名しない。鍵を呼ばない。RPC は一覧の読取だけ）。 */
   prepare(args: PrepareTempoArgs): Promise<PrepareOutcome>;
+  /**
+   * 用意した取引 P に 1 回だけ署名し、独立の検査を通ったものだけを credential にして返す（設計 §5.2・§5.3）。
+   * `prepared` はこの rail の `prepare` が返したものだけ（1 つにつき 1 回）。Tempo へは何も送らない。
+   */
+  sign(prepared: PreparedTempoTransfer, options: SignTempoOptions): Promise<SignTempoOutcome>;
 }

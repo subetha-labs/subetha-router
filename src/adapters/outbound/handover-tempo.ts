@@ -2,7 +2,8 @@
  * 署名を返す形で、上流が MPP（Tempo `tempo/charge` の pull）のときの送信 rail
  * （`docs/handover-mpp-upstream-design.md` §4・§5.1、`docs/handover-mpp-upstream-tasks.md` M-T3）。
  *
- * ここにあるのは「探り・見積もり・大きさの上限・用意」まで。**署名する関数はまだ無い**（M-T4a で足す）。用意（`prepare`）は鍵を呼ばない。
+ * ここにあるのは「探り・見積もり・大きさの上限・用意・署名」。署名は、署名口（`handover-tempo-signer.ts`、M-T4a）と
+ * 署名のあとの独立の検査（`handover-tempo-check.ts`、M-T4b）を通ったものだけを credential にする。用意（`prepare`）は鍵を呼ばない。
  *
  * - SDK の client（`mppx/client` の `tempo.charge`）は使わない。取引 P は Router が全ての欄を決めて組む（設計 §5.2）。
  * - RPC は一覧の 4 つの読取だけ（`HANDOVER_TEMPO_RPC_METHODS`）。それ以外は接続の前に拒否する。
@@ -11,7 +12,7 @@
 
 import { Credential, type Challenge } from "mppx";
 import { TxEnvelopeTempo } from "ox/tempo";
-import { getAddress, maxUint256, type Hex } from "viem";
+import { getAddress, keccak256, maxUint256, type Hex } from "viem";
 
 import type { HandoverMppProfile, HandoverTempoConfig } from "../../config.js";
 import { stableJson } from "../../core/intent.js";
@@ -25,9 +26,12 @@ import {
   type PrepareOutcome,
   type PreparedTempoTransaction,
   type PreparedTempoTransfer,
+  type SignTempoOutcome,
 } from "../../ports/handover-outbound.js";
 import type { DestinationOffer, FeeEstimate, MppTempoCapability } from "../../ports/outbound.js";
-import { baseFeeOf, chainIdOf, estimateTempoTransferFee, FeeEstimateError, feePerGasOf, MPP_DYNAMIC_DEFAULTS } from "./mpp-dynamic.js";
+import { checkRawPreparedTransfer } from "./handover-tempo-check.js";
+import { createPreparedTempoSigner } from "./handover-tempo-signer.js";
+import { baseFeeOf, chainIdOf, estimateTempoTransferFee, FeeEstimateError, feePerGasOf, MPP_DYNAMIC_DEFAULTS, TempoSigningRefusedError } from "./mpp-dynamic.js";
 import { attributionMemoOf, expectedTransferDataOf } from "./private-mpp.js";
 import { allowlistedRpcRequestOf, guardedTempoRpcOf, readTempoCandidates, type TempoCandidate } from "./tempo-shared.js";
 
@@ -144,6 +148,8 @@ export function createHandoverTempoRail(capability: MppTempoCapability, options:
   const monotonicNow = options.monotonicNow ?? ((): number => performance.now());
   /** `discover` が作った handle だけを受ける。 */
   const handles = new WeakSet<object>();
+  /** `prepare` が返し、まだ `sign` に渡されていないもの。 */
+  const preparedTransfers = new WeakSet<object>();
 
   function profileOf(profileId: string): HandoverMppProfile {
     const profile = profiles.get(profileId);
@@ -364,7 +370,50 @@ export function createHandoverTempoRail(capability: MppTempoCapability, options:
         sizeBound,
         record,
       });
+      preparedTransfers.add(prepared);
       return { ok: true, prepared };
+    },
+
+    async sign(prepared, signOptions): Promise<SignTempoOutcome> {
+      // この rail の用意が返したものだけ、1 つにつき 1 回（写し・作り直した object は受けない）。
+      if (typeof prepared !== "object" || prepared === null || !preparedTransfers.has(prepared)) return { ok: false, reason: "handover_prepared_unknown", signed: false };
+      preparedTransfers.delete(prepared);
+      // 対応する鍵は、viem の秘密鍵の local account だけ（渡した serializer の結果の keccak に、その場で署名する実装）。
+      // 一般の Account は、serializer を使わない・別の hash の取り方をすることがあり、署名口の保証が成り立たない。
+      // この 2 つの印は実装を証明しない: 鍵の object を正しく作り、作った後に変えないことは、合成の側（`main.ts`）の前提。
+      // 鍵の object と関数は、待ちの前にここで 1 度だけ読む（待ちの間に capability を差し替えられても、読み直さない）。
+      const heldAccount = capability.account;
+      const held = heldAccount as { readonly type?: unknown; readonly source?: unknown };
+      if (held.type !== "local" || held.source !== "privateKey") return { ok: false, reason: "handover_sign_key_unsupported", signed: false };
+      const heldSignTransaction = heldAccount.signTransaction;
+      if (typeof heldSignTransaction !== "function") return { ok: false, reason: "handover_sign_key_unavailable", signed: false };
+      // 元の鍵が呼ばれたかを記すだけの面（署名の対象は署名口が決める）。`signed` は、鍵の関数を呼ぶ直前に立てる。
+      let signed = false;
+      const key = {
+        address: heldAccount.address,
+        signTransaction: (transaction: never, keyOptions?: never): Promise<Hex> => {
+          signed = true;
+          return heldSignTransaction.call(heldAccount, transaction, keyOptions) as Promise<Hex>;
+        },
+      };
+      const signer = createPreparedTempoSigner({ account: key, prepared, beforeSign: signOptions.beforeSign, now, monotonicNow, issueBy: signOptions.issueBy, limits: { minCredentialLifetimeMs: tempo.minCredentialLifetimeMs } });
+      let raw: Hex;
+      try {
+        // 署名の要求は P そのもの（設計 §5.2）。
+        raw = await signer.sign(prepared.transaction);
+      } catch (error) {
+        return { ok: false, reason: error instanceof TempoSigningRefusedError ? error.reason : "handover_sign_failed", signed };
+      }
+      // 独立の検査（2 つ目の守り）。外れたら値を渡さない。
+      let value: string;
+      try {
+        value = tempoCredentialOf(prepared.challenge, raw, prepared.sender, prepared.transaction.chainId);
+      } catch {
+        return { ok: false, reason: "handover_credential_unserializable", signed };
+      }
+      const checked = checkRawPreparedTransfer(raw, prepared, { value, maxCredentialBytes: tempo.maxCredentialBytes });
+      if (!checked.ok) return { ok: false, reason: `handover_check_${checked.reason}`, signed };
+      return { ok: true, issued: { name: "Authorization", value, expiresAtMs: prepared.expiresAtMs, expectedRef: keccak256(raw) } };
     },
   };
 }
