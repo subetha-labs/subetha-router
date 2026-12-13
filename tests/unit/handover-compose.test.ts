@@ -7,6 +7,9 @@
 import { chmodSync, existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createClient, custom, http } from "viem";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import { tempo as tempoMainnet, tempoModerato } from "viem/tempo/chains";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
 import { ConfigError, loadRuntimeConfig, type RuntimeConfig } from "../../src/config.js";
@@ -19,11 +22,14 @@ import {
   HANDOVER_LEDGER_DIR,
   HANDOVER_RECIPIENT_REFUSALS,
   assertHandoverRecipientsAtStartup,
+  assertHandoverTempoClient,
   assertNoPastHandoverRecipient,
   checkHandoverRecipients,
+  composeHandover,
   composeRails,
   handoverInboundKeyOf,
   handoverProfileIdOfBinding,
+  handoverTempoCapabilityOf,
   startRouter,
   type HandoverRecipientCheckInput,
   type RouterCapabilities,
@@ -66,6 +72,8 @@ const zusdcProfile = (): Doc => ({ id: "ho-zusdc", pay: "zusdc", sourceRail: "su
 interface Setup {
   /** この口のプロファイル（`null` なら `handover` 節そのものが無い）。 */
   readonly profiles?: Doc[] | null;
+  /** `handover` 節に足す・置き換える欄（上流が MPP のプロファイルの `tempo`・予算）。 */
+  readonly handover?: Doc;
   /** 静的 route を足す（x402 受信で `payTo` に受ける）。 */
   readonly staticX402Recipient?: string;
   readonly env?: Record<string, string | undefined>;
@@ -122,6 +130,7 @@ function setup(options: Setup = {}): { env: Record<string, string>; dir: string;
               vaultDir,
               maxStoredCredentials: 64,
               maxStoredBytes: 1_048_576,
+              ...options.handover,
             },
           }),
     },
@@ -500,6 +509,105 @@ describe("設定を付け替えた再起動は起動しない（設計 §5.3、�
   test("この口の受取先が Router の送信鍵のアドレス → 合成の時に起動しない", () => {
     expect(() => compose({ profiles: [usdcProfile(SIGNER.toUpperCase().replace("0X", "0x"))] })).toThrow(HANDOVER_RECIPIENT_REFUSALS.handover_recipient_is_signer);
     expect(() => compose({ profiles: [usdcProfile(SIGNER)] })).toThrow(ConfigError);
+  });
+});
+
+describe("合成: 上流が MPP のプロファイル（`docs/handover-mpp-upstream-design.md` §8）", () => {
+  const MODERATO = "eip155:42431";
+  const PATH_USD = "0x20c0000000000000000000000000000000000000";
+  /** その場で作る試験の鍵（資金は無い。署名には使わない）。 */
+  const TEMPO_ACCOUNT = privateKeyToAccount(generatePrivateKey());
+  const TEMPO_SIGNER = TEMPO_ACCOUNT.address;
+  const RPC_URL = "https://rpc.tempo.other.test";
+  const plainClient = (chain: typeof tempoModerato = tempoModerato) => createClient({ chain, transport: http(RPC_URL, { retryCount: 0 }) });
+  const mppDestination = (): Doc => ({ scheme: "tempo/charge", network: MODERATO, asset: PATH_USD, decimals: 6, feeAsset: PATH_USD, maxFee: "5000" });
+  const usdcMpp = (payTo: string = R): Doc => ({ ...usdcProfile(payTo), id: "ho-usdc-mpp", entry: "usdc-mpp", rail: "mpp", destination: mppDestination() });
+  const zusdcMpp = (): Doc => ({ ...zusdcProfile(), id: "ho-zusdc-mpp", entry: "zusdc-mpp", rail: "mpp", destination: mppDestination() });
+  const MPP_HANDOVER: Doc = {
+    tempo: {},
+    budget: { maxPurchases: 20, buckets: [{ network: BASE, asset: USDC, maxTotal: "1000000", maxPerPurchase: "20000" }, { network: MODERATO, asset: PATH_USD, maxTotal: "1000000", maxPerPurchase: "20000" }] },
+  };
+  /** 実鍵のつもりの Tempo の能力（署名には触れない: rail は作るだけ）。 */
+  const realTempo = (overrides: Record<string, unknown> = {}): NonNullable<RouterCapabilities["mppTempo"]> =>
+    createPayerSpy({ chainId: 42431 }).capability({ kind: "real-key", account: TEMPO_ACCOUNT as never, getClient: () => plainClient() as never, ...overrides } as never);
+  const mixed = (): Doc[] => [usdcProfile(), zusdcProfile(), usdcMpp(), zusdcMpp()];
+
+  test("MPP のプロファイルがあるときだけ Tempo の rail が組まれる。x402 のプロファイルの配線は今と同じ", () => {
+    const { rails } = compose({ profiles: mixed(), handover: MPP_HANDOVER }, capabilitiesOf({ mppTempo: realTempo() }));
+    const wiring = rails.handover!;
+    expect(Object.keys(wiring.inbound).sort()).toEqual(["ho-usdc", "ho-usdc-mpp", "ho-zusdc", "ho-zusdc-mpp"]);
+    // x402 の送信 rail は x402 のプロファイルにだけ。MPP のプロファイルは Tempo の rail（用意と署名だけ。送る口は無い）。
+    expect(Object.keys(wiring.rails).sort()).toEqual(["ho-usdc", "ho-zusdc"]);
+    expect(wiring.tempoRail?.rail).toBe("mpp");
+    for (const method of ["discover", "estimateFee", "sizeBound", "prepare", "sign"] as const) expect(typeof wiring.tempoRail![method]).toBe("function");
+    expect(wiring.tempoRail).not.toHaveProperty("pay");
+    // 送信鍵の検査に Tempo の送信鍵が入る。
+    expect(wiring.recipients.signers).toEqual([{ network: BASE, address: SIGNER }, { network: MODERATO, address: TEMPO_SIGNER }]);
+    // x402 だけの構成では Tempo の rail は無い（今と同じ形）。
+    const plain = compose().rails.handover!;
+    expect(plain).not.toHaveProperty("tempoRail");
+    expect(plain.recipients.signers).toEqual([{ network: BASE, address: SIGNER }]);
+  });
+
+  test("MPP のプロファイルだけの構成でも組める（x402 の送信の署名能力は要らない）", () => {
+    const { evmSigning: _dropped, ...withoutEvm } = capabilitiesOf({ mppTempo: realTempo() });
+    const { rails } = compose({ profiles: [usdcMpp(), zusdcMpp()], handover: MPP_HANDOVER }, withoutEvm);
+    expect(rails.handover!.rails).toEqual({});
+    expect(rails.handover!.tempoRail?.rail).toBe("mpp");
+  });
+
+  test("missing capability: MPP のプロファイルがあるのに Tempo の能力が無い・署名しない fixture → `signer_not_authorized`（起動しない）", () => {
+    const made = setup({ profiles: mixed(), handover: MPP_HANDOVER });
+    const attempt = (capabilities: RouterCapabilities): unknown => composeRails(load(made.env), capabilities, () => {}, () => {});
+    const { mppTempo: _dropped, ...withoutTempo } = capabilitiesOf();
+    // 静的 route の MPP 送信も能力を使うので、この口の検査そのものは `composeHandover` で見る。
+    const config = load(made.env);
+    const deps = { evmByNetwork: new Map([[BASE, REAL_EVM]]), operatorAddresses: [], denyHosts: [], guardedTransport: () => ({ allowLoopback: false, boundsDns: true }) as never, usdcInbound: () => ({ rail: {} }) as never, zusdcInbound: () => ({}) as never };
+    expect(() => composeHandover(config, deps)).toThrow(expect.objectContaining({ code: "signer_not_authorized" }));
+    expect(() => composeHandover(config, { ...deps, mppTempo: createPayerSpy({ chainId: 42431 }).capability() })).toThrow(expect.objectContaining({ code: "signer_not_authorized" }));
+    expect(() => composeHandover(config, { ...deps, mppTempo: realTempo() })).not.toThrow();
+    // 合成の全体でも起動しない。
+    expect(() => attempt(withoutTempo)).toThrow();
+    expect(() => attempt(capabilitiesOf())).toThrow(expect.objectContaining({ code: "signer_not_authorized" }));
+  });
+
+  test("能力が別の chain・local でない account → 起動しない", () => {
+    const made = setup({ profiles: mixed(), handover: MPP_HANDOVER });
+    const config = load(made.env);
+    const profiles = config.router.handover!.profiles.filter((profile) => profile.rail === "mpp") as never;
+    expect(() => handoverTempoCapabilityOf(createPayerSpy({ chainId: 4217 }).capability({ kind: "real-key", account: TEMPO_ACCOUNT as never }), profiles)).toThrow("the Tempo capability is for another chain");
+    // rail の署名口が受けるのは、秘密鍵の local account だけ: json-rpc・印の無い local・署名の関数の無いものは起動しない。
+    const unsupported = "must hold a local private-key account that can sign transactions";
+    expect(() => handoverTempoCapabilityOf(realTempo({ account: { address: TEMPO_SIGNER, type: "json-rpc" } }), profiles)).toThrow(unsupported);
+    expect(() => handoverTempoCapabilityOf(realTempo({ account: { address: TEMPO_SIGNER, type: "local", signTransaction: async () => "0x" } }), profiles)).toThrow(unsupported);
+    expect(() => handoverTempoCapabilityOf(realTempo({ account: { address: TEMPO_SIGNER, type: "local", source: "privateKey" } }), profiles)).toThrow(unsupported);
+    expect(() => handoverTempoCapabilityOf(realTempo({ account: { address: TEMPO_SIGNER, type: "local", source: "custom", signTransaction: async () => "0x" } }), profiles)).toThrow(ConfigError);
+    expect(handoverTempoCapabilityOf(realTempo(), profiles).account.address).toBe(TEMPO_SIGNER);
+  });
+
+  test("起動時の確認: 能力の client は素の http transport・プロファイルの chain、RPC のホストは拒否ホストに申告済み（上流の宛先にできない）", async () => {
+    const declared = capabilitiesOf({ mppTempo: realTempo(), dependencyUrls: [RPC_URL] });
+    const { rails } = compose({ profiles: mixed(), handover: MPP_HANDOVER }, declared);
+    expect(rails.handover!.denyHosts).toContain("rpc.tempo.other.test");
+    await expect(rails.handover!.verify!()).resolves.toBeUndefined();
+    // 申告していない RPC のホスト → 起動しない（そのホストを上流の宛先にできてしまうため）。
+    const undeclared = compose({ profiles: mixed(), handover: MPP_HANDOVER }, capabilitiesOf({ mppTempo: realTempo() })).rails.handover!;
+    await expect(undeclared.verify!()).rejects.toThrow("the Tempo capability's RPC host must be declared in RouterCapabilities.dependencyUrls (handover deny hosts)");
+    await expect(undeclared.verify!()).rejects.toBeInstanceOf(ConfigError);
+    // 素の http でない transport、別の chain の client → 起動しない。
+    const config = load(setup({ profiles: mixed(), handover: MPP_HANDOVER }).env);
+    const profiles = config.router.handover!.profiles.filter((profile) => profile.rail === "mpp") as never;
+    const plainHttp = "must use viem's plain http transport on the profile's chain";
+    await expect(assertHandoverTempoClient(realTempo({ getClient: () => createClient({ chain: tempoModerato, transport: custom({ request: async () => null }) }) }), profiles, ["rpc.tempo.other.test"])).rejects.toThrow(plainHttp);
+    await expect(assertHandoverTempoClient(realTempo({ getClient: () => plainClient(tempoMainnet as never) }), profiles, ["rpc.tempo.other.test"])).rejects.toThrow(plainHttp);
+    await expect(assertHandoverTempoClient(realTempo(), profiles, ["rpc.tempo.other.test"])).resolves.toBeUndefined();
+    await expect(assertHandoverTempoClient(realTempo(), profiles, [])).rejects.toBeInstanceOf(ConfigError);
+    // x402 だけの構成には、この確認そのものが無い。
+    expect(compose().rails.handover).not.toHaveProperty("verify");
+  });
+
+  test("この口の受取先が Tempo の送信鍵のアドレスでも、network が違えば衝突ではない（受取先は Base、送信鍵は Tempo）", () => {
+    expect(() => compose({ profiles: [usdcMpp(TEMPO_SIGNER)], handover: MPP_HANDOVER }, capabilitiesOf({ mppTempo: realTempo() }))).not.toThrow();
   });
 });
 

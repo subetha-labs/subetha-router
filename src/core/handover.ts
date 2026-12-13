@@ -23,7 +23,7 @@ import { COMPLETE_TRANSIENT_REASONS, COMPLETE_UNREPORTED_REASONS, InboundOfferEr
 import type { DestinationOffer } from "../ports/outbound.js";
 import type { IssuedCredential, PrivateDiscovery } from "../ports/private-outbound.js";
 import { HANDOVER_BUDGET_RESERVED_EVENT, type Budget, type DynamicReservation } from "./budget.js";
-import type { HandoverTempoRail } from "../ports/handover-outbound.js";
+import type { HandoverTempoRail, IssuedTempoCredential, PreparedTempoTransfer } from "../ports/handover-outbound.js";
 import { capOf, priceOf } from "./dynamic.js";
 import type { GateLease, GateRejection } from "./dynamic-gate.js";
 import type {
@@ -187,6 +187,19 @@ export function handoverBudgetCheck(limits: BudgetLimits, budget: Pick<Budget, "
 /** 発行する署名のヘッダ（設計 §5.4 の 7）: 名前は固定、値は 1..=3072 B の VCHAR。 */
 const ISSUED_HEADER_NAME = "PAYMENT-SIGNATURE";
 const ISSUED_HEADER_VALUE = /^[\x21-\x7e]+$/;
+/** 上流が MPP の credential のヘッダ（`docs/handover-mpp-upstream-design.md` §5 の 8）: 名前は `Authorization`、値は VCHAR と空白。 */
+const MPP_ISSUED_HEADER_NAME = "Authorization";
+const MPP_ISSUED_HEADER_VALUE = /^[\x20-\x7e]+$/;
+/** 用意の失敗の理由（rail が返す固定の集合。外の値は `handover_prepare_failed` に丸める）。 */
+const PREPARE_FAILURES: ReadonlySet<string> = new Set([
+  "offer_unavailable",
+  "destination_capability_unsupported",
+  "chain_time_unavailable",
+  "fee_estimate_unavailable",
+  "fee_over_cap",
+  "credential_lifetime",
+  "credential_too_large",
+]);
 /** `setTimeout` の上限（これより先の期限は、鳴ったときに測り直す）。 */
 const MAX_TIMER_MS = 2_147_483_647;
 
@@ -871,8 +884,10 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     }
     await stop("issue_after_release", paymentId);
 
-    // 上流が MPP の発行（用意 → 予約 → 署名口 → 独立の検査 → 保管）は、その方式の経路が受け持つ（M-T7c）。それまでは署名しない（未発行）。
-    if (profile.rail === "mpp") return undelivered("handover_issue_unavailable");
+    // 上流が MPP（`docs/handover-mpp-upstream-design.md` §5）: 読み直し・用意・署名は Tempo の rail。順序と行は x402 と同じ骨組みに、用意（予約の前）と署名の前の記録（署名口の中）が足される。
+    const mppRail = profile.rail === "mpp" ? deps.outboundMpp : undefined;
+    const tempoLimits = handover.tempo;
+    if (profile.rail === "mpp" && (mppRail === undefined || tempoLimits === undefined)) return undelivered("offer_unavailable");
 
     // 2. 上流の読み直し（2 回目）: 宛先ホストの枠 → `discover` → 保存した上流の offer と完全一致、`issueBy` の内、設定の指紋。
     const parsed = parseUpstreamUrl(recorded.url, { denyHosts });
@@ -885,7 +900,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     const target = { url: parsed.url, method: "GET" } as const;
     const discovered = await withLease(host.lease, async (): Promise<PrivateDiscovery | undefined> => {
       try {
-        const found = await outbound.discover(profile.profileId, target);
+        const found = await (mppRail === undefined ? outbound.discover(profile.profileId, target) : mppRail.discover(profile.profileId, target));
         return isRecord(found) && Array.isArray(found.offers) ? found : undefined;
       } catch {
         return undefined;
@@ -896,6 +911,28 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     if (!discovered.offers.some((candidate) => stableJson(candidate) === approved)) return undelivered("offer_changed");
     if (!(recorded.issueBy > 0) || now() >= recorded.issueBy) return undelivered("approval_expired");
     if (currentProfileOf(recorded) === undefined) return undelivered("quote_changed");
+
+    // 2b. 上流が MPP: 今の challenge の大きさの見積もり（設計 §4.2）→ 用意（§5.1。署名しない）。どちらの失敗も発行の予約の前（未発行）。
+    let prepared: PreparedTempoTransfer | undefined;
+    if (mppRail !== undefined && tempoLimits !== undefined) {
+      if (!mppCredentialFits(mppRail, profile.profileId, recorded.upstreamOffer, discovered.challenge, tempoLimits.maxCredentialBytes)) return undelivered("credential_too_large");
+      const maxFee = recorded.pricing.maxFee;
+      if (typeof maxFee !== "string" || maxFee === "") return undelivered("handover_prepare_failed");
+      let outcome: unknown;
+      try {
+        outcome = await mppRail.prepare({ profileId: profile.profileId, offer: recorded.upstreamOffer, challenge: discovered.challenge, maxFee, issueBy: recorded.issueBy });
+      } catch {
+        outcome = undefined;
+      }
+      if (!isRecord(outcome)) return undelivered("handover_prepare_failed");
+      if (outcome.ok !== true) {
+        const reason = outcome.reason;
+        return undelivered(typeof reason === "string" && PREPARE_FAILURES.has(reason) ? reason : "handover_prepare_failed");
+      }
+      const candidate = outcome.prepared;
+      if (!isRecord(candidate) || !isRecord(candidate.record) || !Number.isSafeInteger(candidate.expiresAtMs)) return undelivered("handover_prepare_failed");
+      prepared = candidate as unknown as PreparedTempoTransfer;
+    }
     await stop("issue_after_reread", paymentId);
 
     // 3. 受信支払いの識別子（秘匿購入と同じ形・同じ欄。集合は入口をまたいで共有する）。イベントの識別子が無ければ発行しない。
@@ -915,28 +952,62 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     if (now() >= recorded.issueBy || currentProfileOf(recorded) === undefined) return unknown("handover_issue_deadline");
 
     // 6. 署名（送らない。transport に触れない）。
-    let issued: IssuedCredential;
-    try {
-      const outcome = await outbound.issueCredential({ profileId: profile.profileId, offer: recorded.upstreamOffer, target, challenge: discovered.challenge, deadlineMs: recorded.issueBy });
-      if (!isRecord(outcome) || outcome.ok !== true || !isRecord(outcome.issued)) return unknown("handover_issue_failed");
-      issued = outcome.issued;
-    } catch {
-      return unknown("handover_issue_failed");
-    }
-    await stop("issue_after_sign", paymentId);
+    let issued: { readonly name: string; readonly value: string; readonly expiresAtMs: number };
+    if (mppRail !== undefined && prepared !== undefined && tempoLimits !== undefined) {
+      // 上流が MPP: 用意した 1 つの取引だけに署名する（設計 §5.2・§5.3）。署名の前の記録（§5.4）を書くのは、署名口が呼ぶこの `beforeSign` だけ。
+      // 行が耐久に書けなければ投げる（鍵は呼ばれない）。
+      try {
+        const outcome: unknown = await mppRail.sign(prepared, {
+          issueBy: recorded.issueBy,
+          beforeSign: async (record) => {
+            const written = await store.recordHandoverTempoAuthorization(paymentId, record);
+            if (written !== "recorded") throw new Error("handover tempo authorization record was not written");
+          },
+        });
+        if (!isRecord(outcome) || outcome.ok !== true || !isRecord(outcome.issued)) return unknown("handover_issue_failed");
+        issued = outcome.issued as unknown as IssuedTempoCredential;
+      } catch {
+        return unknown("handover_issue_failed");
+      }
+      await stop("issue_after_sign", paymentId);
 
-    // 7. ヘッダの検査と寿命。外れたら値を捨てる（保管にも応答にも出さない）。
-    if (
-      issued.name !== ISSUED_HEADER_NAME ||
-      typeof issued.value !== "string" ||
-      issued.value.length > HANDOVER_MAX_HEADER_VALUE_BYTES ||
-      !ISSUED_HEADER_VALUE.test(issued.value) ||
-      !Number.isSafeInteger(issued.expiresAtMs) ||
-      issued.expiresAtMs <= 0
-    ) {
-      return unknown("handover_header_invalid");
+      // 7. ヘッダの検査（名前 `Authorization`、値は 1..=上限 の VCHAR と空白、期限は用意の値と同じ）と寿命（設計 §5 の 8）。
+      if (
+        issued.name !== MPP_ISSUED_HEADER_NAME ||
+        typeof issued.value !== "string" ||
+        issued.value.length < 1 ||
+        issued.value.length > tempoLimits.maxCredentialBytes ||
+        !MPP_ISSUED_HEADER_VALUE.test(issued.value) ||
+        !Number.isSafeInteger(issued.expiresAtMs) ||
+        issued.expiresAtMs <= 0 ||
+        issued.expiresAtMs !== prepared.expiresAtMs
+      ) {
+        return unknown("handover_header_invalid");
+      }
+      if (issued.expiresAtMs - now() < tempoLimits.minCredentialLifetimeMs) return unknown("handover_credential_lifetime");
+    } else {
+      try {
+        const outcome = await outbound.issueCredential({ profileId: profile.profileId, offer: recorded.upstreamOffer, target, challenge: discovered.challenge, deadlineMs: recorded.issueBy });
+        if (!isRecord(outcome) || outcome.ok !== true || !isRecord(outcome.issued)) return unknown("handover_issue_failed");
+        issued = outcome.issued;
+      } catch {
+        return unknown("handover_issue_failed");
+      }
+      await stop("issue_after_sign", paymentId);
+
+      // 7. ヘッダの検査と寿命。外れたら値を捨てる（保管にも応答にも出さない）。
+      if (
+        issued.name !== ISSUED_HEADER_NAME ||
+        typeof issued.value !== "string" ||
+        issued.value.length > HANDOVER_MAX_HEADER_VALUE_BYTES ||
+        !ISSUED_HEADER_VALUE.test(issued.value) ||
+        !Number.isSafeInteger(issued.expiresAtMs) ||
+        issued.expiresAtMs <= 0
+      ) {
+        return unknown("handover_header_invalid");
+      }
+      if (issued.expiresAtMs - now() < handover.minCredentialLifetimeMs) return unknown("handover_credential_lifetime");
     }
-    if (issued.expiresAtMs - now() < handover.minCredentialLifetimeMs) return unknown("handover_credential_lifetime");
 
     // 8. 保管 → 記録の順（設計 §6.4）。保管に書けなければ値を捨てる（何も残さない）。
     let put: { readonly headerSha256: string; readonly storedBytes: number };

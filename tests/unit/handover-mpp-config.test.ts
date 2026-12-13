@@ -303,13 +303,11 @@ describe("指紋（handoverAuthoritativeTermsOf）", () => {
   });
 });
 
-describe("合成（src/main.ts）はまだ MPP のプロファイルを断る（M-T8 で外す）", () => {
-  test("rail: mpp のプロファイルがあれば ConfigError", () => {
+describe("合成（src/main.ts）が受けるプロファイル（M-T8）", () => {
+  test("rail: mpp のプロファイルは断らない（合成できる。能力の検査は `tests/unit/handover-compose.test.ts`）", () => {
     const config = parseRouterConfig(withMpp([usdcX402(), usdcMpp()]));
-    expect(() => assertHandoverProfilesSupported(config.handover)).toThrow(ConfigError);
-    expect(() => assertHandoverProfilesSupported(config.handover)).toThrow('handover.profiles.ho-usdc-mpp: rail "mpp" is not supported yet');
-    // 合成の関数そのものも、依存（能力・transport）に触れる前に断る。
-    expect(() => composeHandover({ router: config } as never, {} as never)).toThrow('handover.profiles.ho-usdc-mpp: rail "mpp" is not supported yet');
+    expect(() => assertHandoverProfilesSupported(config.handover)).not.toThrow();
+    expect(() => assertHandoverProfilesSupported(parsed(withMpp()))).not.toThrow();
   });
   test("crossed entry: x402 で pay と entry が食い違うプロファイルは、今の入口からは引けず（pay と entry の両方が一致するものだけ）、起動もしない", () => {
     // `pay: "zusdc", entry: "usdc"`: `/usdc` から zUSDC の注文を作らせない（レビュー R-a 1）。
