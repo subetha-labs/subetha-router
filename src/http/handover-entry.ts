@@ -32,8 +32,11 @@ export function isHandoverEntryPath(segments: readonly string[]): boolean {
   return segments[0] === X402_ENTRY_PREFIX && segments[1] === "v1" && segments[2] === HANDOVER_ENTRY_SEGMENT;
 }
 
-/** `{pay}` の形（どのプロファイルがあるかは core が決める）。 */
-const PAY = /^[a-z0-9]{1,16}$/;
+/**
+ * `{pay}`（入口の名前）の形。どのプロファイルがあるかは core が決める。設定の入口の名前と同じ形
+ *（`docs/handover-mpp-upstream-design.md` §3: `usdc-mpp` などの `-` を含む名前を通す）。
+ */
+const PAY = /^[a-z0-9][a-z0-9-]{0,31}$/;
 /** `{order}`: 小文字の hex ちょうど 64 字。 */
 const ORDER = /^[0-9a-f]{64}$/;
 const BASE64URL = /^[A-Za-z0-9_-]+$/;

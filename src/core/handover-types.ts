@@ -11,6 +11,7 @@
 
 import type { HandoverConfig } from "../config.js";
 import type { InboundOffer, InboundRail, OfferRefusalDetail } from "../ports/inbound.js";
+import type { HandoverTempoRail } from "../ports/handover-outbound.js";
 import type { PrivateOutboundRail } from "../ports/private-outbound.js";
 import type { DiagnosticsSink } from "../shared/diagnostics.js";
 import type { Budget } from "./budget.js";
@@ -34,6 +35,10 @@ export interface HandoverPricing {
   readonly converted: string;
   readonly fee: string;
   readonly total: string;
+  /** 上流が MPP の注文だけ: 注文が決めた、Router の鍵が払うガス代の上限（cap）。手数料は `max(規則の手数料, cap)`。 */
+  readonly maxFee?: string;
+  /** 上流が MPP の注文だけ: 注文の時点の見積もり。 */
+  readonly estimate?: { readonly gas: string; readonly maxFeePerGas: string; readonly bound: string; readonly atMs: number };
 }
 
 /** 開示の 1 項（設計 §8、要件 FR-H17）。`id` は固定の語、`text` は固定の文。 */
@@ -172,6 +177,7 @@ export interface HandoverUnavailable {
     | "budget_blocked"
     | "deadline_exceeds_retention"
     | "inbound_unavailable"
+    | "outbound_unavailable"
     | "record_invalid"
     | "journal_unavailable";
 }
@@ -188,7 +194,8 @@ export type HandoverOrderRefusal =
   | HandoverCapacity
   | HandoverUnavailable
   /** 上流の読み取りの失敗（502）。`offer_unavailable` = 読めない、`no_matching_offer` = 条件に合う offer が無い（`maxUpstreamAmount` 超過を含む）、`amount_unrepresentable` = 額が表せない。 */
-  | { readonly kind: "upstream_failed"; readonly reason: "offer_unavailable" | "no_matching_offer" | "amount_unrepresentable" }
+  // 上流が MPP の入口だけ: `credential_too_large` = credential の長さの見積もりが上限を超える、`fee_unavailable` = ガス代を見積もれない、`fee_over_limit` = ガス代の上限が設定の上限を超える。
+  | { readonly kind: "upstream_failed"; readonly reason: "offer_unavailable" | "no_matching_offer" | "amount_unrepresentable" | "credential_too_large" | "fee_unavailable" | "fee_over_limit" }
   /** 1 件の上限・予算の区分（503。予約はしていない）。 */
   | { readonly kind: "over_limit"; readonly reason: "bucket_not_allowed" | "per_purchase_limit" | "bucket_limit" | "purchase_count_limit" | "invalid_budget_limit" }
   /** 受信の offer を作れなかった（503。`order_exists`・`order_window_short` を含む）。 */
@@ -261,6 +268,12 @@ export interface HandoverDescription {
     readonly destination: { readonly scheme: string; readonly network: string; readonly asset: string; readonly decimals: number };
     readonly maxUpstreamAmount: string;
     readonly fee: { readonly flat: string; readonly bps: number; readonly min: string };
+    /** 上流が MPP の入口だけ: 入口の名前（URL の `{entry}`）。x402 の入口には無い（入口の名前 = `pay`）。 */
+    readonly entry?: string;
+    /** 上流が MPP の入口だけ。欄が無いこと = x402。 */
+    readonly upstreamRail?: "mpp";
+    /** 上流が MPP の入口だけ: 価格に含めるガス代の上限（受け取る資産の最小単位）。 */
+    readonly maxFee?: string;
     readonly disclosures: readonly HandoverDisclosure[];
   }[];
   readonly acceptSeconds: number;
@@ -340,6 +353,11 @@ export interface HandoverCoreDeps {
   readonly inbound: Readonly<Record<string, HandoverInbound>>;
   /** 送信 rail（`createHandoverX402Rail`: `discover`・`issueCredential`・`checkReceipt`）。 */
   readonly outbound: PrivateOutboundRail;
+  /**
+   * 上流が MPP（Tempo の `tempo/charge`）のプロファイルの送信 rail（`docs/handover-mpp-upstream-design.md` §8）。
+   * `rail: "mpp"` のプロファイルがあるときは必須（無ければ core は起動しない）。x402 の rail（`outbound`）は今のまま。
+   */
+  readonly outboundMpp?: HandoverTempoRail | undefined;
   readonly now: () => number;
   readonly nextPaymentId: () => string;
   /** 乱数（既定は `node:crypto`）。`gen`（16 bytes）に使う。 */

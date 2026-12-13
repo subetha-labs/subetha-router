@@ -17,13 +17,14 @@
 
 import { createHash, randomBytes as cryptoRandomBytes, timingSafeEqual } from "node:crypto";
 
-import { handoverAuthoritativeTermsOf, handoverProfileOf, type BudgetLimits, type DynamicProfile, type HandoverProfile } from "../config.js";
+import { handoverAuthoritativeTermsOf, handoverProfileByEntryOf, handoverProfileOf, type BudgetLimits, type DynamicProfile, type HandoverProfile } from "../config.js";
 import { parseUpstreamUrl } from "../net/upstream-url.js";
 import { COMPLETE_TRANSIENT_REASONS, COMPLETE_UNREPORTED_REASONS, InboundOfferError, OFFER_REFUSAL_DETAILS, type InboundOffer, type InboundVerifyResult, type OfferRefusalDetail, type PaymentCredential } from "../ports/inbound.js";
 import type { DestinationOffer } from "../ports/outbound.js";
 import type { IssuedCredential, PrivateDiscovery } from "../ports/private-outbound.js";
 import { HANDOVER_BUDGET_RESERVED_EVENT, type Budget, type DynamicReservation } from "./budget.js";
-import { priceOf } from "./dynamic.js";
+import type { HandoverTempoRail } from "../ports/handover-outbound.js";
+import { capOf, priceOf } from "./dynamic.js";
 import type { GateLease, GateRejection } from "./dynamic-gate.js";
 import type {
   HandoverCore,
@@ -49,7 +50,7 @@ import type {
   HandoverUnavailable,
 } from "./handover-types.js";
 import { HANDOVER_MAX_HEADER_VALUE_BYTES } from "./handover-vault.js";
-import { fingerprintOf, handoverProjectionOf, stableJson, toPublicStatus, type Intent, type IntentHandover } from "./intent.js";
+import { fingerprintOf, handoverEntryOf, handoverProjectionOf, stableJson, toPublicStatus, type Intent, type IntentHandover } from "./intent.js";
 import { standardCredentialDigest } from "./orchestrator.js";
 import { LedgerDuplicateError, LedgerLifetimeError, LedgerRecordTooLargeError, MAX_QUOTE_LIFETIME_MS, type LedgerQuote } from "./quote-ledger.js";
 import { handoverBindingOf, handoverCreatedPatch, handoverFieldsOf } from "./store.js";
@@ -117,23 +118,45 @@ export const HANDOVER_USDC_DISCLOSURE: HandoverDisclosure = Object.freeze({
   text: "With USDC the payment signature is not cryptographically bound to this order: whoever holds it can present it to another USDC order of the same amount whose order value and principal they know.",
 });
 
-export function handoverDisclosuresOf(pay: HandoverPay): readonly HandoverDisclosure[] {
-  return pay === "usdc" ? [...HANDOVER_DISCLOSURES, HANDOVER_USDC_DISCLOSURE] : HANDOVER_DISCLOSURES;
+/** x402 の集合のうち、上流が MPP の入口でも使う 5 つ（`docs/handover-mpp-upstream-design.md` §6）。 */
+const MPP_SHARED_DISCLOSURE_IDS: ReadonlySet<string> = new Set(["may_pay_without_credential", "issued_once_not_executed_once", "router_does_not_see_upstream", "payer_is_router_key", "order_value_is_secret"]);
+
+/**
+ * 上流が MPP（Tempo の `tempo/charge`）の入口の開示（要件 FR-M13）。x402 の集合を**差し替える**（x402 の集合は変えない）:
+ * 共通の 5 つ + この入口の 5 つ。
+ */
+export const HANDOVER_MPP_DISCLOSURES: readonly HandoverDisclosure[] = Object.freeze([
+  ...HANDOVER_DISCLOSURES.filter((entry) => MPP_SHARED_DISCLOSURE_IDS.has(entry.id)),
+  ...[
+    { id: "no_refund_mpp", text: "There are no refunds on this entry, including where the deployment otherwise handles refund requests by hand." },
+    { id: "credential_expires_minutes", text: "The credential expires a few minutes after it is issued (expiresAt). After that it cannot be used. An expired credential is neither proof that nothing was paid nor a refund." },
+    { id: "bound_to_one_challenge", text: "The credential is bound to one challenge of the upstream. Whether the upstream binds that challenge to a URL or a request body depends on the upstream." },
+    { id: "anyone_can_broadcast", text: "The credential contains a signed transaction that anyone can broadcast. Once broadcast the transfer takes place, but the upstream may still not return data. Do not disclose the value." },
+    { id: "upstream_failure_not_proof", text: "A refusal, a lost response or a timeout from the upstream is not proof that no transfer took place. The Router does not issue a replacement credential." },
+  ].map((entry) => Object.freeze(entry)),
+]);
+
+/** 開示の集合。`rail` を省けば x402（今と同じ）。 */
+export function handoverDisclosuresOf(pay: HandoverPay, rail?: "mpp"): readonly HandoverDisclosure[] {
+  const base = rail === "mpp" ? HANDOVER_MPP_DISCLOSURES : HANDOVER_DISCLOSURES;
+  return pay === "usdc" ? [...base, HANDOVER_USDC_DISCLOSURE] : base;
 }
 
-/** `402` の `resource.url`（設計 §3）。注文の値と上流の URL を含まない。 */
-export function handoverResourceUrlOf(canonicalBaseUrl: string, pay: HandoverPay): string {
-  return `${canonicalBaseUrl.replace(/\/+$/, "")}/x402/v1/handover/${pay}`;
+/** `402` の `resource.url`（設計 §3）。入口の名前まで。注文の値と上流の URL を含まない。 */
+export function handoverResourceUrlOf(canonicalBaseUrl: string, entry: string): string {
+  return `${canonicalBaseUrl.replace(/\/+$/, "")}/x402/v1/handover/${entry}`;
 }
 
 /** この口の予算の予約の区分（設計 §5.1 の 9。動的の `reservationOf` と同じ見方: 受信額と上流の元本）。 */
 export function handoverReservationOf(profile: HandoverProfile, pricing: HandoverPricing): DynamicReservation {
-  return {
-    legs: [
-      { network: profile.source.network, asset: profile.source.asset, amount: pricing.total },
-      { network: profile.destination.network, asset: profile.destination.asset, amount: pricing.upstreamAmount },
-    ],
-  };
+  const legs = [
+    { network: profile.source.network, asset: profile.source.asset, amount: pricing.total },
+    { network: profile.destination.network, asset: profile.destination.asset, amount: pricing.upstreamAmount },
+  ];
+  // 上流が MPP: Router の鍵が払うガス代の上限も数える（`docs/handover-mpp-upstream-design.md` §4.4）。
+  // `feeAsset` は `destination.asset` と同じなので、上流の額と同じバケットに合算される。
+  if (profile.rail === "mpp") legs.push({ network: profile.destination.network, asset: profile.destination.feeAsset, amount: pricing.maxFee ?? profile.destination.maxFee });
+  return { legs };
 }
 
 type BudgetRefusal = "bucket_not_allowed" | "per_purchase_limit" | "bucket_limit" | "purchase_count_limit" | "invalid_budget_limit";
@@ -212,6 +235,20 @@ class JournalWriteError extends Error {
   }
 }
 
+/**
+ * 上流が MPP: その offer の challenge の credential の長さの見積もりが、設定の上限の内か（`docs/handover-mpp-upstream-design.md` §4.2）。
+ * 見積もれない（該当の challenge が無い・rail が投げる・数でない）ものは「入らない」（fail closed）。鍵も RPC も使わない。
+ */
+function mppCredentialFits(rail: HandoverTempoRail, profileId: string, offer: DestinationOffer, challenge: unknown, maxCredentialBytes: number): boolean {
+  let size: unknown;
+  try {
+    size = rail.sizeBound(profileId, offer, challenge);
+  } catch {
+    return false;
+  }
+  return typeof size === "number" && Number.isSafeInteger(size) && size > 0 && size <= maxCredentialBytes;
+}
+
 // `priceOf` の引数の型は `DynamicProfile` だが、読むのは `source.decimals`・`destination.decimals`・`fee` だけ（`dynamic.ts`）。
 function pricingViewOf(profile: HandoverProfile): DynamicProfile {
   return profile as unknown as DynamicProfile;
@@ -263,8 +300,8 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
 
   // 構成の検査: プロファイルごとに受信 rail があること。x402 の受信は `maxTimeoutSeconds` が要る（注文の受信の期限。設計 §4.2）。
   for (const profile of handover.profiles) {
-    // 上流が MPP のプロファイルはこの core ではまだ扱わない（`docs/handover-mpp-upstream-tasks.md` M-T1。M-T7a で置き換える）。
-    if (profile.rail !== "x402") throw new Error(`handover profile ${profile.profileId}: rail "${profile.rail}" is not supported`);
+    // 上流が MPP のプロファイルは、その方式の送信 rail（`outboundMpp`）があるときだけ（無ければ起動しない）。
+    if (profile.rail === "mpp" && deps.outboundMpp === undefined) throw new Error(`handover profile ${profile.profileId}: rail "mpp" needs the Tempo outbound rail`);
     const inbound = deps.inbound[profile.profileId];
     if (inbound === undefined) throw new Error(`handover profile ${profile.profileId} has no inbound rail`);
     if (profile.sourceRail === "x402" && !(Number.isSafeInteger(inbound.maxTimeoutSeconds) && (inbound.maxTimeoutSeconds as number) > 0)) {
@@ -329,8 +366,13 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
       header: { name: headerName, value: headerValue },
       expiresAt: expiresAtMs,
       view: handoverViewOf(intent, now()),
-      disclosures: handoverDisclosuresOf(intent.handover?.pay ?? "usdc"),
+      disclosures: disclosuresOf(intent.handover),
     };
+  }
+
+  /** 注文の記録からの開示（方式ごとの集合）。記録が読めない注文は方式が分からないので、今と同じ x402・USDC の集合。 */
+  function disclosuresOf(recorded: IntentHandover | undefined): readonly HandoverDisclosure[] {
+    return handoverDisclosuresOf(recorded?.pay ?? "usdc", recorded?.rail);
   }
 
   /**
@@ -339,7 +381,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
   function stateOfPromoted(intent: Intent): HandoverStateResult {
     const nowMs = now();
     const view = handoverViewOf(intent, nowMs);
-    const disclosures = handoverDisclosuresOf(intent.handover?.pay ?? "usdc");
+    const disclosures = disclosuresOf(intent.handover);
     switch (intent.status) {
       case "credential_issued":
         if (view.handover === undefined || view.handover.artifact !== "stored") return { kind: "handover_credential_expired", view };
@@ -396,14 +438,15 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     }
     if (found.kind === "promoted") {
       const recorded = found.intent.handover;
-      // 記録が読めない（`handoverInvalid`）注文は `pay`・上流を照合できない。状態だけを返す（射影は付かない）。
-      if (recorded !== undefined && (recorded.pay !== pay || recorded.url !== url)) return { kind: "order_mismatch" };
+      // 記録が読めない（`handoverInvalid`）注文は入口・上流を照合できない。状態だけを返す（射影は付かない）。
+      // 比べるのは入口の名前（`docs/handover-mpp-upstream-design.md` §3。x402 の注文では `pay` と同じ値）。
+      if (recorded !== undefined && (handoverEntryOf(recorded) !== pay || recorded.url !== url)) return { kind: "order_mismatch" };
       return stateOfPromoted(found.intent);
     }
     const recorded = handoverFieldsOf(found.quote.record).handover;
     // 控えの行が読めない: その値の注文は「ある」が使えない。期限で消えるまで開いたまま（新しい注文を重ねない）。
     if (recorded === undefined) return { kind: "order_open" };
-    if (recorded.pay !== pay || recorded.url !== url) return { kind: "order_mismatch" };
+    if (handoverEntryOf(recorded) !== pay || recorded.url !== url) return { kind: "order_mismatch" };
     return { kind: "order_open" };
   }
 
@@ -423,8 +466,14 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     const refuse = (refusal: HandoverOrderRefusal): HandoverOrderRefusal => refusal;
     // 受付は再起動の照合（`reconcile`）が済むまで開かない（設計 §8）。保管の数え直しが済んだ印で見る。
     if (!vault.snapshot().reconciled) return refuse({ kind: "handover_unavailable", reason: "not_reconciled" });
-    const profile = handoverProfileOf(handover, input.pay);
+    // 入口の名前（URL の `{entry}`。一意）でプロファイルを引く。x402 の入口は今と同じ決まり（`entry` が `pay` と同じもの）。
+    const byEntry = handoverProfileByEntryOf(handover, input.pay);
+    const profile = byEntry?.rail === "mpp" ? byEntry : handoverProfileOf(handover, input.pay);
     if (profile === undefined) return refuse({ kind: "unknown_pay" });
+    // 上流が MPP の注文は、その方式の送信 rail と `handover.tempo` があるときだけ（構成の検査で確かめてある。ここでも閉じる）。
+    const mppRail = profile.rail === "mpp" ? deps.outboundMpp : undefined;
+    const tempoLimits = profile.rail === "mpp" ? handover.tempo : undefined;
+    if (profile.rail === "mpp" && (mppRail === undefined || tempoLimits === undefined)) return refuse({ kind: "handover_unavailable", reason: "outbound_unavailable" });
     const parsed = parseUpstreamUrl(input.url, { denyHosts });
     if (!parsed.ok) return refuse({ kind: "invalid_upstream_url", reason: parsed.reason });
     // 期限の整合: 未払いの注文は `issueBy` まで控えに置く。控えが持てる寿命を超える設定では注文を作らない。
@@ -449,16 +498,18 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
       // 上流の読み取り（設計 §4 の 4）: 宛先ホストの枠を取ってから送り、読み終えたら返す。
       const host = gate.admitHost(parsed.host);
       if (!host.ok) return refuse({ kind: "rate_limited", reason: host.reason, retryAfterMs: retryAfterOf(host.reason, now()) });
-      const offers = await withLease(host.lease, async (): Promise<readonly DestinationOffer[] | undefined> => {
+      const read = await withLease(host.lease, async (): Promise<{ readonly offers: readonly DestinationOffer[]; readonly challenge: unknown } | undefined> => {
         await stop("order_before_discover");
         try {
-          const discovered = (await outbound.discover(profile.profileId, { url: parsed.url, method: "GET" })).offers;
-          return Array.isArray(discovered) ? discovered : undefined;
+          const found = await (mppRail === undefined ? outbound.discover(profile.profileId, { url: parsed.url, method: "GET" }) : mppRail.discover(profile.profileId, { url: parsed.url, method: "GET" }));
+          const discovered = found.offers;
+          return Array.isArray(discovered) ? { offers: discovered, challenge: found.challenge } : undefined;
         } catch {
           return undefined;
         }
       });
-      if (offers === undefined) return refuse({ kind: "upstream_failed", reason: "offer_unavailable" });
+      if (read === undefined) return refuse({ kind: "upstream_failed", reason: "offer_unavailable" });
+      const offers = read.offers;
       // 動的と同じ規則（`dynamic.ts` の quote）: adapter が検査を通したものの先頭。支払いの欄だけもう一度見る。
       const selected = offers.find(
         (offer) =>
@@ -470,10 +521,40 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
       );
       if (selected === undefined) return refuse({ kind: "upstream_failed", reason: "no_matching_offer" });
 
+      // 上流が MPP（`docs/handover-mpp-upstream-design.md` §4.2・§4.3）: 大きさの見積もり → 手数料の見積もり → cap。
+      // 見積もりの RPC は外部への読取なので、門の quote の受付（この lease）の内側でだけ行う（宛先ホストの枠は返した後）。
+      let cap: { readonly maxFee: string; readonly estimate: { readonly gas: string; readonly maxFeePerGas: string; readonly bound: string; readonly atMs: number } } | undefined;
+      if (profile.rail === "mpp" && mppRail !== undefined && tempoLimits !== undefined) {
+        if (!mppCredentialFits(mppRail, profile.profileId, selected, read.challenge, tempoLimits.maxCredentialBytes)) return refuse({ kind: "upstream_failed", reason: "credential_too_large" });
+        let estimated: unknown;
+        try {
+          estimated = await mppRail.estimateFee(profile.profileId, selected, read.challenge);
+        } catch {
+          return refuse({ kind: "upstream_failed", reason: "fee_unavailable" });
+        }
+        const gas = isRecord(estimated) ? estimated["gas"] : undefined;
+        const maxFeePerGas = isRecord(estimated) ? estimated["maxFeePerGas"] : undefined;
+        const bound = isRecord(estimated) ? estimated["bound"] : undefined;
+        if (typeof gas !== "string" || typeof maxFeePerGas !== "string" || typeof bound !== "string" || !AMOUNT_PATTERN.test(gas) || !AMOUNT_PATTERN.test(maxFeePerGas) || !AMOUNT_PATTERN.test(bound)) {
+          return refuse({ kind: "upstream_failed", reason: "fee_unavailable" });
+        }
+        const maxFee = capOf(pricingViewOf(profile), bound);
+        if (maxFee === undefined) return refuse({ kind: "upstream_failed", reason: "fee_unavailable" });
+        // cap が設定の上限を超える注文は作らない（402 にしない。要件 AC-M8 の前半）。
+        if (BigInt(maxFee) > BigInt(profile.destination.maxFee)) return refuse({ kind: "upstream_failed", reason: "fee_over_limit" });
+        cap = { maxFee, estimate: { gas, maxFeePerGas, bound, atMs: now() } };
+      }
+
       // 価格（設計 §4 の 5）と、1 件の上限・予算の区分（検査だけ）。
-      const priced = priceOf(pricingViewOf(profile), selected.amount);
+      const priced = priceOf(pricingViewOf(profile), selected.amount, cap);
       if (priced === undefined) return refuse({ kind: "upstream_failed", reason: "amount_unrepresentable" });
-      const pricing: HandoverPricing = { upstreamAmount: priced.upstreamAmount, converted: priced.converted, fee: priced.fee, total: priced.total };
+      const pricing: HandoverPricing = {
+        upstreamAmount: priced.upstreamAmount,
+        converted: priced.converted,
+        fee: priced.fee,
+        total: priced.total,
+        ...(cap === undefined ? {} : { maxFee: cap.maxFee, estimate: cap.estimate }),
+      };
       const overLimit = handoverBudgetCheck(handover.budget, budget, handoverReservationOf(profile, pricing));
       if (overLimit !== undefined) return refuse({ kind: "over_limit", reason: overLimit });
 
@@ -549,6 +630,8 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
         handover: {
           orderDigest,
           pay: profile.pay,
+          // 入口の名前と方式は、上流が MPP の注文にだけ書く（x402 の行は 1 欄も変えない）。
+          ...(profile.rail === "mpp" ? { entry: profile.entry, rail: "mpp" as const } : {}),
           profileId: profile.profileId,
           url: parsed.url,
           gen,
@@ -584,12 +667,12 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
         paymentId: written.paymentId,
         pay: stored.pay,
         profileId: stored.profileId,
-        resourceUrl: handoverResourceUrlOf(deps.canonicalBaseUrl, stored.pay),
+        resourceUrl: handoverResourceUrlOf(deps.canonicalBaseUrl, handoverEntryOf(stored)),
         offer: writtenOffer,
         upstream: { url: stored.url, method: "GET" },
         pricing: stored.pricing,
         deadlines: { acceptBy: stored.acceptBy, offerExpiresAt: writtenOffer.extra.expiresAt * 1000, issueBy: stored.issueBy },
-        disclosures: handoverDisclosuresOf(stored.pay),
+        disclosures: disclosuresOf(stored),
       };
     });
   }
@@ -640,6 +723,15 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     }
   }
 
+  /**
+   * 保管の枠を取る（設計 §5.1 の 4）。x402 の注文は今と同じ呼び出し（上限を渡さない = 3072）。
+   * 上流が MPP の注文は、方式の 1 件の上限（`handover.tempo.maxCredentialBytes`）で取る（`docs/handover-mpp-upstream-design.md` §6）。
+   */
+  function reserveVault(paymentId: string, profile: HandoverProfile): boolean {
+    if (profile.rail !== "mpp") return vault.reserve(paymentId);
+    return handover.tempo === undefined ? false : vault.reserve(paymentId, handover.tempo.maxCredentialBytes);
+  }
+
   /** 保管の枠を返す（設計 §5.1 の 4）。返せなければ枠は保たれたまま（保管の設計どおり）で、固定の文を残す。 */
   function releaseVault(paymentId: string): void {
     let released = false;
@@ -654,8 +746,9 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
   /** 注文の時点の設定が今の設定と同じか（設計 §2 の指紋）。同じなら今のプロファイル。 */
   function currentProfileOf(recorded: IntentHandover): HandoverProfile | undefined {
     const profile = handover.profiles.find((candidate) => candidate.profileId === recorded.profileId);
-    // 上流が MPP のプロファイルはまだ扱わない（構成の検査で既に断っている。ここでも「同じ条件ではない」として扱う）。
-    if (profile === undefined || profile.rail !== "x402" || profile.pay !== recorded.pay) return undefined;
+    // 方式（x402 / MPP）・`pay`・入口の名前が注文と同じプロファイルだけ。上流が MPP なら、その方式の rail と `handover.tempo` があること。
+    if (profile === undefined || (profile.rail === "mpp") !== (recorded.rail === "mpp") || profile.pay !== recorded.pay || profile.entry !== handoverEntryOf(recorded)) return undefined;
+    if (profile.rail === "mpp" && (deps.outboundMpp === undefined || handover.tempo === undefined)) return undefined;
     return recorded.termsFingerprint === fingerprintOf(handoverAuthoritativeTermsOf(profile, handover)) ? profile : undefined;
   }
 
@@ -778,6 +871,9 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     }
     await stop("issue_after_release", paymentId);
 
+    // 上流が MPP の発行（用意 → 予約 → 署名口 → 独立の検査 → 保管）は、その方式の経路が受け持つ（M-T7c）。それまでは署名しない（未発行）。
+    if (profile.rail === "mpp") return undelivered("handover_issue_unavailable");
+
     // 2. 上流の読み直し（2 回目）: 宛先ホストの枠 → `discover` → 保存した上流の offer と完全一致、`issueBy` の内、設定の指紋。
     const parsed = parseUpstreamUrl(recorded.url, { denyHosts });
     if (!parsed.ok) return undelivered("offer_unavailable");
@@ -890,7 +986,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     return {
       kind: "paid_no_credential",
       view: { ...view, status: "unknown", terminalReason: reason, legs: { source: view.legs.source, issuance: view.legs.issuance === "none" ? issuance : view.legs.issuance } },
-      disclosures: handoverDisclosuresOf(intent.handover?.pay ?? "usdc"),
+      disclosures: disclosuresOf(intent.handover),
     };
   }
 
@@ -1084,17 +1180,24 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
       note?.(`handover upstream re-read was not admitted by the destination gate (paymentId=${paymentId})`);
       return notSent("offer_unavailable");
     }
-    const offers = await withLease(host.lease, async (): Promise<readonly DestinationOffer[] | undefined> => {
+    const mppRail = profile.rail === "mpp" ? deps.outboundMpp : undefined;
+    if (profile.rail === "mpp" && (mppRail === undefined || handover.tempo === undefined)) return notSent("offer_unavailable");
+    const read = await withLease(host.lease, async (): Promise<{ readonly offers: readonly DestinationOffer[]; readonly challenge: unknown } | undefined> => {
       try {
-        const discovered = (await outbound.discover(profile.profileId, { url: parsed.url, method: "GET" })).offers;
-        return Array.isArray(discovered) ? discovered : undefined;
+        const found = await (mppRail === undefined ? outbound.discover(profile.profileId, { url: parsed.url, method: "GET" }) : mppRail.discover(profile.profileId, { url: parsed.url, method: "GET" }));
+        const discovered = found.offers;
+        return Array.isArray(discovered) ? { offers: discovered, challenge: found.challenge } : undefined;
       } catch {
         return undefined;
       }
     });
-    if (offers === undefined) return notSent("offer_unavailable");
+    if (read === undefined) return notSent("offer_unavailable");
     const approved = stableJson(recorded.upstreamOffer);
-    if (!offers.some((candidate) => stableJson(candidate) === approved)) return notSent("offer_changed");
+    if (!read.offers.some((candidate) => stableJson(candidate) === approved)) return notSent("offer_changed");
+    // 上流が MPP: 今の challenge の credential の長さの見積もりが上限を超えるなら、settle を始めない（`docs/handover-mpp-upstream-design.md` §4.2）。
+    if (mppRail !== undefined && handover.tempo !== undefined && !mppCredentialFits(mppRail, profile.profileId, recorded.upstreamOffer, read.challenge, handover.tempo.maxCredentialBytes)) {
+      return notSent("offer_unavailable");
+    }
     await stop("purchase_after_reread", paymentId);
 
     // 7. `source_pending`（**verify の前**。ここから先で止まれば、再起動の後は受信レグ `unknown`: verify を送ったかもしれない）。
@@ -1195,19 +1298,22 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     const unpaid = found.kind === "unpaid" ? found.quote : undefined;
     const paymentId = promoted !== undefined ? promoted.paymentId : (unpaid as LedgerQuote).paymentId;
     const recorded = promoted !== undefined ? promoted.handover : handoverFieldsOf((unpaid as LedgerQuote).record).handover;
-    const refuse = (reason: HandoverNotAcceptedReason, pay: HandoverPay, presentedValidBefore?: number): HandoverPurchaseResult => ({
+    const refuseWith = (reason: HandoverNotAcceptedReason, disclosures: readonly HandoverDisclosure[], presentedValidBefore?: number): HandoverPurchaseResult => ({
       kind: "payment_not_accepted",
       reason,
       paymentId,
       ...(presentedValidBefore === undefined ? {} : { presentedValidBefore }),
-      disclosures: handoverDisclosuresOf(pay),
+      disclosures,
     });
     if (recorded === undefined) {
       // 記録が読めない注文は実行しない。昇格済みで先へ進んだものは状態だけを返す。
       if (promoted !== undefined && promoted.status !== "created") return stateOfPromoted(promoted);
-      return refuse("order_unreadable", input.pay === "zusdc" ? "zusdc" : "usdc");
+      // 方式が分からないので、開示は入口の今のプロファイルから（無ければ今と同じ x402 の集合）。
+      const entryProfile = handoverProfileByEntryOf(handover, input.pay);
+      return refuseWith("order_unreadable", entryProfile === undefined ? handoverDisclosuresOf(input.pay === "zusdc" ? "zusdc" : "usdc") : handoverDisclosuresOf(entryProfile.pay, entryProfile.rail === "mpp" ? "mpp" : undefined));
     }
-    if (recorded.pay !== input.pay || recorded.url !== input.url) return { kind: "order_mismatch" };
+    const refuse = (reason: HandoverNotAcceptedReason, _pay: HandoverPay, presentedValidBefore?: number): HandoverPurchaseResult => refuseWith(reason, disclosuresOf(recorded), presentedValidBefore);
+    if (handoverEntryOf(recorded) !== input.pay || recorded.url !== input.url) return { kind: "order_mismatch" };
     const offerRaw: unknown = promoted !== undefined ? promoted.source.offer : (unpaid as LedgerQuote).record["source"];
     const offer = (promoted !== undefined ? offerRaw : isRecord(offerRaw) ? offerRaw["offer"] : undefined) as InboundOffer | undefined;
     if (!isRecord(offer) || !isRecord(offer.extra)) return refuse("order_unreadable", recorded.pay);
@@ -1255,7 +1361,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
         if (!(recorded.acceptBy > 0) || now() >= recorded.acceptBy) return await failResume("approval_expired", profile.sourceRail);
         const preflight = preflightRefusal(inbound, offer, credential);
         if (preflight !== undefined) return await failResume(preflight, profile.sourceRail);
-        if (!vault.reserve(paymentId)) return await failResume("vault_full", profile.sourceRail);
+        if (!reserveVault(paymentId, profile)) return await failResume("vault_full", profile.sourceRail);
         let stored = false;
         try {
           const settledLeg = await settleLeg(paymentId, recorded, profile, inbound, credential);
@@ -1284,7 +1390,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
       let vaultReserved = false;
       // 以後の全ての出口（保管の枠の確保が投げる場合を含む）で、途中の集合から外す。
       try {
-        if (!vault.reserve(paymentId)) return { kind: "handover_capacity", reason: "vault_full" };
+        if (!reserveVault(paymentId, profile)) return { kind: "handover_capacity", reason: "vault_full" };
         vaultReserved = true;
         // 5. 昇格と結び付け（どちらも fsync を待つ）。予算の予約はまだ書かない。
         if (unpaid !== undefined) {
@@ -1350,13 +1456,15 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
       profiles: handover.profiles.map((profile) => ({
         pay: profile.pay,
         profileId: profile.profileId,
-        resourceUrl: handoverResourceUrlOf(deps.canonicalBaseUrl, profile.pay),
+        resourceUrl: handoverResourceUrlOf(deps.canonicalBaseUrl, profile.entry),
         sourceRail: profile.sourceRail,
         source: { network: profile.source.network, asset: profile.source.asset, decimals: profile.source.decimals },
         destination: { scheme: profile.destination.scheme, network: profile.destination.network, asset: profile.destination.asset, decimals: profile.destination.decimals },
         maxUpstreamAmount: profile.maxUpstreamAmount,
         fee: { flat: profile.fee.flat, bps: profile.fee.bps, min: profile.fee.min },
-        disclosures: handoverDisclosuresOf(profile.pay),
+        // 上流が MPP の入口だけ: 入口の名前・方式・ガス代の上限（x402 の項目は 1 欄も変えない）。
+        ...(profile.rail === "mpp" ? { entry: profile.entry, upstreamRail: "mpp" as const, maxFee: profile.destination.maxFee } : {}),
+        disclosures: handoverDisclosuresOf(profile.pay, profile.rail === "mpp" ? "mpp" : undefined),
       })),
       acceptSeconds: handover.acceptSeconds,
       issueGraceMs: handover.issueGraceMs,
