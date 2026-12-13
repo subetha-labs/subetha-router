@@ -5,6 +5,7 @@ import { describe, expect, test } from "vitest";
 
 import { decideRefund, REFUND_EVIDENCE_MAX_BYTES, refundEvidenceOf, type RefundContext, type RefundPlanRequest, type RefundSibling } from "../../src/core/refund-eligibility.js";
 import { EMPTY_FACTS, type AuthorizationFact, type PurchaseFacts } from "../../src/core/refund.js";
+import { SUBETHA_ZERC20_ASSETS } from "../../src/shared/networks.js";
 
 const NET = "eip155:84532";
 const SOL = "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1";
@@ -38,7 +39,7 @@ function sibling(patch: Partial<RefundSibling> = {}): RefundSibling {
 }
 const evidence = (patch: Record<string, unknown> = {}): Record<string, unknown> => ({ inbound: { block: BLOCK, amount: "1500", payTo: PAY_TO }, ...patch });
 const request = (patch: Partial<RefundPlanRequest> = {}): RefundPlanRequest => ({ inboundKey: KEY, paymentId: "pay-1", to: PAYER, amount: "1500", asset: ASSET, network: NET, reason: "not_sent", evidence: evidence(), ...patch });
-const context = (patch: Partial<RefundContext> = {}): RefundContext => ({ policy: "manual", siblings: [sibling()], held: false, claimRecorded: false, inProgress: [], activePurchases: 0, knownRecipients: [], ...patch });
+const context = (patch: Partial<RefundContext> = {}): RefundContext => ({ policy: "manual", siblings: [sibling()], held: false, claimRecorded: false, inProgress: [], activePurchases: 0, knownRecipients: [], unindexedSettlements: [], ...patch });
 const codeOf = (r: RefundPlanRequest, c: RefundContext): string => {
   const decision = decideRefund(r, c);
   return decision.ok ? "ok" : decision.code;
@@ -151,6 +152,10 @@ describe("条件を 1 つずつ外す（§6.2）", () => {
 
   test("5. 宛先: 記録した返金先と違えば拒否。記録が無い・兄弟で食い違う時は運用者の根拠と同じ宛先だけ", () => {
     expect(codeOf(request({ to: OTHER }), context())).toBe("payer_mismatch");
+    // 根拠に送り主・資産が書いてあれば、申請と食い違うものは通さない（記録した返金先と申請が合っていても）。
+    expect(codeOf(request({ evidence: evidence({ inbound: { block: BLOCK, amount: "1500", payTo: PAY_TO, from: OTHER } }) }), context())).toBe("payer_mismatch");
+    expect(codeOf(request({ evidence: evidence({ inbound: { block: BLOCK, amount: "1500", payTo: PAY_TO, asset: OTHER } }) }), context())).toBe("inbound_unconfirmed");
+    expect(codeOf(request({ evidence: evidence({ inbound: { block: BLOCK, amount: "1500", payTo: PAY_TO, from: PAYER.toUpperCase().replace("0X", "0x"), asset: ASSET } }) }), context())).toBe("ok");
     // 記録があれば、根拠を付けても別の宛先には送れない。
     expect(codeOf(request({ to: OTHER, evidence: evidence({ payer: { from: OTHER, basis: "claimed" } }) }), context())).toBe("payer_mismatch");
     const noPayer = sibling({ source: { network: NET, asset: ASSET, amount: "1500", payTo: PAY_TO } });
@@ -279,6 +284,22 @@ describe("§6.2b 申告だけの支払い（購入が journal に無い）", () 
   test("受取先が Router の使ったことのあるアドレスでなければ拒否", () => {
     expect(codeOf(claimRequest(), claimContext({ knownRecipients: [] }))).toBe("claim_unknown_recipient");
     expect(codeOf(claimRequest(), claimContext({ knownRecipients: [{ network: "eip155:1", asset: ASSET, payTo: PAY_TO }, { network: NET, asset: OTHER, payTo: PAY_TO }] }))).toBe("claim_unknown_recipient");
+  });
+
+  test("zUSDC（zERC20 の表の資産）は、受取先を知っていても範囲外", () => {
+    const zusdc = SUBETHA_ZERC20_ASSETS[0]!;
+    const key = `${zusdc.network}|${TX}`;
+    const inbound = { ...seen, asset: zusdc.token };
+    const known = [{ network: zusdc.network, asset: zusdc.token, payTo: PAY_TO }];
+    expect(codeOf(claimRequest({ inboundKey: key, network: zusdc.network, asset: zusdc.token, manualClaim: true, evidence: { inbound } }), claimContext({ knownRecipients: known }))).toBe("out_of_scope");
+    expect(codeOf(claimRequest({ inboundKey: key, network: zusdc.network, asset: zusdc.token.toUpperCase().replace("0X", "0x"), manualClaim: true, evidence: { inbound: { ...inbound, asset: zusdc.token.toUpperCase().replace("0X", "0x") } } }), claimContext({ knownRecipients: known }))).toBe("out_of_scope");
+  });
+
+  test("同じ受取先に、鍵を作れなかった settle 済みの購入があれば拒否（その購入の支払いかもしれない）", () => {
+    expect(codeOf(claimRequest({ manualClaim: true }), claimContext({ unindexedSettlements: [{ network: NET, asset: ASSET, payTo: PAY_TO }] }))).toBe("claim_ambiguous_settlement");
+    expect(codeOf(claimRequest({ manualClaim: true }), claimContext({ unindexedSettlements: [{ network: NET, asset: ASSET, payTo: PAY_TO.toUpperCase().replace("0X", "0x") }] }))).toBe("claim_ambiguous_settlement");
+    // 別の受取先・別の資産の購入は関係しない。
+    expect(codeOf(claimRequest({ manualClaim: true }), claimContext({ unindexedSettlements: [{ network: NET, asset: OTHER, payTo: PAY_TO }, { network: NET, asset: ASSET, payTo: OTHER }] }))).toBe("ok");
   });
 
   test("全額 = 確かめた額、宛先 = 確かめた送り主", () => {

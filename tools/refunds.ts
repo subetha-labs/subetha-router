@@ -114,6 +114,15 @@ async function callOperator(io: RefundsIo, port: number, method: "GET" | "POST",
   return response.status === 200 ? 0 : 1;
 }
 
+/** 入力のファイルを JSON として読む。失敗の文言は固定（`JSON.parse` の例外は入力の一部を含むので、そのまま出さない）。 */
+function jsonOf(text: string, role: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error(`${role} is not valid JSON`);
+  }
+}
+
 export async function main(argv: readonly string[], io: RefundsIo): Promise<number> {
   const command = argv[0];
   if (command === "list") {
@@ -126,7 +135,7 @@ export async function main(argv: readonly string[], io: RefundsIo): Promise<numb
     let config: RouterConfig | undefined;
     const configPath = argOf(argv, "--config");
     if (configPath !== undefined) {
-      const document: unknown = JSON.parse(io.read(configPath));
+      const document: unknown = jsonOf(io.read(configPath), "the config file");
       config = parseRouterConfig((document as { router?: unknown } | null)?.router);
     }
     for (const row of listRefunds(io.read(journal), config, io.nowMs())) {
@@ -151,7 +160,7 @@ export async function main(argv: readonly string[], io: RefundsIo): Promise<numb
       io.err(USAGE);
       return 2;
     }
-    return callOperator(io, port, "POST", "/operator/refunds/plan", JSON.parse(io.read(request)));
+    return callOperator(io, port, "POST", "/operator/refunds/plan", jsonOf(io.read(request), "the request file"));
   }
   const refundId = argOf(argv, "--refund");
   if (refundId === undefined) {
@@ -168,7 +177,7 @@ export async function main(argv: readonly string[], io: RefundsIo): Promise<numb
     return callOperator(io, port, "POST", "/operator/refunds/sent", { refundId, txRef });
   }
   const evidence = argOf(argv, "--evidence");
-  return callOperator(io, port, "POST", "/operator/refunds/cancel", { refundId, ...(evidence === undefined ? {} : { evidence: JSON.parse(io.read(evidence)) }) });
+  return callOperator(io, port, "POST", "/operator/refunds/cancel", { refundId, ...(evidence === undefined ? {} : { evidence: jsonOf(io.read(evidence), "the evidence file") }) });
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {

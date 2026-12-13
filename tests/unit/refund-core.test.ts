@@ -11,6 +11,7 @@ import { IntentStore, RefundHoldError } from "../../src/core/store.js";
 import type { RouterConfig } from "../../src/config.js";
 import { refundSettlePatch } from "../../src/core/inbound-key.js";
 import { stableJson } from "../../src/core/intent.js";
+import { refundRecipientsOf } from "../../src/core/refund-env.js";
 import { createRouterCore, type QuoteOutcome, type RouterCore } from "../../src/core/orchestrator.js";
 import type { CreateOfferRequest, InboundOffer, InboundRail, PaymentCredential, PreflightResult, SettleResult } from "../../src/ports/inbound.js";
 import type { DestinationOffer, OutboundRail, PayRequest, PayResult, UpstreamTarget } from "../../src/ports/outbound.js";
@@ -32,6 +33,8 @@ const CONFIG: RouterConfig = {
     [ROUTE]: {
       routeId: ROUTE,
       canonicalPath: `/v1/routes/${ROUTE}/resource`,
+      // 返金の範囲に入る受信（無指定は `subetha` = zUSDC で、範囲外）。
+      sourceRail: "mpp",
       source: { amount: "1500", asset: SRC_ASSET, decimals: 6, network: SRC_NETWORK },
       destination: { scheme: "exact", network: DST_NETWORK, asset: DST_ASSET, payTo: OFFER.payTo },
     },
@@ -140,6 +143,26 @@ beforeEach(async () => {
 afterEach(async () => {
   for (const core of opened.splice(0)) await core.close();
   await rm(workDir, { recursive: true, force: true });
+});
+
+describe("設定から決まる受取先（申告だけの返金の「知っている受取先」。レビュー R-n）", () => {
+  test("返金の範囲に入る受信（x402・mpp）の route・プロファイルの受取先だけ。静的 route の無指定（subetha）・subetha-exact・受取先なしは数えない", () => {
+    const { sourceRail: _declared, ...bare } = CONFIG.routes[ROUTE]!;
+    const route = (id: string, payTo: string | undefined, sourceRail?: string) => ({
+      ...bare,
+      routeId: id,
+      ...(sourceRail === undefined ? {} : { sourceRail }),
+      source: { ...CONFIG.routes[ROUTE]!.source, ...(payTo === undefined ? {} : { payTo }) },
+    });
+    const profile = (payTo: string, sourceRail: string) => ({ sourceRail, source: { network: SRC_NETWORK, asset: SRC_ASSET, payTo } });
+    const config = {
+      ...CONFIG,
+      routes: { a: route("a", "0xdefault"), b: route("b", "0xx402", "x402"), c: route("c", "0xmpp", "mpp"), d: route("d", "0xexact", "subetha-exact"), e: route("e", undefined, "x402") },
+      dynamic: { profiles: { p1: profile("0xdyn-x402", "x402"), p2: profile("0xdyn-mpp", "mpp"), p3: profile("0xdyn-subetha", "subetha"), p4: profile("0xdyn-exact", "subetha-exact") } },
+    } as unknown as RouterConfig;
+    expect(refundRecipientsOf(config).map((recipient) => recipient.payTo)).toEqual(["0xx402", "0xmpp", "0xdyn-x402", "0xdyn-mpp"]);
+    expect(refundRecipientsOf(undefined)).toEqual([]);
+  });
 });
 
 describe("refundSettlePatch", () => {
@@ -329,6 +352,6 @@ describe("返金の保留（§6.3）と方針（§9）: 静的な購入", () => 
     expect((await core.purchase(purchaseArgs(quote, "r1"))).status).toBe("delivered");
     expect(outbound.requests).toHaveLength(1);
     // 届けた購入の支払いは返せない。
-    expect(await core.refunds.plan({ ...claimPlan, manualClaim: undefined, paymentId: quote.paymentId, reason: "not_sent", evidence: { inbound: { block: { number: "1", hash: "0xab" }, amount: "1500", payTo: "0xrouter" } } })).toEqual({ ok: false, code: "out_of_scope" });
+    expect(await core.refunds.plan({ ...claimPlan, manualClaim: undefined, paymentId: quote.paymentId, reason: "not_sent", evidence: { inbound: { block: { number: "1", hash: "0xab" }, amount: "1500", payTo: "0xrouter" } } })).toEqual({ ok: false, code: "delivered" });
   });
 });

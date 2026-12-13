@@ -1,4 +1,4 @@
-import { networkFamilyOf } from "../shared/networks.js";
+import { networkFamilyOf, SUBETHA_ZERC20_ASSETS } from "../shared/networks.js";
 import { claimPaymentIdOf, inboundKeyOf, isPayerShape } from "./inbound-key.js";
 import { isTerminal, stableJson, type DestinationOutcome, type InternalStatus } from "./intent.js";
 import type { AuthorizationFact, PurchaseFacts } from "./refund.js";
@@ -46,6 +46,8 @@ export interface RefundContext {
   readonly activePurchases: number;
   /** Router が受取先として使ったことのあるアドレス（今の設定と journal の `created` の行）。§6.2b だけが使う。 */
   readonly knownRecipients: readonly RefundRecipient[];
+  /** settle 済みなのに `inboundKey` を作れなかった購入（取引の参照が形どおりでない）の受取先。§6.2b だけが使う: 同じ受取先の申告は、その購入の支払いかもしれない。 */
+  readonly unindexedSettlements: readonly RefundRecipient[];
 }
 
 export interface RefundPlanRequest {
@@ -108,7 +110,8 @@ export type RefundRefusal =
   | "outbound_unconfirmed"
   | "sibling_unreadable"
   | "claim_not_recorded"
-  | "claim_unknown_recipient";
+  | "claim_unknown_recipient"
+  | "claim_ambiguous_settlement";
 
 export type RefundDecision = { readonly ok: true; readonly plan: RefundPlan } | { readonly ok: false; readonly code: RefundRefusal };
 
@@ -157,7 +160,17 @@ function addressOn(network: string, value: unknown): value is string {
   return networkFamilyOf(network) === "evm" ? value.startsWith("0x") : !value.startsWith("0x");
 }
 
-function sameRecipient(a: RefundRecipient, b: RefundRecipient): boolean {
+/** 返金の範囲の外の資産（zUSDC = zERC20 の表にあるもの）。 */
+function isZerc20Asset(network: string, asset: string): boolean {
+  return SUBETHA_ZERC20_ASSETS.some((entry) => entry.network === network && entry.token.toLowerCase() === asset.toLowerCase());
+}
+
+/** 申告だけの返金（§6.2b）の「知っている受取先」に数えてよい購入: 範囲内の種類で、受信のレールも範囲内。 */
+export function isRefundScopeSibling(sibling: Pick<RefundSibling, "kind" | "sourceRail">): boolean {
+  return (sibling.kind === "static" || sibling.kind === "dynamic" || sibling.kind === "handover") && sibling.sourceRail !== undefined && IN_SCOPE_RAILS.has(sibling.sourceRail);
+}
+
+export function sameRecipient(a: RefundRecipient, b: RefundRecipient): boolean {
   return a.network === b.network && sameAddress(a.network, a.asset, b.asset) && sameAddress(a.network, a.payTo, b.payTo);
 }
 
@@ -293,7 +306,11 @@ export function decideRefund(request: RefundPlanRequest, context: RefundContext)
     if (!sameAddress(network, seen.asset, asset)) return refuse("inbound_unconfirmed");
     if (!context.claimRecorded && request.manualClaim !== true) return refuse("claim_not_recorded");
     recipient = { network, asset, payTo: seen.payTo };
+    // 範囲は購入のある場合と同じ: zUSDC の受信は対象外（受取先を知っていても）。
+    if (isZerc20Asset(network, asset)) return refuse("out_of_scope");
     if (!context.knownRecipients.some((known) => sameRecipient(known, recipient))) return refuse("claim_unknown_recipient");
+    // 同じ受取先に、鍵を作れなかった settle 済みの購入がある: この取引がその購入の支払い（配達済みかもしれない）でないと言えない。
+    if (context.unindexedSettlements.some((unindexed) => sameRecipient(unindexed, recipient))) return refuse("claim_ambiguous_settlement");
     // 4. 全額 = 確かめた額。5. 宛先 = 確かめた送り主。
     if (seen.amount !== amount) return refuse("amount_mismatch");
     if (!sameAddress(network, seen.from, to)) return refuse("payer_mismatch");
@@ -308,6 +325,9 @@ export function decideRefund(request: RefundPlanRequest, context: RefundContext)
     // --- 2. 受信の確認: 確かめた額と受取先が購入の値と同じ ---
     if (evidence.inbound.amount !== target.source.amount || !sameAddress(network, evidence.inbound.payTo, target.source.payTo)) return refuse("inbound_unconfirmed");
     if (evidence.inbound.tx !== undefined && inboundKeyOf(network, evidence.inbound.tx) !== inboundKey) return refuse("inbound_unconfirmed");
+    // 根拠に資産・送り主が書いてあれば、申請と食い違うものは通さない（書いていなければ今までどおり）。
+    if (evidence.inbound.asset !== undefined && !sameAddress(network, evidence.inbound.asset, asset)) return refuse("inbound_unconfirmed");
+    if (evidence.inbound.from !== undefined && !sameAddress(network, evidence.inbound.from, to)) return refuse("payer_mismatch");
     // --- 4. 全額 ---
     if (amount !== target.source.amount) return refuse("amount_mismatch");
     // --- 5. 宛先: 記録した返金先が 1 つに決まり、それと同じ。決まらなければ運用者の根拠 ---

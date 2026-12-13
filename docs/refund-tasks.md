@@ -159,3 +159,20 @@ testnet の実購入（T-12 として分け、許可を待つ）、hosted への
 |---|---|---|---|
 | K-1 | 2026-12-11 | `gpt-6-astra`（Codex CLI、read-only。v1） | **CHANGES_REQUIRED**（必須 3 点: 実購入の受け入れが割り当てられていない、T-3 と T-4 の同時進行は「書き手は 1 人」に反する、「返金しない」の grep は残すべき警告と矛盾する。推奨 3 点: 依存の境界、ファイルの割り当て、SR の完了条件）。**v2 で反映** |
 | K-2 | 2026-12-11 | `gpt-6-astra`（v2 の読み直し） | **APPROVE**（妨げにならない指摘 2 点: T-10 の payer の schema と試験の名前、T-0 に文言の一覧。後者は反映、前者は T-0 の一覧で確定する） |
+| R-n | 2026-12-14 | **`gpt-6.3-astra`**（Codex CLI の既定が替わった。オーナーの指示で、branch の全体を新しいモデルで見直し） | 1 回目 **CHANGES_REQUIRED**（必須 3・推奨 5・整理 5）→ 2 回目 **CHANGES_REQUIRED**（必須 2・推奨 3）→ 3 回目 **CHANGES_REQUIRED**（**残る必須は 1 つ: Solana の返金先の持ち主**。推奨 1: 鍵を作れない settle の保留を orchestrator の段でも試験する）。下の「R-n の反映」 |
+
+## R-n の反映（2026-12-14）
+
+新しいモデルでの見直しで、古いモデルの各ゲートが見落とした点が出た。**直したもの**（どれも厳しい側）:
+
+1. **settle の取引の参照が正規の形でない購入**: `0x` の無い 64 桁の hex は同じ取引として索引に入れる（`settledInboundKeyOf`。買い手の申告・運用者の依頼の検査は正規の形のまま）。それでも鍵を作れない settle 済みの購入があれば、同じ受取先への「購入の無い支払い」の予定は書けない（`claim_ambiguous_settlement`）。逆の順（予定が先）では、鍵を作れない購入は**同じ受取先に予定があれば保留**（`refundHeldPayment`）。直す前は、届けた購入の支払いを申告の形で返せ、予定のある支払いの購入が上流へ進めた。
+2. **購入の無い支払いの範囲**: zERC20 の資産は範囲外。「知っている受取先」は、範囲内の購入（受信が x402・mpp）と、受信が x402・mpp の route・プロファイルのものだけ（静的 route の無指定は `subetha` = 範囲外）。直す前は、zUSDC の受取先への別の取引で予定を書けた。
+3. 購入のある予定で、根拠の `inbound.from`・`inbound.asset` が申請と食い違えば拒否。
+4. 一覧の返金先は、判定と同じ見方（EVM は大文字・小文字を区別しない）で 1 つにまとめる。
+5. 道具（`npm run refunds`）の JSON の読み取りの失敗は固定の文言（入力の一部を出さない）。
+
+**残っている必須（マージの前にオーナーの判断が要る）: Solana の返金先。** x402（Solana）と MPP（Solana）は、送金元の token account が「署名者と mint から導いた ATA」であれば署名者を返金先に記録する。旧来の SPL Token では token account の持ち主を付け替えられるので、ATA のアドレスが同じでも持ち主が別人（署名者は委任）になり得る。その場合、引かれたのは別人の残高なのに、記録の返金先は署名者になる。選択肢: (a) settle の時に RPC で token account の持ち主を読み、署名者と同じ時だけ記録する; (b) Solana では返金先を記録せず、Tempo と同じく運用者がチェーンで確かめた根拠で決める（T-12 で確かめた「Solana で `payer` が入る」をやめる。記録済みの行の扱いも決める）。
+
+**残したもの**: 以前の journal にある申告の予定が、今は届けた購入の支払いに当たる場合の `refund_signed` の拒否（この branch は未配備で、該当する journal は無い）; 署名を返す口の説明（`GET /x402/v1/handover`）に USDC と zUSDC の返金の文が並ぶ; 運用者の一覧に購入の状態・終端の理由と、購入も申告も無い返金の記録が出ない; 整理の候補 5 つ（一覧と判定の共通の述語、署名の同一性の共通化、一覧の索引、署名の失敗の分類の共通化、古いコメント）; 鍵を作れない settle の保留の、orchestrator の段の試験。
+
+**試験**: 新しい試験は `tests/unit/refund-store.test.ts`・`refund-eligibility.test.ts`・`refund-inbound-key.test.ts`・`refund-list.test.ts`・`refund-core.test.ts`。全試験（2 回、負荷の高い状態）: 失敗は基点の 3 件（`guarded-transport`）と、時間に依って落ちる試験（`multirail-compose`・`diagnostics-sink`・`entry-drain`・`evm-facilitator`。単独では通る）。T-12 の journal（67 行）の再生は、レビュー側の読み取りで前と同じ結果（N 9・U 1）。

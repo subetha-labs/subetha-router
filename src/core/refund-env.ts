@@ -26,11 +26,17 @@ export function refundSourceRailOf(config: RouterConfig | undefined, intent: Int
 
 export function refundRecipientsOf(config: RouterConfig | undefined): readonly RefundRecipient[] {
   if (config === undefined) return [];
+  // 返金の範囲に入る受信（x402・mpp）の受取先だけ。zUSDC の受信（静的 route の無指定 = `subetha`、`subetha-exact`）の受取先は数えない:
+  // 購入の無い支払いの申告（§6.2b）が、範囲外の受取先への取引で通らないようにする。
+  const inScope = (rail: unknown): boolean => rail === "x402" || rail === "mpp";
   return [
-    ...Object.values(config.routes).flatMap((route) => (typeof route.source.payTo === "string" ? [{ network: route.source.network, asset: route.source.asset, payTo: route.source.payTo }] : [])),
+    ...Object.values(config.routes).flatMap((route) =>
+      inScope(route.sourceRail) && typeof route.source.payTo === "string" ? [{ network: route.source.network, asset: route.source.asset, payTo: route.source.payTo }] : [],
+    ),
     ...Object.values(config.dynamic?.profiles ?? {}).flatMap((profile) => {
       const source = profile.source as { network?: unknown; asset?: unknown; payTo?: unknown };
-      return typeof source.network === "string" && typeof source.asset === "string" && typeof source.payTo === "string" ? [{ network: source.network, asset: source.asset, payTo: source.payTo }] : [];
+      const rail: unknown = (profile as { sourceRail?: unknown }).sourceRail;
+      return inScope(rail) && typeof source.network === "string" && typeof source.asset === "string" && typeof source.payTo === "string" ? [{ network: source.network, asset: source.asset, payTo: source.payTo }] : [];
     }),
   ];
 }

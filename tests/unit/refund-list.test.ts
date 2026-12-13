@@ -289,6 +289,23 @@ describe("CLI", () => {
     expect(h.calls).toEqual([]);
   });
 
+  test("JSON として読めない入力: 失敗の文言は固定で、入力の中身を含まない。運用者の口へは送らない", async () => {
+    const secret = "0xSECRETFRAGMENT";
+    const files: Record<string, string> = { req: `{"to": ${secret}`, ev: `[${secret}`, c: `{${secret}`, j: "" };
+    const h = io({ read: (file) => files[file]! });
+    const failures: string[] = [];
+    for (const argv of [
+      ["plan", "--port", "8601", "--request", "req"],
+      ["cancel", "--port", "8601", "--refund", "id-1", "--evidence", "ev"],
+      ["list", "--journal", "j", "--config", "c"],
+    ]) {
+      failures.push(await main(argv, h.io).then(() => "no error", (error: unknown) => (error as Error).message));
+    }
+    expect(failures).toEqual(["the request file is not valid JSON", "the evidence file is not valid JSON", "the config file is not valid JSON"]);
+    expect(failures.join(" ")).not.toContain("SECRET");
+    expect(h.calls).toEqual([]);
+  });
+
   test("plan・signed・sent・cancel・candidates は 127.0.0.1 の運用者の口へ、token を付けて送る", async () => {
     const files: Record<string, string> = { req: JSON.stringify({ inboundKey: KEY }), ev: JSON.stringify({ notSettled: "x" }) };
     const h = io({ read: (file) => files[file]! });

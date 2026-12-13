@@ -1493,7 +1493,7 @@ export async function createRouterCore(options: RouterCoreOptions): Promise<Rout
     // 動的の intent で上流が読めない形なら、送信しない（読めない値で払わない）。秘匿購入の intent は静的・動的の送信レグに**決して**流さない
     // （dispatch は privateCore へ渡す。ここに届くのは到達し得ない経路。未発行なので `paid_undelivered`）。
     // 返金の保留（`docs/refund-design.md` §6.3）: この受信の支払いに返金の予定・送金済みがあれば、release・読み直し・送信のどれにも進まない。
-    if (store.refundHeld(store.factsOf(paymentId).inboundKey)) {
+    if (store.refundHeldPayment(paymentId)) {
       await store.append(paymentId, "paid_undelivered", { outcome: "not_sent", reason: "refund_hold" });
       destNote("not_sent", "refund_hold");
       return { paymentId, status: "paid_data_unavailable", terminalReason: "refund_hold" };

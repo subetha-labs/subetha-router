@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
-import { claimPaymentIdOf, inboundKeyOf, isPayerShape } from "../../src/core/inbound-key.js";
+import { claimPaymentIdOf, inboundKeyOf, isPayerShape, settledInboundKeyOf } from "../../src/core/inbound-key.js";
 import { openJournal, type Journal } from "../../src/core/journal.js";
 import { IntentStore } from "../../src/core/store.js";
 
@@ -25,6 +25,16 @@ describe("inboundKeyOf", () => {
 
   test("EVM: 形の違う値は鍵なし", () => {
     for (const bad of ["", "0x", HASH.slice(0, -2), `${HASH}00`, HASH.replace("0x", ""), "0x" + "zz".repeat(32), SIG]) expect(inboundKeyOf(EVM, bad), bad).toBeUndefined();
+  });
+
+  test("settle の結果の鍵: EVM では `0x` の無い 64 桁の hex も同じ取引の同じ鍵。ほかは `inboundKeyOf` と同じ", () => {
+    expect(settledInboundKeyOf(EVM, HASH)).toBe(`${EVM}|${HASH}`);
+    expect(settledInboundKeyOf(EVM, HASH.replace("0x", ""))).toBe(`${EVM}|${HASH}`);
+    expect(settledInboundKeyOf(EVM, HASH.replace("0x", "").toUpperCase())).toBe(`${EVM}|${HASH}`);
+    for (const bad of ["", "0x", HASH.slice(0, -2), HASH.replace("0x", "").slice(2), "zz".repeat(32), 1, undefined]) expect(settledInboundKeyOf(EVM, bad), String(bad)).toBeUndefined();
+    // Solana は変えない（署名は base58 のまま）。
+    expect(settledInboundKeyOf(SOL, SIG)).toBe(inboundKeyOf(SOL, SIG));
+    expect(settledInboundKeyOf(SOL, HASH.replace("0x", ""))).toBe(inboundKeyOf(SOL, HASH.replace("0x", "")));
   });
 
   test("Solana: 署名は大文字小文字を区別し、64 バイトに復号できる時だけ", () => {

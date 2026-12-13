@@ -234,6 +234,96 @@ describe("planRefund", () => {
   });
 });
 
+describe("settle の取引の参照が正規の形でない購入（レビュー R-n）", () => {
+  const seen = { block: BLOCK, amount: "1500", payTo: PAY_TO, tx: TX, asset: ASSET, from: PAYER };
+  const claimPlan = { inboundKey: KEY, to: PAYER, amount: "1500", asset: ASSET, network: NET, reason: "claim", manualClaim: true, evidence: { inbound: seen } };
+  const delivered = async (store: IntentStore, n: number, txRef: string): Promise<string> => {
+    const id = `pay-${n}`;
+    await store.append(id, "created", created(n));
+    await store.append(id, "source_pending", {});
+    await store.append(id, "source_settled", { txRef, rv: 1, payer: PAYER });
+    await store.append(id, "destination_pending", { attempt: 1 });
+    await store.append(id, "delivered", {});
+    return id;
+  };
+
+  test("`0x` の無い hash で settle した購入も同じ鍵に入る: 届けた購入の支払いを、申告だけの形で返せない。保留も鍵で効く", async () => {
+    const { store, journal } = await load();
+    await delivered(store, 1, TX.replace("0x", ""));
+    // 正規の hash で頼んでも、その購入が兄弟として見つかる（申告の経路に落ちない）。
+    expect(await store.planRefund(claimPlan, env())).toEqual({ ok: false, code: "malformed" });
+    expect(await store.planRefund(plan(), env())).toEqual({ ok: false, code: "delivered" });
+    expect(journal.records.filter((r) => r.event.startsWith("refund_"))).toEqual([]);
+    // 一覧でも、鍵のある 1 件として出る。
+    expect(store.refundCandidates(env()).map((row) => row.inboundKey)).toEqual([KEY]);
+    // 再生しても同じ。
+    const again = await reload();
+    expect(await again.store.planRefund(claimPlan, env())).toEqual({ ok: false, code: "malformed" });
+  });
+
+  test("鍵を作れない参照で settle した購入があれば、同じ受取先への申告だけの返金は書けない（別の受取先は書ける）", async () => {
+    const { store, journal } = await load();
+    await delivered(store, 1, "not-a-hash");
+    expect(store.refundCandidates(env()).map((row) => row.inboundKey)).toEqual([undefined]);
+    expect(await store.planRefund(claimPlan, env())).toEqual({ ok: false, code: "claim_ambiguous_settlement" });
+    expect(journal.records.filter((r) => r.event.startsWith("refund_"))).toEqual([]);
+    const again = await reload();
+    expect(await again.store.planRefund(claimPlan, env())).toEqual({ ok: false, code: "claim_ambiguous_settlement" });
+    // 受取先が違えば関係しない。
+    const otherPayTo = `0x${"77".repeat(20)}`;
+    const other = { ...claimPlan, evidence: { inbound: { ...seen, payTo: otherPayTo } } };
+    expect((await again.store.planRefund(other, env({ recipients: [{ network: NET, asset: ASSET, payTo: otherPayTo }] }))).ok).toBe(true);
+  });
+
+  test("申告の予定が先にある: 後から settle した購入は、`0x` の無い hash でも鍵で保留に入り、鍵を作れない参照でも同じ受取先なら保留に入る（再起動の後も）", async () => {
+    const { store } = await load();
+    expect((await store.planRefund(claimPlan, env({ recipients: [{ network: NET, asset: ASSET, payTo: PAY_TO }] }))).ok).toBe(true);
+    const settle = async (target: IntentStore, n: number, txRef: string, patch: Record<string, unknown> = {}): Promise<string> => {
+      const id = `pay-${n}`;
+      await target.append(id, "created", created(n, patch));
+      await target.append(id, "source_pending", {});
+      await target.append(id, "source_settled", { txRef, rv: 1, payer: PAYER });
+      return id;
+    };
+    // 同じ取引を `0x` なしで返した settle: 鍵が同じなので保留。送信の開始の行は書けない。
+    const prefixless = await settle(store, 1, TX.replace("0x", ""));
+    expect(store.refundHeldPayment(prefixless)).toBe(true);
+    await expect(store.append(prefixless, "destination_pending", { attempt: 1 })).rejects.toThrow();
+    // 鍵を作れない参照: 同じ受取先に予定があるので保留。
+    const garbage = await settle(store, 2, "not-a-hash");
+    expect(store.refundHeldPayment(garbage)).toBe(true);
+    await expect(store.append(garbage, "destination_pending", { attempt: 1 })).rejects.toThrow();
+    // 別の受取先の、鍵を作れない購入は保留に入らない。鍵のある別の取引の購入も入らない。
+    const otherPayTo = `0x${"77".repeat(20)}`;
+    const elsewhere = await settle(store, 3, "also-not-a-hash", { source: { ...created(3).source, offer: { ...created(3).source.offer, payTo: otherPayTo } } });
+    expect(store.refundHeldPayment(elsewhere)).toBe(false);
+    const keyed = await settle(store, 4, TX2);
+    expect(store.refundHeldPayment(keyed)).toBe(false);
+    const again = await reload();
+    expect([prefixless, garbage, elsewhere, keyed].map((id) => again.store.refundHeldPayment(id))).toEqual([true, true, false, false]);
+    // 予定を取り消せば、受取先での保留も外れる。
+    const refundId = again.store.refunds[0]!.refundId;
+    expect((await again.store.cancelRefund(refundId)).ok).toBe(true);
+    expect([prefixless, garbage].map((id) => again.store.refundHeldPayment(id))).toEqual([false, false]);
+  });
+
+  test("範囲外の受信（zUSDC・秘匿）の購入の受取先は、申告の「知っている受取先」に数えない", async () => {
+    const { store } = await load();
+    await store.append("pay-9", "created", created(9));
+    expect(await store.planRefund(claimPlan, env({ sourceRailOf: () => "subetha-exact" }))).toEqual({ ok: false, code: "claim_unknown_recipient" });
+    expect(await store.planRefund(claimPlan, env({ sourceRailOf: () => undefined }))).toEqual({ ok: false, code: "claim_unknown_recipient" });
+    expect((await store.planRefund(claimPlan, env())).ok).toBe(true);
+  });
+
+  test("一覧: 同じ返金先を大文字・小文字の違う綴りで記録した兄弟は、返金先 1 つとして出る", async () => {
+    const { store } = await load();
+    await settledUndelivered(store, 1, TX, PAYER);
+    await settledUndelivered(store, 2, TX, PAYER.toLowerCase());
+    const [row] = store.refundCandidates(env());
+    expect(row).toMatchObject({ inboundKey: KEY, paymentIds: ["pay-1", "pay-2"], class: "R", notes: ["inbound_confirmation_required"], payer: PAYER });
+  });
+});
+
 describe("署名の記録: 同じ範囲で期限の違う記録", () => {
   test.each([["短い方が先", ["1800000100", "1800000200"]], ["長い方が先", ["1800000200", "1800000100"]]])("%s: 遅い方の期限を残す。その前の時刻の確認では予定を書けない", async (_name, order) => {
     const { store } = await load();

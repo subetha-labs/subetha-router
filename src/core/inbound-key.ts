@@ -22,6 +22,16 @@ export function inboundKeyOf(network: unknown, txRef: unknown): string | undefin
   return undefined;
 }
 
+/**
+ * settle の結果（facilitator が返した取引の参照）から作る鍵。`inboundKeyOf` と同じだが、EVM では `0x` の無い 64 桁の hex も同じ取引の hash として読む
+ * （接頭辞なしで返す facilitator の購入が、索引と保留から漏れないように）。買い手の申告・運用者の依頼の検査には使わない（そちらは正規の形だけ）。
+ */
+export function settledInboundKeyOf(network: unknown, txRef: unknown): string | undefined {
+  const strict = inboundKeyOf(network, txRef);
+  if (strict !== undefined || typeof network !== "string" || typeof txRef !== "string" || !isCaip2Network(network) || networkFamilyOf(network) !== "evm") return strict;
+  return /^[0-9a-fA-F]{64}$/.test(txRef) ? inboundKeyOf(network, `0x${txRef}`) : undefined;
+}
+
 /** `claim:<inboundKey>`: 購入が journal に無い支払い（MPP の申告、運用者が渡した取引）の行の `paymentId`。 */
 export const CLAIM_PAYMENT_PREFIX = "claim:";
 

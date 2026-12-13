@@ -25,7 +25,7 @@ import {
   type ProxyReservation,
 } from "./intent.js";
 import type { Journal, JournalRecord } from "./journal.js";
-import { claimPaymentIdOf, inboundKeyOf, isPayerShape } from "./inbound-key.js";
+import { claimPaymentIdOf, inboundKeyOf, isPayerShape, settledInboundKeyOf } from "./inbound-key.js";
 import {
   applyRefundRow,
   classifyRefundCandidate,
@@ -44,6 +44,9 @@ import {
   type RefundRecord,
   type RefundRefusal,
   type RefundSibling,
+  isRefundScopeSibling,
+  sameRecipient,
+  sameAddress,
 } from "./refund-eligibility.js";
 import {
   authorizationFactOf,
@@ -1060,6 +1063,8 @@ export class IntentStore {
   /** 返金の記録（同 §6.1。`refundId` → 今の状態）と、保留に入っている受信の支払い（取り消されていない予定・送金済み。§6.3）。 */
   readonly #refunds = new Map<string, RefundRecord>();
   readonly #refundHolds = new Set<string>();
+  /** settle 済みで、取引の参照から `inboundKey` を作れなかった購入（申告だけの返金の判定が見る）。 */
+  readonly #unindexedSettled = new Set<string>();
   /** MPP の申告（同 §5。受信の支払いの鍵 → 最初の 1 行）と、その行の時刻（量の上限を数える）。 */
   readonly #claims = new Map<string, RecordedInboundClaim>();
   readonly #claimTimes: number[] = [];
@@ -1281,9 +1286,10 @@ export class IntentStore {
       // 返金の照合の鍵は、記録した network と txRef から store が導く（渡された鍵は使わない）。版の印は最初の `source_settled` の行のものだけ。
       const facts = this.#facts.get(paymentId);
       if (facts === undefined || facts.inboundKey === undefined) {
-        const inboundKey = inboundKeyOf(current.source.network, txRef);
+        const inboundKey = settledInboundKeyOf(current.source.network, txRef);
         this.#patchFacts(paymentId, { ...(facts === undefined ? { rv: patch["rv"] === 1 } : {}), ...(inboundKey === undefined ? {} : { inboundKey }) });
         if (inboundKey !== undefined) this.#indexInbound(inboundKey, paymentId);
+        else this.#unindexedSettled.add(paymentId);
       }
     }
   }
@@ -1396,7 +1402,12 @@ export class IntentStore {
         claimRecorded: this.#claims.has(key),
         inProgress: all.filter((intent) => !isTerminal(intent.status) && intent.status !== "created").map(recipientOfIntent),
         activePurchases: this.#activePurchases,
-        knownRecipients: [...env.recipients, ...all.map(recipientOfIntent)],
+        // journal から数える受取先は、範囲内の購入のものだけ（zUSDC・秘匿購入の受取先への申告は通さない）。
+        knownRecipients: [...env.recipients, ...all.filter((intent) => isRefundScopeSibling(this.#siblingOf(intent.paymentId, env))).map(recipientOfIntent)],
+        unindexedSettlements: [...this.#unindexedSettled].flatMap((paymentId) => {
+          const intent = this.#intents.get(paymentId);
+          return intent === undefined ? [] : [recipientOfIntent(intent)];
+        }),
       });
       if (!decision.ok) return decision;
       const refundId = (env.nextRefundId ?? randomUUID)();
@@ -1514,7 +1525,9 @@ export class IntentStore {
       const others = running.filter((intent) => !members.includes(intent.paymentId)).map(recipientOfIntent);
       const { class: cls, notes } = classifyRefundCandidate(siblings, others, inboundKey !== undefined);
       const first = siblings[0]!;
-      const payers = [...new Set(siblings.map((sibling) => sibling.source.payer).filter((payer): payer is string => payer !== undefined))];
+      // 同じ返金先かは、判定と同じ見方（EVM は大文字・小文字を区別しない）で比べる。
+      const recordedPayers = siblings.map((sibling) => sibling.source.payer).filter((payer): payer is string => payer !== undefined);
+      const payers = recordedPayers.length > 0 && recordedPayers.every((payer) => sameAddress(first.source.network, payer, recordedPayers[0])) ? [recordedPayers[0]!] : recordedPayers;
       const refund = inboundKey === undefined ? undefined : refundOf(inboundKey);
       out.push({
         ...(inboundKey === undefined ? {} : { inboundKey }),
@@ -1716,7 +1729,23 @@ export class IntentStore {
 
   /** その購入の受信の支払いが返金の保留に入っているか（同じ queue の中で読む）。 */
   #heldPayment(paymentId: string): boolean {
-    return this.refundHeld(this.#facts.get(paymentId)?.inboundKey);
+    const inboundKey = this.#facts.get(paymentId)?.inboundKey;
+    if (inboundKey !== undefined) return this.refundHeld(inboundKey);
+    // settle 済みなのに鍵を作れなかった購入（取引の参照が形どおりでない）: どの支払いか言えないので、
+    // **同じ受取先**に取り消されていない予定・送金済みが 1 つでもあれば、保留として扱う（厳しい側）。
+    if (!this.#unindexedSettled.has(paymentId)) return false;
+    const intent = this.#intents.get(paymentId);
+    if (intent === undefined) return false;
+    const own = recipientOfIntent(intent);
+    for (const refund of this.#refunds.values()) {
+      if (refund.state !== "cancelled" && this.#refundHolds.has(refund.inboundKey) && sameRecipient({ network: refund.network, asset: refund.asset, payTo: refund.evidence.inbound.payTo }, own)) return true;
+    }
+    return false;
+  }
+
+  /** その購入が返金の保留に入っているか（§6.3）。鍵のある購入は鍵で、鍵を作れなかった購入は受取先で見る。 */
+  refundHeldPayment(paymentId: string): boolean {
+    return this.#heldPayment(paymentId);
   }
 
   async #reserveHandoverLocked(paymentId: string, orderDigest: string, inboundIdentity: string): Promise<MessageReservation | "held"> {
