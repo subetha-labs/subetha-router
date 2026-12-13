@@ -42,16 +42,24 @@ journal は 1 プロセスだけが書ける（`flock` の排他、`src/core/jou
 | rail | `payer` | 根拠 |
 |---|---|---|
 | x402（EVM） | 検証した payload の `authorization.from`（EIP-55 に正規化） | 引き落とされるアドレスそのもの。facilitator の応答の `payer` は使わない（今のまま、`src/adapters/inbound/x402.ts:581`） |
-| MPP（Solana） | 取引の署名者（fee payer = 転送の authority） | 検査が「署名者 1 つ = authority」と、送金元が署名者の ATA であることを縛っている（`src/adapters/inbound/mpp-solana.ts:140,183-194`） |
-| x402（Solana） | 転送の authority。**送金元の token account が、authority と mint から導いた ATA に一致する時だけ** | 今の検査は authority の署名だけを見る（`src/adapters/inbound/x402-svm.ts:165-196`）。ATA に一致しなければ委任の可能性があるので返さない |
+| MPP（Solana） | 取引の署名者（fee payer = 転送の authority）。**取引の記録で、送金元の token account の持ち主が署名者である時だけ** | 検査が「署名者 1 つ = authority」と、送金元が署名者の ATA であることを縛っている（`src/adapters/inbound/mpp-solana.ts`）。持ち主は下の「Solana の持ち主の確認」 |
+| x402（Solana） | 転送の authority。**送金元の token account が、authority と mint から導いた ATA に一致し、取引の記録でその持ち主が authority である時だけ** | 今の検査は authority の署名だけを見る（`src/adapters/inbound/x402-svm.ts`）。ATA に一致しなければ委任の可能性があるので返さない。持ち主は下の「Solana の持ち主の確認」 |
 | MPP（Tempo） | settle のあと、`txRef` の receipt を 1 回読み、`asset` のコントラクトの `Transfer(from, payTo, amount)` がちょうど 1 つある時の `from` | 今は receipt の参照しか取っていない（`src/adapters/inbound/mpp.ts:359-386`）。読み取りは上限 3 秒、失敗・不一致・複数は `payer` なし。**settle の結果は変えない** |
+
+**Solana の持ち主の確認（2026-12-14 に追加）。** ATA のアドレスは持ち主を示さない。旧来の SPL Token では token account の持ち主を付け替えられるので、A と mint から導いた ATA が今は B のもので、A は委任として転送に署名しただけ、という形があり得る。その時に引かれたのは B の残高で、A を返金先に記録してはいけない。そこで、settle した取引そのものの記録を読む（`src/adapters/inbound/svm-source-owner.ts`）。
+
+- 読むのは `getTransaction`（confirmed、base64）の `meta.preTokenBalances`: その取引の**直前**の token account の状態で、`owner` が持ち主。今の口座を読む `getAccountInfo` と違い、取引の後に口座が閉じられても、持ち主が替わっても、答えは変わらない。
+- 記録する条件: 取引が成功、返ってきた取引の署名 [0] が settle した署名、送金元の行がちょうど 1 つ、`mint` と `programId` が表どおり、`owner` が署名者（authority）。1 つでも外れれば `payer` なし。
+- 読む時: x402（Solana）と MPP の `transaction` 型は、settle が `settled` に決まった後（上限 3 秒、間隔 1 秒、3 回まで。confirmed の直後は取引がまだ見えないことがある）。MPP の `signature` 型は、verify が既に読む `getTransaction` の応答から読む（RPC を足さない。settle は呼び直さない）。
+- **settle の結果は変えない**。読めない・RPC が無い（x402 で追跡の RPC を渡していない構成）は、`payer` なしの `settled`。その購入の返金には運用者の根拠（`evidence.payer`）が要る（§6.2 の今の扱いのまま）。
+- 記録済みの行: 持ち主を確かめない版が書いた行は `rv: 1`、確かめる版は `rv: 2`（§3.2）。`rv: 1` の行の Solana の返金先は読まない（`settledPayerOf`）。EVM の返金先は版に依らず読む。
 
 MPP（Tempo）の読み取りは購入の経路に RPC を 1 回足す。`mppx` が検証済みの送り主を返すなら、そちらを使って RPC を足さない（タスクの最初に確かめる。この設計の時点では未確認）。
 
 ### 3.2 行
 
 - core は `source_settled` の行に `payer` を写す（`src/core/orchestrator.ts:1408` の `{ txRef }` と、動的の書き込み `src/core/dynamic.ts:846` の両方。形どおりの時だけ）。秘匿購入の今の `payer` は同じ欄。
-- `source_settled` の行に **版の印 `rv: 1`** を足す（静的・動的・署名を返す形）。「この購入は、返金の記録（A・B）を書く版の Router が settle した」の意味。**印の無い購入は古い購入として扱い、道具は R にしない**（FR-R3。§8）。
+- `source_settled` の行に **版の印 `rv`** を足す（静的・動的・署名を返す形）。「この購入は、返金の記録（A・B）を書く版の Router が settle した」の意味。**印の無い購入は古い購入として扱い、道具は R にしない**（FR-R3。§8）。今書く値は `2`。`1` は、Solana の返金先を ATA の一致だけで記録していた版（§3.1 の「Solana の持ち主の確認」の前）で、版の印としては `2` と同じに扱い、Solana の返金先だけ読まない。以下の節の「`rv: 1` のある購入」「`rv` がある」は、`1` と `2` のどちらも指す。
 - reducer（`src/core/store.ts:621-629`）は今 `0x` 40 桁だけを受ける。Solana の base58（32〜44 字）も受ける。形の違う値は落とす（今と同じ）。
 - `payer` は公開の射影に出さない（今の注記のまま）。読むのは一覧の道具と運用者の口だけ。
 - `source_settled` の行に `eventId` も写す（adapter が返す時。静的な購入は今は落としている）。

@@ -106,7 +106,7 @@ testnet の実購入（T-12 として分け、許可を待つ）、hosted への
 |---|---|---|
 | T-0 | 済 | 基準の記録。署名の呼び出しは `x402.ts` の静的の署名者と `x402-dynamic.ts` の `createRebuildingSigner` の 2 か所。`mppx` は検証した Tempo の送り主を返さない |
 | T-1〜T-3 | 済（`54f9711`） | 新しい試験 26 件。sabotage: 鍵の小文字化を外す、記録を待たずに署名する。全試験は基準と同じ失敗だけ |
-| T-4 | 済 | x402（EVM）・MPP Solana・x402 Solana（送金元が authority の ATA の時だけ）で `payer` を返す。sabotage: ATA の照合を外す |
+| T-4 | 済 | x402（EVM）・MPP Solana・x402 Solana（送金元が authority の ATA の時だけ）で `payer` を返す。sabotage: ATA の照合を外す。**2026-12-14 に条件を足した**: Solana の 2 つは、取引の記録で送金元の token account の持ち主が署名者である時だけ（下の「R-o の反映」） |
 | T-5 | 済 | 試験 15 件。sabotage: settle 済みの支払いとの照合を外す。全試験は基準と同じ失敗だけ（3 件） |
 | T-6a | 済 | 試験 41 件。sabotage: 条件 3、「すべての nonce」、Solana・MPP の送信の確認 |
 | T-6b | 済（T-4〜T-6b は `b2ab7b9`） | 試験 14 件 |
@@ -160,6 +160,7 @@ testnet の実購入（T-12 として分け、許可を待つ）、hosted への
 | K-1 | 2026-12-11 | `gpt-6-astra`（Codex CLI、read-only。v1） | **CHANGES_REQUIRED**（必須 3 点: 実購入の受け入れが割り当てられていない、T-3 と T-4 の同時進行は「書き手は 1 人」に反する、「返金しない」の grep は残すべき警告と矛盾する。推奨 3 点: 依存の境界、ファイルの割り当て、SR の完了条件）。**v2 で反映** |
 | K-2 | 2026-12-11 | `gpt-6-astra`（v2 の読み直し） | **APPROVE**（妨げにならない指摘 2 点: T-10 の payer の schema と試験の名前、T-0 に文言の一覧。後者は反映、前者は T-0 の一覧で確定する） |
 | R-n | 2026-12-14 | **`gpt-6.3-astra`**（Codex CLI の既定が替わった。オーナーの指示で、branch の全体を新しいモデルで見直し） | 1 回目 **CHANGES_REQUIRED**（必須 3・推奨 5・整理 5）→ 2 回目 **CHANGES_REQUIRED**（必須 2・推奨 3）→ 3 回目 **CHANGES_REQUIRED**（**残る必須は 1 つ: Solana の返金先の持ち主**。推奨 1: 鍵を作れない settle の保留を orchestrator の段でも試験する）。下の「R-n の反映」 |
+| R-o | 2026-12-14 | `gpt-6.3-astra`（Solana の返金先の持ち主の確認） | 1 回目 **CHANGES_REQUIRED**（必須 1: 古い版が書いた Solana の返金先への予定に署名できる。推奨 2: 読みの期限を実時間でも切る、要件の文）→ 2 回目 **APPROVE WITH CHANGES**（推奨 1: 申告から書いた予定に後から購入が結び付く場合）。指摘はすべて反映。最後の 1 件の反映の後の読み直しはしていない。下の「R-o の反映」 |
 
 ## R-n の反映（2026-12-14）
 
@@ -171,8 +172,27 @@ testnet の実購入（T-12 として分け、許可を待つ）、hosted への
 4. 一覧の返金先は、判定と同じ見方（EVM は大文字・小文字を区別しない）で 1 つにまとめる。
 5. 道具（`npm run refunds`）の JSON の読み取りの失敗は固定の文言（入力の一部を出さない）。
 
-**残っている必須（マージの前にオーナーの判断が要る）: Solana の返金先。** x402（Solana）と MPP（Solana）は、送金元の token account が「署名者と mint から導いた ATA」であれば署名者を返金先に記録する。旧来の SPL Token では token account の持ち主を付け替えられるので、ATA のアドレスが同じでも持ち主が別人（署名者は委任）になり得る。その場合、引かれたのは別人の残高なのに、記録の返金先は署名者になる。選択肢: (a) settle の時に RPC で token account の持ち主を読み、署名者と同じ時だけ記録する; (b) Solana では返金先を記録せず、Tempo と同じく運用者がチェーンで確かめた根拠で決める（T-12 で確かめた「Solana で `payer` が入る」をやめる。記録済みの行の扱いも決める）。
+**R-n の時点で残っていた必須: Solana の返金先（解決済み。オーナーは 2026-12-14 に (a) を選んだ。実装は下の「R-o の反映」）。** x402（Solana）と MPP（Solana）は、送金元の token account が「署名者と mint から導いた ATA」であれば署名者を返金先に記録する。旧来の SPL Token では token account の持ち主を付け替えられるので、ATA のアドレスが同じでも持ち主が別人（署名者は委任）になり得る。その場合、引かれたのは別人の残高なのに、記録の返金先は署名者になる。選択肢: (a) settle の時に RPC で token account の持ち主を読み、署名者と同じ時だけ記録する; (b) Solana では返金先を記録せず、Tempo と同じく運用者がチェーンで確かめた根拠で決める（T-12 で確かめた「Solana で `payer` が入る」をやめる。記録済みの行の扱いも決める）。
 
 **残したもの**: 以前の journal にある申告の予定が、今は届けた購入の支払いに当たる場合の `refund_signed` の拒否（この branch は未配備で、該当する journal は無い）; 署名を返す口の説明（`GET /x402/v1/handover`）に USDC と zUSDC の返金の文が並ぶ; 運用者の一覧に購入の状態・終端の理由と、購入も申告も無い返金の記録が出ない; 整理の候補 5 つ（一覧と判定の共通の述語、署名の同一性の共通化、一覧の索引、署名の失敗の分類の共通化、古いコメント）; 鍵を作れない settle の保留の、orchestrator の段の試験。
 
 **試験**: 新しい試験は `tests/unit/refund-store.test.ts`・`refund-eligibility.test.ts`・`refund-inbound-key.test.ts`・`refund-list.test.ts`・`refund-core.test.ts`。全試験（2 回、負荷の高い状態）: 失敗は基点の 3 件（`guarded-transport`）と、時間に依って落ちる試験（`multirail-compose`・`diagnostics-sink`・`entry-drain`・`evm-facilitator`。単独では通る）。T-12 の journal（67 行）の再生は、レビュー側の読み取りで前と同じ結果（N 9・U 1）。
+
+## R-o の反映（2026-12-14）
+
+オーナーの決定（2026-12-14）: Solana の返金先は、settle の時に持ち主を確かめる形で直す。
+
+**直したもの**
+
+1. **持ち主の確認**（新規 `src/adapters/inbound/svm-source-owner.ts`）: settle した取引の記録（`getTransaction`、confirmed、base64）の `meta.preTokenBalances` から、送金元の token account の、取引の直前の持ち主を読む。持ち主が署名者の時だけ `payer` を返す。settle の結果は変えない（読めなければ `payer` なしの `settled`）。
+   - x402（Solana）: `settled` に決まった後に読む（上限 3 秒・間隔 1 秒・3 回まで。期限は実時間でも切る）。追跡の RPC の無い構成では記録しない。
+   - MPP（Solana）の `transaction` 型: Router の送出の確定の後に同じ読み。`signature` 型: verify が既に読む `getTransaction` の応答から読む（RPC を足さない）。
+2. **版の印**: `source_settled` の行に書く印を `rv: 2` にした。`rv: 1` の行の Solana の返金先は読まない（EVM の返金先は版に依らない）。版の印としては `1` も `2` も同じ扱い。
+3. **書いてある予定**: 署名の印（`refund_signed`）の直前に、宛先の条件（設計 §6.2 の 5）を今の記録で確かめ直す。通らなければ `payer_unverified`（行は書かない。保留は残る。取り消して、運用者の根拠つきで書き直す）。署名済み・送金済みの記録は変えない。申告から書いた予定は、申告の `inbound.from` を根拠に数える。
+4. R-n の残りの推奨: 鍵を作れない settle の保留を、orchestrator の段でも試験する（`tests/unit/refund-core.test.ts`）。
+
+**購入の経路への影響**: Solana の受信の購入 1 件につき、settle の後に RPC の読みが 1 回増える（`signature` 型は増えない）。取引がまだ見えない時は最大 3 秒待つ。
+
+**確かめていないもの**: 実チェーンの RPC の応答での確認はしていない（fixture の RPC だけ。`preTokenBalances` の `owner` の欄は Solana の RPC の仕様に沿って読んでいる）。T-12 の実購入で Solana の `payer` が入ったのは、この確認を足す前の版の結果で、新しい版での実購入はしていない（実購入にはオーナーの許可が要る）。持ち主は設定の RPC が返す記録を信じる（settle の追跡と同じ前提）。
+
+**試験**: 新規 `tests/unit/svm-source-owner.test.ts`（読みの条件を 1 つずつ外す、期限）。`tests/wire/svm-settle-followup.test.ts`・`tests/wire/mpp-solana-inbound.test.ts`（持ち主が別人 = 委任、行が無い、`owner` の欄が無い、読めない、2 回目の読みで見える）。`tests/unit/refund-store.test.ts`（`rv: 1` の journal の再生と予定、申告から書いた予定）。`tests/unit/refund-core.test.ts`・`refund-inbound-key.test.ts`。既存の試験は、RPC の読みが 1 回増えた分の期待値を直した（`multirail-integration`・`mpp-solana-cli`）。全試験: 5,101 件成功、失敗は基点の 3 件（`guarded-transport` の T-A5・T-A6・T-A8）だけ。`tsc --noEmit` は通る。

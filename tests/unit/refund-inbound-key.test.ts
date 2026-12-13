@@ -100,14 +100,26 @@ describe("store の索引と事実", () => {
 
     await store.append("pay-2", "created", created(2, SOL));
     await store.append("pay-2", "source_pending", {});
-    await store.append("pay-2", "source_settled", { txRef: SIG, payer: SOL_ADDRESS, rv: 1 });
+    await store.append("pay-2", "source_settled", { txRef: SIG, payer: SOL_ADDRESS, rv: 2 });
     expect(store.byPaymentId("pay-2")?.source.payer).toBe(SOL_ADDRESS);
-    expect(store.factsOf("pay-2").inboundKey).toBe(`${SOL}|${SIG}`);
+    expect(store.factsOf("pay-2")).toMatchObject({ rv: true, inboundKey: `${SOL}|${SIG}` });
+
+    // 持ち主を確かめない版（rv: 1）が書いた Solana の返金先は読まない（委任の署名者かもしれない）。購入は「返金の記録のある版」のまま。
+    const SIG_OLD = SIG.replace(/.$/, (last) => (last === "2" ? "3" : "2"));
+    await store.append("pay-3", "created", created(3, SOL));
+    await store.append("pay-3", "source_pending", {});
+    await store.append("pay-3", "source_settled", { txRef: SIG_OLD, payer: SOL_ADDRESS, rv: 1 });
+    expect(store.byPaymentId("pay-3")?.source.payer).toBeUndefined();
+    expect(store.factsOf("pay-3").rv).toBe(true);
 
     const again = await reopen();
     expect(again.factsOf("pay-1")).toMatchObject({ rv: true, inboundKey: key });
     expect(again.paymentsOfInbound(key)).toEqual(["pay-1"]);
     expect(again.paymentsOfInbound(`${SOL}|${SIG}`)).toEqual(["pay-2"]);
+    // 再起動の後も同じ: rv: 2 の Solana の返金先は読み、rv: 1 のものは読まない。
+    expect(again.byPaymentId("pay-2")?.source.payer).toBe(SOL_ADDRESS);
+    expect(again.byPaymentId("pay-3")?.source.payer).toBeUndefined();
+    expect(again.factsOf("pay-3").rv).toBe(true);
   });
 
   test("同じ取引を参照する 2 つの購入は同じ鍵に入る（大文字小文字が違っても）", async () => {

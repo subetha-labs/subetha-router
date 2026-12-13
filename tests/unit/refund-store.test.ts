@@ -365,6 +365,32 @@ describe("保留（§6.3）: 送信の開始の行", () => {
     await store.append("pay-1", "destination_pending", { attempt: 1 });
     expect(store.byPaymentId("pay-1")?.status).toBe("destination_pending");
   });
+
+  test("申告から書いた予定に、後から返金先の記録の無い購入が結び付いても署名できる（根拠は申告の `inbound.from`）。記録した返金先が別人なら署名できない。再起動の後も同じ", async () => {
+    const seen = { block: BLOCK, amount: "1500", payTo: PAY_TO, tx: TX, asset: ASSET, from: PAYER };
+    const claim = { inboundKey: KEY, to: PAYER, amount: "1500", asset: ASSET, network: NET, reason: "claim", manualClaim: true, evidence: { inbound: seen } };
+    const recipients = env({ recipients: [{ network: NET, asset: ASSET, payTo: PAY_TO }] });
+    // (1) 後から結び付いた購入に返金先の記録が無い。
+    let { store } = await load();
+    const planned = await store.planRefund(claim, recipients);
+    if (!planned.ok) throw new Error(planned.code);
+    await store.append("pay-1", "created", created(1));
+    await store.append("pay-1", "source_pending", {});
+    await store.append("pay-1", "source_settled", { txRef: TX, rv: 2 });
+    ({ store } = await reload());
+    expect(store.paymentsOfInbound(KEY)).toEqual(["pay-1"]);
+    expect(await store.markRefundSigned(planned.refund.refundId)).toMatchObject({ ok: true, refund: { state: "signed" } });
+    // (2) 別の支払い: 後から結び付いた購入が、別人を返金先に記録している → 記録が優先で、署名できない。
+    const KEY2 = `${NET}|${TX2}`;
+    const second = await store.planRefund({ ...claim, inboundKey: KEY2, evidence: { inbound: { ...seen, tx: TX2 } } }, recipients);
+    if (!second.ok) throw new Error(second.code);
+    await store.append("pay-2", "created", created(2));
+    await store.append("pay-2", "source_pending", {});
+    await store.append("pay-2", "source_settled", { txRef: TX2, rv: 2, payer: SIGNER });
+    ({ store } = await reload());
+    expect(await store.markRefundSigned(second.refund.refundId)).toEqual({ ok: false, code: "payer_unverified" });
+    expect(store.refundHeld(KEY2)).toBe(true);
+  });
 });
 
 describe("行の遷移", () => {
@@ -405,6 +431,66 @@ describe("行の遷移", () => {
     expect(journal.records.at(-1)!.patch).toEqual({ refundId, why: "cannot_settle", evidence: CANNOT });
     expect(store.refundHeld(KEY)).toBe(false);
     expect(await store.cancelRefund(refundId)).toEqual({ ok: false, code: "wrong_state" });
+  });
+});
+
+describe("持ち主を確かめない版（rv: 1）が書いた Solana の返金先と、その予定（レビュー R-o）", () => {
+  const SOL = "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1";
+  const SOL_MINT = "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU";
+  const SOL_SIG = "5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW";
+  const SOL_PAY_TO = "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM";
+  const SOL_PAYER = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU";
+  const SOL_KEY = `${SOL}|${SOL_SIG}`;
+  const solPlan = (evidencePatch: Record<string, unknown> = {}) => ({ inboundKey: SOL_KEY, paymentId: "pay-1", to: SOL_PAYER, amount: "1500", asset: SOL_MINT, network: SOL, reason: "not_sent", evidence: { inbound: { block: BLOCK, amount: "1500", payTo: SOL_PAY_TO }, ...evidencePatch } });
+
+  /** 今の版（rv: 2）で購入と予定を書き、journal の `source_settled` の印だけを古い版（rv: 1）に書き換えて読み直す（古い版が書いた journal の形）。 */
+  async function legacyJournal(options: { signBefore?: boolean } = {}): Promise<{ store: IntentStore; journal: Journal; refundId: string }> {
+    const first = await load();
+    await first.store.append("pay-1", "created", created(1, { source: { amount: "1500", asset: SOL_MINT, network: SOL, offer: { payTo: SOL_PAY_TO } } }));
+    await first.store.append("pay-1", "source_pending", {});
+    await first.store.append("pay-1", "source_settled", { txRef: SOL_SIG, rv: 2, payer: SOL_PAYER });
+    await first.store.append("pay-1", "paid_undelivered", { outcome: "not_sent", reason: "destination_quote_changed" });
+    const result = await first.store.planRefund(solPlan(), env());
+    if (!result.ok) throw new Error(result.code);
+    if (options.signBefore === true) expect((await first.store.markRefundSigned(result.refund.refundId)).ok).toBe(true);
+    for (const journal of opened.splice(0)) await journal.close();
+    const file = path.join(dir, "journal.ndjson");
+    const text = await readFile(file, "utf8");
+    expect(text.split('"rv":2').length).toBe(2);
+    await writeFile(file, text.replace('"rv":2', '"rv":1'));
+    return { ...(await load()), refundId: result.refund.refundId };
+  }
+
+  test("再生で返金先は読まない。残っている予定には署名できない（保留は残る）。取り消して、運用者の根拠つきで書き直せば進む", async () => {
+    const { store, journal, refundId } = await legacyJournal();
+    expect(store.byPaymentId("pay-1")?.source.payer).toBeUndefined();
+    expect(store.factsOf("pay-1")).toMatchObject({ rv: true, inboundKey: SOL_KEY });
+    expect(store.refunds.map((refund) => [refund.refundId, refund.state, refund.to])).toEqual([[refundId, "planned", SOL_PAYER]]);
+    expect(store.refundHeld(SOL_KEY)).toBe(true);
+    // 宛先は委任の署名者かもしれない: 署名の印は書けない。行は増えない。
+    expect(await store.markRefundSigned(refundId)).toEqual({ ok: false, code: "payer_unverified" });
+    expect(journal.records.filter((r) => r.event === "refund_signed")).toEqual([]);
+    expect(store.refundHeld(SOL_KEY)).toBe(true);
+    // 取り消す。記録の返金先が無いので、根拠なしの予定は通らない。根拠つきなら通り、署名まで進む。
+    expect(await store.cancelRefund(refundId)).toMatchObject({ ok: true, refund: { state: "cancelled" } });
+    expect(await store.planRefund(solPlan(), env())).toEqual({ ok: false, code: "payer_mismatch" });
+    const again = await store.planRefund(solPlan({ payer: { from: SOL_PAYER, basis: "token account owner at the settlement slot, read from an archive node" } }), env());
+    if (!again.ok) throw new Error(again.code);
+    expect(await store.markRefundSigned(again.refund.refundId)).toMatchObject({ ok: true, refund: { state: "signed" } });
+  });
+
+  test("既に署名済みの記録はそのまま残る（送金の記録・取り消しの道は変わらない）", async () => {
+    const { store, refundId } = await legacyJournal({ signBefore: true });
+    expect(store.refunds.map((refund) => refund.state)).toEqual(["signed"]);
+    expect(await store.recordRefundSent(refundId, SOL_SIG.replace(/^5/, "4"))).toMatchObject({ ok: true, refund: { state: "sent" } });
+  });
+
+  test("EVM の予定は版に依らない: rv: 1 の購入の予定に署名できる", async () => {
+    const { store } = await load();
+    await settledUndelivered(store, 1);
+    const result = await store.planRefund(plan(), env());
+    if (!result.ok) throw new Error(result.code);
+    expect(await store.markRefundSigned(result.refund.refundId)).toMatchObject({ ok: true, refund: { state: "signed" } });
   });
 });
 

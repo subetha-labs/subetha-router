@@ -25,7 +25,7 @@ import {
   type ProxyReservation,
 } from "./intent.js";
 import type { Journal, JournalRecord } from "./journal.js";
-import { claimPaymentIdOf, inboundKeyOf, isPayerShape, settledInboundKeyOf } from "./inbound-key.js";
+import { claimPaymentIdOf, inboundKeyOf, isRefundRecordVersion, settledInboundKeyOf, settledPayerOf } from "./inbound-key.js";
 import {
   applyRefundRow,
   classifyRefundCandidate,
@@ -47,6 +47,7 @@ import {
   isRefundScopeSibling,
   sameRecipient,
   sameAddress,
+  refundDestinationSupported,
 } from "./refund-eligibility.js";
 import {
   authorizationFactOf,
@@ -659,11 +660,12 @@ function reduce(current: Intent, event: string, patch: Patch, at: string): Inten
     case "source_settled": {
       const eventId = patch["eventId"];
       // Inbound payer of a private purchase (`docs/witness-facts.md` §2). A malformed value is dropped (the facts read then refuses).
-      const payer = patch["payer"];
+      // 返金先の記録（`docs/refund-design.md` §3.2）: Solana の形は、持ち主を確かめる版（`rv: 2`）の行だけ読む（`settledPayerOf`）。
+      const payer = settledPayerOf(patch);
       return {
         ...base,
         status: "source_settled",
-        source: { ...current.source, txRef: asString(patch["txRef"]), outcome: "settled", ...(typeof eventId === "string" && eventId !== "" ? { eventId } : {}), ...(isPayerShape(payer) ? { payer } : {}) },
+        source: { ...current.source, txRef: asString(patch["txRef"]), outcome: "settled", ...(typeof eventId === "string" && eventId !== "" ? { eventId } : {}), ...(payer === undefined ? {} : { payer }) },
       };
     }
     /*
@@ -1005,7 +1007,7 @@ export interface RefundEnv {
   readonly nextRefundId?: () => string;
 }
 
-export type RefundStepResult = { readonly ok: true; readonly refund: RefundRecord } | { readonly ok: false; readonly code: "not_found" | "wrong_state" | "unavailable" };
+export type RefundStepResult = { readonly ok: true; readonly refund: RefundRecord } | { readonly ok: false; readonly code: "not_found" | "wrong_state" | "payer_unverified" | "unavailable" };
 
 /** 購入の受取先（受信の `network`・`asset`・発行した offer の `payTo`）。 */
 function recipientOfIntent(intent: Intent): RefundRecipient {
@@ -1287,7 +1289,7 @@ export class IntentStore {
       const facts = this.#facts.get(paymentId);
       if (facts === undefined || facts.inboundKey === undefined) {
         const inboundKey = settledInboundKeyOf(current.source.network, txRef);
-        this.#patchFacts(paymentId, { ...(facts === undefined ? { rv: patch["rv"] === 1 } : {}), ...(inboundKey === undefined ? {} : { inboundKey }) });
+        this.#patchFacts(paymentId, { ...(facts === undefined ? { rv: isRefundRecordVersion(patch["rv"]) } : {}), ...(inboundKey === undefined ? {} : { inboundKey }) });
         if (inboundKey !== undefined) this.#indexInbound(inboundKey, paymentId);
         else this.#unindexedSettled.add(paymentId);
       }
@@ -1449,6 +1451,18 @@ export class IntentStore {
       if (current === undefined) return { ok: false, code: "not_found" };
       // 書く前に、再生と同じ関数で確かめる（書いた行は必ず再生できる）。
       if (applyRefundRow(current, event, patch, current.paymentId, "") === undefined) return { ok: false, code: "wrong_state" };
+      // 署名の印の直前に、宛先の条件（§6.2 の 5）を今の記録でもう一度確かめる（購入のある予定だけ）。予定を書いた後に返金先の読み方が変わった場合
+      // （持ち主を確かめない版が書いた Solana の返金先 = `rv: 1` は読まない）、その予定には署名させない。保留は残る: 取り消して、根拠つきで書き直す。
+      if (event === REFUND_SIGNED_EVENT) {
+        const members = [...(this.#inboundIndex.get(current.inboundKey) ?? [])];
+        // 申告から書いた予定（§6.2b）に、後から購入が結び付くことがある（保留で止まった購入）。その予定の送り主の根拠は `evidence.inbound.from`
+        // （§6.2b が `evidence.payer` と同じに扱う）: 記録した返金先が 1 つに決まればそれが優先、決まらなければこの根拠で通す。
+        const claimFrom = current.paymentId === claimPaymentIdOf(current.inboundKey) ? current.evidence.inbound.from : undefined;
+        const operatorPayer = current.evidence.payer ?? (claimFrom === undefined ? undefined : { from: claimFrom, basis: "inbound.from" });
+        if (members.length > 0 && !refundDestinationSupported(current.network, current.to, members.map((paymentId) => this.#intents.get(paymentId)?.source.payer), operatorPayer)) {
+          return { ok: false, code: "payer_unverified" };
+        }
+      }
       try {
         await this.#appendLocked(current.paymentId, event, patch);
       } catch {

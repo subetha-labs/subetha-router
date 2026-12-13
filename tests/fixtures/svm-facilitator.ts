@@ -46,6 +46,8 @@ export interface SvmFacilitatorState {
   redirectCalls: boolean;
   /** settle の応答を返さず接続を切る。 */
   dropSettle: boolean;
+  /** 送出した取引（fee payer の署名つき）の知らせ。試験が RPC の fixture の `transactions` に登録して、`getTransaction` で読めるようにする。 */
+  onSent?: (signature: string, base64: string) => void;
 }
 
 export interface SvmFacilitatorSeen {
@@ -115,7 +117,9 @@ export async function startSvmFacilitator(tls: TlsMaterial, network: string, fee
       seen.sendCalls += 1;
       if (state.send === "fail") throw new Error("send failed: SECRET_INTERNAL_DETAIL");
       const decoded = getTransactionDecoder().decode(getBase64Encoder().encode(transaction));
-      return String(getSignatureFromTransaction(decoded as never));
+      const signature = String(getSignatureFromTransaction(decoded as never));
+      state.onSent?.(signature, transaction);
+      return signature;
     },
     async confirmTransaction(_signature: string): Promise<{ slot: number }> {
       seen.confirmCalls += 1;

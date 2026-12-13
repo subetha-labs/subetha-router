@@ -331,13 +331,7 @@ export function decideRefund(request: RefundPlanRequest, context: RefundContext)
     // --- 4. 全額 ---
     if (amount !== target.source.amount) return refuse("amount_mismatch");
     // --- 5. 宛先: 記録した返金先が 1 つに決まり、それと同じ。決まらなければ運用者の根拠 ---
-    const recorded = siblings.map((sibling) => sibling.source.payer).filter((payer): payer is string => payer !== undefined);
-    const agreed = recorded.length > 0 && recorded.every((payer) => sameAddress(network, payer, recorded[0]));
-    if (agreed) {
-      if (!sameAddress(network, recorded[0], to)) return refuse("payer_mismatch");
-    } else if (evidence.payer === undefined || !sameAddress(network, evidence.payer.from, to)) {
-      return refuse("payer_mismatch");
-    }
+    if (!refundDestinationSupported(network, to, siblings.map((sibling) => sibling.source.payer), evidence.payer)) return refuse("payer_mismatch");
     // --- 6. 版 ---
     if (siblings.some((sibling) => !sibling.facts.rv) && evidence.legacy === undefined) return refuse("legacy_unconfirmed");
     recipient = { network, asset, payTo: target.source.payTo };
@@ -437,6 +431,18 @@ export interface RefundCancelEvidence {
   readonly notSettled: string;
   readonly cannotSettleLater: string;
   readonly block: RefundBlockRef;
+}
+
+/**
+ * 購入のある返金の宛先の条件（§6.2 の 5）: 記録した返金先が 1 つに決まれば、宛先はそれと同じ。決まらなければ（記録が無い・食い違う）運用者の根拠
+ * （`evidence.payer`）が宛先と同じ。予定を書く時（`decideRefund`）と、署名の印を書く直前（store の `markRefundSigned`）の両方で使う:
+ * 予定を書いた後に、記録した返金先の読み方が変わることがある（`rv: 1` の Solana の返金先は読まなくなった。`settledPayerOf`）。
+ */
+export function refundDestinationSupported(network: string, to: string, recordedPayers: readonly (string | undefined)[], evidencePayer: RefundEvidence["payer"]): boolean {
+  const recorded = recordedPayers.filter((payer): payer is string => payer !== undefined);
+  const agreed = recorded.length > 0 && recorded.every((payer) => sameAddress(network, payer, recorded[0]));
+  if (agreed) return sameAddress(network, recorded[0], to);
+  return evidencePayer !== undefined && sameAddress(network, evidencePayer.from, to);
 }
 
 export interface RefundRecord extends Omit<RefundPlan, "evidence"> {

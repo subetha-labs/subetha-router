@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { IntentStore, RefundHoldError } from "../../src/core/store.js";
 
 import type { RouterConfig } from "../../src/config.js";
-import { refundSettlePatch } from "../../src/core/inbound-key.js";
+import { isRefundRecordVersion, refundSettlePatch, settledPayerOf } from "../../src/core/inbound-key.js";
 import { stableJson } from "../../src/core/intent.js";
 import { refundRecipientsOf } from "../../src/core/refund-env.js";
 import { createRouterCore, type QuoteOutcome, type RouterCore } from "../../src/core/orchestrator.js";
@@ -167,11 +167,26 @@ describe("設定から決まる受取先（申告だけの返金の「知って�
 
 describe("refundSettlePatch", () => {
   test("版の印は常に、返金先は形どおりの時だけ", () => {
-    expect(refundSettlePatch({ outcome: "settled", txRef: TX, payer: PAYER })).toEqual({ rv: 1, payer: PAYER });
-    expect(refundSettlePatch({ outcome: "settled", txRef: TX })).toEqual({ rv: 1 });
-    for (const payer of ["", "someone", 1, null, {}, `0x${"ab".repeat(19)}`]) expect(refundSettlePatch({ payer })).toEqual({ rv: 1 });
-    expect(refundSettlePatch(undefined)).toEqual({ rv: 1 });
-    expect(refundSettlePatch("x")).toEqual({ rv: 1 });
+    expect(refundSettlePatch({ outcome: "settled", txRef: TX, payer: PAYER })).toEqual({ rv: 2, payer: PAYER });
+    expect(refundSettlePatch({ outcome: "settled", txRef: TX })).toEqual({ rv: 2 });
+    for (const payer of ["", "someone", 1, null, {}, `0x${"ab".repeat(19)}`]) expect(refundSettlePatch({ payer })).toEqual({ rv: 2 });
+    expect(refundSettlePatch(undefined)).toEqual({ rv: 2 });
+    expect(refundSettlePatch("x")).toEqual({ rv: 2 });
+  });
+
+  test("行から読む返金先: EVM の形は版に依らない。Solana の形は、持ち主を確かめる版（rv: 2）の行だけ", () => {
+    const SOL_PAYER = "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU";
+    expect(settledPayerOf({ payer: PAYER, rv: 1 })).toBe(PAYER);
+    expect(settledPayerOf({ payer: PAYER, rv: 2 })).toBe(PAYER);
+    // 版の印の無い行の EVM の返金先（秘匿購入の行。`docs/witness-facts.md` §2）は今までどおり読む。
+    expect(settledPayerOf({ payer: PAYER })).toBe(PAYER);
+    expect(settledPayerOf({ payer: SOL_PAYER, rv: 2 })).toBe(SOL_PAYER);
+    // rv: 1 の Solana の返金先は、ATA の一致だけで記録した値（委任の署名者かもしれない）: 読まない。
+    expect(settledPayerOf({ payer: SOL_PAYER, rv: 1 })).toBeUndefined();
+    expect(settledPayerOf({ payer: SOL_PAYER })).toBeUndefined();
+    expect(settledPayerOf({ payer: SOL_PAYER, rv: "2" })).toBeUndefined();
+    for (const payer of ["", "someone", 1, null, {}, undefined]) expect(settledPayerOf({ payer, rv: 2 })).toBeUndefined();
+    expect([0, 1, 2, 3, "1", undefined, true].map((rv) => isRefundRecordVersion(rv))).toEqual([false, true, true, false, false, false, false]);
   });
 });
 
@@ -181,7 +196,7 @@ describe("source_settled の行（T-2）", () => {
     const quote = await quoteOk(core, "r1");
     const outcome = await core.purchase(purchaseArgs(quote, "r1"));
     expect(outcome.status).toBe("delivered");
-    expect((await rows("source_settled")).map((row) => row.patch)).toEqual([{ txRef: TX, rv: 1, payer: PAYER }]);
+    expect((await rows("source_settled")).map((row) => row.patch)).toEqual([{ txRef: TX, rv: 2, payer: PAYER }]);
     expect(core.refunds.factsOf(quote.paymentId)).toMatchObject({ rv: true, inboundKey: `${SRC_NETWORK}|${TX}` });
     // 返金先は公開の射影に出ない。
     expect(JSON.stringify(core.status(quote.paymentId, "alice"))).not.toContain(PAYER);
@@ -195,7 +210,7 @@ describe("source_settled の行（T-2）", () => {
     inbound.settleImpl = async () => ({ outcome: "settled", txRef: `0x${"cd".repeat(32)}`, payer: "someone" });
     const second = await quoteOk(core, "r2");
     expect((await core.purchase(purchaseArgs(second, "r2"))).status).toBe("delivered");
-    expect((await rows("source_settled")).map((row) => row.patch)).toEqual([{ txRef: TX, rv: 1 }, { txRef: `0x${"cd".repeat(32)}`, rv: 1 }]);
+    expect((await rows("source_settled")).map((row) => row.patch)).toEqual([{ txRef: TX, rv: 2 }, { txRef: `0x${"cd".repeat(32)}`, rv: 2 }]);
   });
 });
 
@@ -311,6 +326,28 @@ describe("返金の保留（§6.3）と方針（§9）: 静的な購入", () => 
     expect(retry.status).toBe("paid_data_unavailable");
     expect(outbound.requests).toHaveLength(0);
     expect(again.refunds.list()).toHaveLength(1);
+  });
+
+  test("settle の参照から照合の鍵を作れない購入も、同じ受取先に申告の予定があれば送信に進まない（鍵だけの検査に戻ると落ちる。レビュー R-n）", async () => {
+    const core = await boot(MANUAL);
+    const quote = await quoteOk(core, "r1");
+    expect((await core.refunds.plan(claimPlan)).ok).toBe(true);
+    // rail が、取引の hash の形でない参照を返す（鍵を作れない）。予定の取引と同じかどうかは分からない。
+    inbound.settleImpl = async () => ({ outcome: "settled", txRef: "receipt-without-a-hash" });
+    const outcome = await core.purchase(purchaseArgs(quote, "r1"));
+    expect(outcome).toMatchObject({ paymentId: quote.paymentId, status: "paid_data_unavailable", terminalReason: "refund_hold" });
+    expect(outbound.requests).toHaveLength(0);
+    expect(await rows("destination_pending")).toEqual([]);
+    expect((await rows("paid_undelivered")).map((row) => row.patch)).toEqual([{ outcome: "not_sent", reason: "refund_hold" }]);
+    expect(core.refunds.factsOf(quote.paymentId).inboundKey).toBeUndefined();
+  });
+
+  test("鍵を作れない参照でも、申告の予定が無ければ今までどおり届く（保留は予定があるからで、参照の形のせいではない）", async () => {
+    const core = await boot(MANUAL);
+    const quote = await quoteOk(core, "r1");
+    inbound.settleImpl = async () => ({ outcome: "settled", txRef: "receipt-without-a-hash" });
+    expect((await core.purchase(purchaseArgs(quote, "r1"))).status).toBe("delivered");
+    expect(outbound.requests).toHaveLength(1);
   });
 
   test("最初の検査のあとに予定が書かれた場合: store が送信の開始の行を拒み、core は送信に進まずに refund_hold で終える", async () => {
