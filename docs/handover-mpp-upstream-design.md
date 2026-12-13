@@ -1,9 +1,9 @@
-# 上流が MPP（Tempo）の Provider への署名の引き渡し 設計 v3（下書き）
+# 上流が MPP（Tempo）の Provider への署名の引き渡し 設計 v3.1（下書き）
 
 対象: branch `task/handover-mpp-upstream`（基点 `origin/main` `5d6a70e`）。入力は要件定義 v2.2（`docs/handover-mpp-upstream-requirements.md`、以下 R。2026-12-13 にオーナーが U-M1〜U-M5 を案のとおり決定）。
 元の設計は `docs/credential-handover-design.md`（以下 D0）。本書はその増分で、D0 を変えると書いた所を除いて D0 のまま。
 設計フェーズの成果物であり、実装は含まない。オーナーの確認の前の下書き。
-v1 は Codex（`gpt-6-astra`、CLI、read-only。`.claude_workflow/local/mpp-pull/design-review-1-result.md`）の独立レビューで **REVISE**（must-fix 8、should-fix 2）。v2 は全件を反映した（§11）。v2 の再レビュー（`design-review-2-result.md`）は **REVISE**（前回の 10 件は fixed 9・partly 1、新規 must 2・should 3）で、v3 はそれを反映した（§12）。
+v1 は Codex（`gpt-6-astra`、CLI、read-only。`.claude_workflow/local/mpp-pull/design-review-1-result.md`）の独立レビューで **REVISE**（must-fix 8、should-fix 2）。v2 は全件を反映した（§11）。v2 の再レビュー（`design-review-2-result.md`）は **REVISE**（前回の 10 件は fixed 9・partly 1、新規 must 2・should 3）で、v3 はそれを反映した（§12）。3 回目（`design-review-3-result.md`）は **APPROVE**（指摘なし）。v3.1 は、そのあとのオーナーの指示（2026-12-13: Router は SubEtha の v2 と v3 の両方を使える状況にしておく）で §2・§3 の入口の決め方を変え、§1b を足した（**この変更は再レビューしていない**）。
 印: 【事実】出典付き（基点のコード、または記録した試行）。【決定】本書の設計としての決め。【未確認】確かめていない（実装の前に確かめる）。
 
 ## 0. 設計の最初の確認（R FR-M17）: `feePayer: true` に自己払いの取引は通らない
@@ -35,6 +35,17 @@ v1 は Codex（`gpt-6-astra`、CLI、read-only。`.claude_workflow/local/mpp-pul
 
 秘匿購入と動的購入の経路は、挙動も journal の形も変えない（R SR-M2）。共有の関数に手を入れるのは `checkDynamicMppChallenge` の選択肢 1 つ（§4.1）と、見積もりの読取の許可リスト（§4.3）だけで、どちらも既定は今の挙動。
 
+## 1b. SubEtha の v2 と v3 の併存（オーナーの指示、2026-12-13）
+
+【決定】Router は、zUSDC の受け方として今の v2（`subetha-exact`）を残したまま、v3 の受け方をあとから**並べて**足せる作りにしておく。v3 そのものの設計は、zERC20 の v3 の SDK の公開を待つ（2026-12-10 の決定のまま。本スライスでは作らない）。本スライスが守ること:
+
+- **入口の名前は設定で付ける**（§2・§3）。`(pay, 上流の方式)` から 1 つに決まる作りにしない。同じ `zusdc` を、v2 で受ける入口と v3 で受ける入口の両方として置ける。
+- **受け方の違いは受信の rail（`InboundRail`）の中に閉じる**。本スライスが core に足す分岐は上流の方式（`rail`）だけで、受信の rail の名前（`subetha-exact`）での分岐は 1 つも足さない。今ある分岐（release、settle の前の印。`handover.ts:746, 1068, 1247`）は変えない。
+- **journal の行と注文の記録は、受信の rail の名前をそのまま持つ**（今と同じ）。v3 の rail を足しても、v2 の行の読み方は変わらない。
+- 本スライスで足す欄・行（`rail: "mpp"`、`handover_tempo_authorization`）は上流の側だけで、受信の版に依らない。
+
+【未確認】v3 では、買い手が公式の x402 クライアントのままでは払えない見込み（2026-12-10 の見立て）。そうなら、この口の前提（買い手から見た Router は標準の x402 の Provider。R M-2）は v3 の入口では成り立たず、v3 の入口は別の受け方の要件から書くことになる。SDK が出てから確かめる。
+
 ## 2. 設定（`src/config.ts`）
 
 - 【決定】`handover.profiles[]` に、上流が MPP のプロファイルを置ける:
@@ -45,7 +56,7 @@ v1 は Codex（`gpt-6-astra`、CLI、read-only。`.claude_workflow/local/mpp-pul
   ```
   `rail` を省くか `"x402"` なら今と同じ（今の検査・今の型）。`rail: "mpp"` では `tokenDomain` を禁じ、`feeAsset`・`maxFee`・`feeMargin` を必須にする（今の x402 の検査の裏返し【事実】`config.ts:1247-1272`）。destination の検査は動的 MPP のプロファイルと同じ関数を通す。
 - 【決定】**network は Tempo Moderato（`eip155:42431`）だけ**。mainnet（`eip155:4217`）を書いた設定は起動時に `ConfigError`（R SR-M4・M-10）。受信と送信の組は 1:1 の表にある組だけ（Base Sepolia の USDC／zUSDC → Moderato の pathUSD。R FR-M2）。`feeAsset` は `destination.asset` と同じであること（本スライス。別の資産は扱わない）。
-- 【決定】**同じ `pay` のプロファイルは、上流の方式ごとに 1 つまで**（今は `pay` ごとに 1 つ【事実】`config.ts:1371`）。型は `HandoverProfile` を判別共用体にする（`rail: "x402"` は今の形のまま）。
+- 【決定】プロファイルに `entry`（入口の名前。小文字の英数字と `-`、32 字まで）を足す。**一意なのは `entry`**（今は `pay` ごとに 1 つ【事実】`config.ts:1371`）。省いたときは `pay` と同じ（今の設定はそのまま読め、入口も指紋も変わらない）。`rail: "mpp"` のプロファイルは `entry` が必須。同じ `pay`・同じ受信の rail・同じ上流の方式のプロファイルは 1 つまで。型は `HandoverProfile` を判別共用体にする（`rail: "x402"` は今の形のまま）。
 - 【決定】`handover.tempo`（`rail: "mpp"` のプロファイルがあるとき必須、無いとき禁止）:
   ```
   tempo: { credentialLifetimeSeconds, minCredentialLifetimeMs, blockSkewToleranceSeconds, validityMarginSeconds, maxCredentialBytes }
@@ -68,8 +79,8 @@ v1 は Codex（`gpt-6-astra`、CLI、read-only。`.claude_workflow/local/mpp-pul
 
 ## 3. URL と振り分け
 
-- 【決定】買い手は**パスで上流の方式を選ぶ**: `GET /x402/v1/handover/{entry}/{order}/{target}` の `{entry}` に `usdc-mpp`・`zusdc-mpp` を足す（`usdc`・`zusdc` は今のまま、上流が x402）。
-  `{entry}` → `(pay, rail)` → プロファイル。該当のプロファイルが無ければ今と同じ `unknown_pay` の 404。
+- 【決定】買い手は**パスで入口を選ぶ**: `GET /x402/v1/handover/{entry}/{order}/{target}`。`{entry}` は設定の入口の名前（§2）で、`usdc`・`zusdc` は今のまま（上流が x402）。上流が MPP の入口は、運用の決まりとして `usdc-mpp`・`zusdc-mpp` と名付ける。
+  `{entry}` → プロファイル（1 つ）。該当のプロファイルが無ければ今と同じ `unknown_pay` の 404。受け方の版が増えたら、入口を足すだけで済む（§1b）。
   自動で判別する案（両方の方式で上流を読む）は採らない: 未払いで起こせる上流への要求が倍になり、どちらの条件で注文したかが曖昧になる。
 - `402` の `resource.url` は `<canonicalBaseUrl>/x402/v1/handover/{entry}`。説明の応答（`GET /x402/v1/handover`）の一覧に、方式ごとの入口と開示を足す。
 - 注文の値の digest・索引・`order_mismatch` の検査は D0 のまま。**既にある注文を引くのは、プロファイルの有無を見る前**（発行済みの注文は、プロファイルを設定から外したあとも取り直せる。§6。新しい注文だけが `unknown_pay` になる）。引いた注文の `entry` が要求と違えば `order_mismatch`（今の `pay` の比較を `entry` の比較に広げる。x402 の注文では同じ結果）。
