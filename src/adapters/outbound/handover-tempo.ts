@@ -19,6 +19,7 @@ import { stableJson } from "../../core/intent.js";
 import type { GuardedTransport } from "../../net/guarded-fetch.js";
 import {
   HANDOVER_TEMPO_ABSENT_FIELDS,
+  HANDOVER_TEMPO_MAX_CHALLENGE_ID_BYTES,
   type HandoverTempoAuthorizationRecord,
   type HandoverTempoDiscovery,
   type HandoverTempoRail,
@@ -135,6 +136,12 @@ interface DiscoveryHandle {
   readonly candidates: readonly TempoCandidate[];
 }
 
+/** challenge の id が、署名の前の記録の行に書ける長さか（store の検査と同じ上限）。 */
+function challengeIdRecordable(challenge: unknown): boolean {
+  const id = (challenge as { readonly id?: unknown } | null)?.id;
+  return typeof id === "string" && id !== "" && Buffer.byteLength(id, "utf8") <= HANDOVER_TEMPO_MAX_CHALLENGE_ID_BYTES;
+}
+
 export function createHandoverTempoRail(capability: MppTempoCapability, options: HandoverTempoOptions): HandoverTempoRail {
   const profiles = new Map(Object.entries(options.profiles));
   const { tempo, transport } = options;
@@ -219,7 +226,8 @@ export function createHandoverTempoRail(capability: MppTempoCapability, options:
         requireExpiry: true,
       });
       // 大きさの見積もりが上限を超える challenge は候補から外す（設計 §4.2）。
-      const candidates = found.filter((candidate) => credentialSizeBoundOf(candidate.challenge, sender, chainId) <= tempo.maxCredentialBytes);
+      // id が記録の行の上限より長い challenge も外す（支払いの後に署名の前の記録が書けなくなるのを、注文の前に防ぐ）。
+      const candidates = found.filter((candidate) => challengeIdRecordable(candidate.challenge) && credentialSizeBoundOf(candidate.challenge, sender, chainId) <= tempo.maxCredentialBytes);
       const handle: DiscoveryHandle = deepFreeze({ profileId, candidates: candidates.map((candidate) => ({ ...candidate, challenge: structuredClone(candidate.challenge), offer: structuredClone(candidate.offer) })) });
       handles.add(handle);
       return { offers: handle.candidates.map((candidate) => candidate.offer), challenge: handle };
@@ -252,7 +260,7 @@ export function createHandoverTempoRail(capability: MppTempoCapability, options:
 
       // 1. 保存した offer と一致する challenge。cap は設定の上限の内。
       const candidate = candidateOf(args.profileId, args.challenge, args.offer);
-      if (candidate === undefined || candidate.expiresAt === undefined) return no("offer_unavailable");
+      if (candidate === undefined || candidate.expiresAt === undefined || !challengeIdRecordable(candidate.challenge)) return no("offer_unavailable");
       if (!AMOUNT_PATTERN.test(args.maxFee) || BigInt(args.maxFee) > BigInt(profile.destination.maxFee)) return no("offer_unavailable");
       const cap = BigInt(args.maxFee);
       const challengeExpiresAtMs = candidate.expiresAt;

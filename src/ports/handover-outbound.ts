@@ -29,6 +29,12 @@ export interface PreparedTempoTransaction {
 /** P に無いことを記録する欄（設計 §5.4）。 */
 export const HANDOVER_TEMPO_ABSENT_FIELDS = Object.freeze(["validAfter", "accessList", "keyAuthorization", "authorizationList", "feePayerSignature"] as const);
 
+/**
+ * challenge の id の長さの上限（バイト）。journal の行の検査（store）と、候補の選別・用意（rail）が同じ値を使う:
+ * これを超える id の challenge は候補にしない（注文を作らない）ので、支払いの後に記録が書けなくなることは無い。
+ */
+export const HANDOVER_TEMPO_MAX_CHALLENGE_ID_BYTES = 512;
+
 /** 署名の前の記録（journal の行 `handover_tempo_authorization` の中身。設計 §5.4）。どれもチェーンに出る公開の値。 */
 export interface HandoverTempoAuthorizationRecord {
   readonly rv: 1;

@@ -9,7 +9,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, renameSync, rmSync, unlinkSync, writeSync } from "node:fs";
 import path from "node:path";
 
-/** 値の上限（バイト。可視 ASCII と空白だけ）。 */
+/** 値の上限の既定（バイト。可視 ASCII と空白だけ）。上流が x402 の注文はこの上限（`reserve` で上限を省いたとき）。 */
 export const HANDOVER_MAX_HEADER_VALUE_BYTES = 3072;
 /** ヘッダー名の上限（バイト。token）。 */
 export const HANDOVER_MAX_HEADER_NAME_BYTES = 64;
@@ -18,7 +18,20 @@ const JSON_OVERHEAD_BYTES = 256;
 /**
  * 1 件の保管が占め得る上限。値の `"` と `\` は JSON で 2 バイトになるので値は 2 倍で見積もる（名前は token なので増えない）。
  */
-export const HANDOVER_CREDENTIAL_ALLOWANCE_BYTES = 2 * HANDOVER_MAX_HEADER_VALUE_BYTES + HANDOVER_MAX_HEADER_NAME_BYTES + JSON_OVERHEAD_BYTES;
+export const HANDOVER_CREDENTIAL_ALLOWANCE_BYTES = allowanceOf(HANDOVER_MAX_HEADER_VALUE_BYTES);
+/**
+ * 保管できる値の、設定に依らない固定の最大（バイト）。読み出しと起動時の検査はこの大きさで行う
+ * （`docs/handover-mpp-upstream-design.md` §6: 設定から上流が MPP のプロファイルを外した・上限を下げたあとも、発行済みの値は期限まで読める）。
+ * 購入ごとの上限（`reserve` の `maxValueBytes`）はこれ以下。
+ */
+export const HANDOVER_MAX_STORED_VALUE_BYTES = 8192;
+/** 読み出しの上限（固定の最大の値から求めた 1 件の大きさ）。 */
+const READ_ALLOWANCE_BYTES = allowanceOf(HANDOVER_MAX_STORED_VALUE_BYTES);
+
+/** 値の上限から、1 件の保管が占め得る上限を求める（今と同じ式）。 */
+function allowanceOf(maxValueBytes: number): number {
+  return 2 * maxValueBytes + HANDOVER_MAX_HEADER_NAME_BYTES + JSON_OVERHEAD_BYTES;
+}
 
 export type HandoverVaultErrorCode =
   | "vault_dir_unsafe"
@@ -64,8 +77,12 @@ export interface CreateHandoverVaultOptions {
 
 export interface HandoverVault {
   readonly dir: string;
-  /** 枠を取る（同期）。取れた・既に持っているなら `true`。照合前・上限超過は `false`。 */
-  reserve(paymentId: string): boolean;
+  /**
+   * 枠を取る（同期）。取れた・既に持っているなら `true`。照合前・上限超過は `false`。
+   * `maxValueBytes` はその購入の値の上限（省けば 3072 = 上流が x402 の注文。1..=8192）。枠はその値から求め、`put` はその上限で値を検査する。
+   * 保管前の予約を別の上限で取り直すと、枠をその上限に取り直す（全体の上限を超えるなら `false` で、元の予約は残る）。保管済みには効かない。
+   */
+  reserve(paymentId: string, maxValueBytes?: number): boolean;
   /**
    * 未使用の予約を返す。保管済みには効かない（`remove` を使う）。書きかけの `.json`・一時ファイルが消せないときは枠を保って `false`
    * （もう一度呼べる。呼ばなくても、次の `reserve` が消し直し、消せたら枠を返す）。
@@ -88,7 +105,8 @@ export interface HandoverVault {
 const PAYMENT_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const JSON_FILE = /^([A-Za-z0-9_-]{1,128})\.json$/;
 const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,64}$/;
-const HEADER_VALUE = /^[\x20-\x7e]{1,3072}$/;
+/** 固定の最大までの形（購入ごとの上限は `put` が別に見る）。 */
+const HEADER_VALUE = /^[\x20-\x7e]{1,8192}$/;
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 
 function sha256Hex(value: string): string {
@@ -133,10 +151,11 @@ export function createHandoverVault(options: CreateHandoverVaultOptions): Handov
   }
   const now = options.now ?? Date.now;
   const before = options.fsHooksForTest?.before ?? ((): void => {});
-  const allowance = HANDOVER_CREDENTIAL_ALLOWANCE_BYTES;
   ensureDir(dir);
 
   interface Entry {
+    /** この購入の値の上限（バイト）。 */
+    maxValueBytes: number;
     bytes: number;
     stored: boolean;
     /** put が失敗し、`.json` が残ったかもしれない。 */
@@ -234,15 +253,16 @@ export function createHandoverVault(options: CreateHandoverVaultOptions): Handov
     try {
       before("stat");
       const stat = fstatSync(fd);
-      if (!stat.isFile() || stat.size > allowance) return "oversized";
-      const buffer = Buffer.alloc(allowance + 1);
+      // 設定・購入ごとの上限に依らない固定の最大で読む。
+      if (!stat.isFile() || stat.size > READ_ALLOWANCE_BYTES) return "oversized";
+      const buffer = Buffer.alloc(READ_ALLOWANCE_BYTES + 1);
       let length = 0;
       for (;;) {
         before("read");
         const n = readSync(fd, buffer, length, buffer.length - length, null);
         if (n === 0) break;
         length += n;
-        if (length > allowance) return "oversized";
+        if (length > READ_ALLOWANCE_BYTES) return "oversized";
       }
       return buffer.subarray(0, length);
     } catch {
@@ -252,13 +272,17 @@ export function createHandoverVault(options: CreateHandoverVaultOptions): Handov
     }
   };
   const parse = (data: Buffer): StoredCredential | undefined => {
+    const text = data.toString("utf8");
     let value: unknown;
     try {
-      value = JSON.parse(data.toString("utf8"));
+      value = JSON.parse(text);
     } catch {
       return undefined;
     }
-    return isValidCredential(value) ? value : undefined;
+    if (!isValidCredential(value)) return undefined;
+    // `put` が書いた形そのものだけを受ける（余白で膨らませた・鍵の順を変えたファイルは読まない）。
+    // 読み出しの上限が固定の最大になっても、1 件のファイルは「その値を書いた時の大きさ」を超えない。
+    return text === JSON.stringify({ headerName: value.headerName, headerValue: value.headerValue, expiresAtMs: value.expiresAtMs }) ? value : undefined;
   };
 
   const scan = (): Array<{ paymentId: string; bytes: number }> => {
@@ -294,18 +318,32 @@ export function createHandoverVault(options: CreateHandoverVaultOptions): Handov
   return {
     dir,
 
-    reserve(paymentId) {
+    reserve(paymentId, maxValueBytes = HANDOVER_MAX_HEADER_VALUE_BYTES) {
       checkId(paymentId);
+      if (!Number.isSafeInteger(maxValueBytes) || maxValueBytes < 1 || maxValueBytes > HANDOVER_MAX_STORED_VALUE_BYTES) throw new HandoverVaultError("invalid_limits");
       if (!reconciled) return false;
       if (leftovers.size > 0 || pendingRelease.size > 0) sweep();
-      if (entries.has(paymentId)) {
+      const allowance = allowanceOf(maxValueBytes);
+      const existing = entries.get(paymentId);
+      if (existing !== undefined) {
+        if (!existing.stored && existing.maxValueBytes !== maxValueBytes) {
+          // 保管前の予約を別の上限で取り直す（再開の時は注文の方式の上限で取る）。全体の上限を超えるなら取らない（元の予約は残る）。
+          // 消せていないファイル（一時ファイル・書きかけの .json・返却待ち）が残る間は、枠を縮めない:
+          // ディスクに残る大きさが数えた大きさを超えないようにする（レビュー R-f 1）。値の上限だけを変える。
+          const unclean = existing.dirty || leftovers.has(paymentId) || pendingRelease.has(paymentId);
+          const charge = unclean ? Math.max(existing.bytes, allowance) : allowance;
+          if (bytes - existing.bytes + charge > maxStoredBytes) return false;
+          bytes += charge - existing.bytes;
+          existing.bytes = charge;
+          existing.maxValueBytes = maxValueBytes;
+        }
         // 返却待ちだった予約を取り直した（残りは次の `put`・`release` が消す）。
         pendingRelease.delete(paymentId);
         return true;
       }
       if (count + 1 > maxStoredCredentials) return false;
       if (bytes + allowance > maxStoredBytes) return false;
-      entries.set(paymentId, { bytes: allowance, stored: false, dirty: false, expiresAtMs: undefined });
+      entries.set(paymentId, { maxValueBytes, bytes: allowance, stored: false, dirty: false, expiresAtMs: undefined });
       count += 1;
       bytes += allowance;
       return true;
@@ -329,14 +367,20 @@ export function createHandoverVault(options: CreateHandoverVaultOptions): Handov
     put(paymentId, credential) {
       checkId(paymentId);
       if (!isValidCredential(credential)) throw new HandoverVaultError("invalid_credential");
+      // 値の上限は、その購入の予約の上限（予約が無ければ既定の 3072。今と同じ順で、同じ code で落ちる）。
+      // 保管済みの購入にも既定を使う（数え直しの後も、大きすぎる値は今と同じ `invalid_credential` で落ちる）。
+      const reserved = entries.get(paymentId);
+      const limit = reserved === undefined || reserved.stored ? HANDOVER_MAX_HEADER_VALUE_BYTES : reserved.maxValueBytes;
+      if (Buffer.byteLength(credential.headerValue, "utf8") > limit) throw new HandoverVaultError("invalid_credential");
       if (!reconciled) throw new HandoverVaultError("not_reconciled");
       const entry = entries.get(paymentId);
       if (entry === undefined) throw new HandoverVaultError("not_reserved");
       if (entry.stored) throw new HandoverVaultError("already_stored");
       const data = Buffer.from(JSON.stringify({ headerName: credential.headerName, headerValue: credential.headerValue, expiresAtMs: credential.expiresAtMs }), "utf8");
-      if (data.length > allowance) throw new HandoverVaultError("invalid_credential");
-      // 前の試行の一時ファイルが残る間は新しく作らない（1 購入のファイルは高々 1 つ）。
-      if (!cleanTemps(paymentId)) throw new HandoverVaultError("write_failed");
+      if (data.length > allowanceOf(entry.maxValueBytes)) throw new HandoverVaultError("invalid_credential");
+      // 前の試行の一時ファイル・書きかけの `.json` が残る間は新しく作らない（1 購入のファイルは高々 1 つ。
+      // 枠を取り直した後でも、ディスクに残る大きさが数えた大きさを超えない。レビュー R-f 2 回目）。
+      if (!settle(paymentId, entry)) throw new HandoverVaultError("write_failed");
       const target = jsonPath(paymentId);
       const temp = path.join(dir, `${paymentId}.tmp-${randomBytes(12).toString("hex")}`);
       let renamed = false;
@@ -462,7 +506,8 @@ export function createHandoverVault(options: CreateHandoverVaultOptions): Handov
         // 期限は読めたときだけ持つ（sha256 の照合は `get` が行う）。
         const data = readBounded(jsonPath(file.paymentId));
         const credential = Buffer.isBuffer(data) ? parse(data) : undefined;
-        entries.set(file.paymentId, { bytes: file.bytes, stored: true, dirty: false, expiresAtMs: credential?.expiresAtMs });
+        // 保管済みのファイルの枠は実際の大きさ（今と同じ）。値の上限は固定の最大（もう書かないので使わない）。
+        entries.set(file.paymentId, { maxValueBytes: HANDOVER_MAX_STORED_VALUE_BYTES, bytes: file.bytes, stored: true, dirty: false, expiresAtMs: credential?.expiresAtMs });
         count += 1;
         bytes += file.bytes;
       }

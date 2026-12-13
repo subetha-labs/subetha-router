@@ -18,7 +18,8 @@ import { attributionMemoOf } from "../../src/adapters/outbound/private-mpp.js";
 import { HANDOVER_TEMPO_DEFAULTS, type HandoverMppProfile, type HandoverTempoConfig } from "../../src/config.js";
 import { DYNAMIC_RESPONSE_LIMITS } from "../../src/net/bounded-body.js";
 import { createGuardedTransport } from "../../src/net/guarded-fetch.js";
-import type { HandoverTempoRail, PreparedTempoTransfer, PrepareOutcome } from "../../src/ports/handover-outbound.js";
+import { handoverTempoAuthorizationOf } from "../../src/core/store.js";
+import { HANDOVER_TEMPO_MAX_CHALLENGE_ID_BYTES, type HandoverTempoRail, type PreparedTempoTransfer, type PrepareOutcome } from "../../src/ports/handover-outbound.js";
 import type { DestinationOffer } from "../../src/ports/outbound.js";
 import { dialTo, publicLookup } from "../fixtures/dynamic/dial.js";
 import { MPP_FIXTURE_CHAIN_ID, MPP_FIXTURE_CURRENCY, MPP_FIXTURE_RECIPIENT, startMppUpstream, type MppUpstream } from "../fixtures/dynamic/mpp-upstream.js";
@@ -517,6 +518,26 @@ describe("大きさの上限（設計 §4.2、AC-M13 の見積もり）", () => 
     // 長い opaque を持つ challenge は長さが増え、既定の上限でも外れる。
     const long = await start();
     long.upstream.state.mutateChallenge = (challenge) => ({ ...challenge, description: "x".repeat(4_000) });
+    expect((await long.discover()).offers).toEqual([]);
+  });
+
+  test("record round trip: 用意の記録は、store の行の検査（厳密な形）をそのまま通る。id が行の上限より長い challenge は候補にしない", async () => {
+    const h = await start();
+    const prepared = ok(await h.prepare());
+    // journal に書く形（JSON の往復の後）でも読める。
+    const parsed = handoverTempoAuthorizationOf(JSON.parse(JSON.stringify(prepared.record)));
+    expect(parsed).toEqual(prepared.record);
+    expect(prepared.record.data.startsWith("0x95777d59")).toBe(true);
+    // id の長さ: 上限ちょうどは候補に残り、記録も通る。1 だけ長いと候補から外れる（注文を作らないので、支払いの後に記録が書けなくなることは無い）。
+    const exact = await start();
+    exact.upstream.state.mutateChallenge = (challenge) => ({ ...challenge, id: "i".repeat(HANDOVER_TEMPO_MAX_CHALLENGE_ID_BYTES) });
+    const found = await exact.discover();
+    expect(found.offers).toHaveLength(1);
+    const exactPrepared = ok(await exact.rail.prepare({ profileId: PROFILE_ID, offer: found.offers[0]!, challenge: found.challenge, maxFee: "5000", issueBy: exact.clock.ms + 60_000 }));
+    expect(exactPrepared.record.challengeId).toHaveLength(HANDOVER_TEMPO_MAX_CHALLENGE_ID_BYTES);
+    expect(handoverTempoAuthorizationOf(JSON.parse(JSON.stringify(exactPrepared.record)))).toEqual(exactPrepared.record);
+    const long = await start();
+    long.upstream.state.mutateChallenge = (challenge) => ({ ...challenge, id: "i".repeat(HANDOVER_TEMPO_MAX_CHALLENGE_ID_BYTES + 1) });
     expect((await long.discover()).offers).toEqual([]);
   });
 
