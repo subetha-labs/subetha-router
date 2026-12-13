@@ -1,8 +1,8 @@
-# 上流が MPP（Tempo）の Provider への署名の引き渡し 設計 v3.1（下書き）
+# 上流が MPP（Tempo）の Provider への署名の引き渡し 設計 v3.1（オーナー承認済み、2026-12-13）
 
 対象: branch `task/handover-mpp-upstream`（基点 `origin/main` `5d6a70e`）。入力は要件定義 v2.2（`docs/handover-mpp-upstream-requirements.md`、以下 R。2026-12-13 にオーナーが U-M1〜U-M5 を案のとおり決定）。
 元の設計は `docs/credential-handover-design.md`（以下 D0）。本書はその増分で、D0 を変えると書いた所を除いて D0 のまま。
-設計フェーズの成果物であり、実装は含まない。オーナーの確認の前の下書き。
+設計フェーズの成果物であり、実装は含まない。**オーナーの承認（2026-12-13）: v3.1 を承認、タスク化に進む。**
 v1 は Codex（`gpt-6-astra`、CLI、read-only。`.claude_workflow/local/mpp-pull/design-review-1-result.md`）の独立レビューで **REVISE**（must-fix 8、should-fix 2）。v2 は全件を反映した（§11）。v2 の再レビュー（`design-review-2-result.md`）は **REVISE**（前回の 10 件は fixed 9・partly 1、新規 must 2・should 3）で、v3 はそれを反映した（§12）。3 回目（`design-review-3-result.md`）は **APPROVE**（指摘なし）。v3.1 は、そのあとのオーナーの指示（2026-12-13: Router は SubEtha の v2 と v3 の両方を使える状況にしておく）で §2・§3 の入口の決め方を変え、§1b を足した（**この変更は再レビューしていない**）。
 印: 【事実】出典付き（基点のコード、または記録した試行）。【決定】本書の設計としての決め。【未確認】確かめていない（実装の前に確かめる）。
 
