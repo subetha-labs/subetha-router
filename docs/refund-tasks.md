@@ -56,7 +56,7 @@ testnet の実購入（T-12 として分け、許可を待つ）、hosted への
 | 点 | 決定 |
 |---|---|
 | payer と MCP の文（下の 16） | mainnet では、見積もり → 購入の入口（静的 route・動的 URL・MCP の購入）を開けない。`@subetha/payer` は testnet 専用のまま。よって payer と MCP の文は変えない |
-| 返金用の連絡先（R Q5） | 未定。値は後で伝えられる。設定の欄だけがあり、配備の時に設定する（仮の値を置かない） |
+| 返金用の連絡先（R Q5） | `refunds@subethalabs.com`（同日、追って決定。今のドメインのまま、`SECURITY.md` の `contact@` とは別）。`manual` の配備で `router.refunds.contact` に設定する |
 | MPP（Tempo）で受けた支払いの送り主 | RPC は足さない。返金先の記録なしのまま、申告だけで扱う（下の 10 のまま） |
 | T-12（testnet の実購入） | 進めてよい。範囲・額・チェーンを先に書き、確認をもらってから行う |
 | PR のマージ | まだしない |

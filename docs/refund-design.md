@@ -207,7 +207,7 @@ store に `#refundHolds`（`inboundKey` の集合。取り消されていない 
 
 - `status`（`src/http/projection.ts`）に、返金の行がある購入だけ `refund: { state: "planned" | "sent" | "cancelled", amount, asset, network, txRef? }` を足す。`to`・`evidence` は出さない。持ち主の照合は今の `status` のまま。
 - 案内文と既存の要件の書き換えは要件 FR-R9 のとおり。配備が mainnet かどうかは、設定の `router.refunds.policy`（`"none"` が既定 = testnet の今の文、`"manual"` = この文書の文）で切り替える。`"manual"` でなければ、運用者の口は立てず、返金の行も受けない。`rv` の印・`payer`・署名の記録・保留の検査は、どちらの設定でも動く（記録は常に残す）。
-- 返金用の連絡先は設定 `router.refunds.contact`（`"manual"` の時は必須）。値はオーナーが決める（要件 Q5）。
+- 返金用の連絡先は設定 `router.refunds.contact`（`"manual"` の時は必須）。値は `refunds@subethalabs.com`（オーナーの決定、2026-12-13。要件 Q5）。
 - 運用の手順（`docs/DEPLOY.md` に節を足す）: 一覧を週に 1 回以上見る、R は支払いから 7 日以内に返す、申告は支払いから 90 日まで受ける、返金は全額、まとめて送ってよい（オーナーの回答 Q1〜Q4）。手順の順番は「一覧 → チェーンの確認 → `plan` → `signed` → 送金 → 確定を確かめる → `sent`」。
 
 ## 10. 互換と失敗の扱い

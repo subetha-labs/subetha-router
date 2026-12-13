@@ -1810,7 +1810,7 @@ Router は journal を `flock(2)` で排他する。**同一ホストで 2 つ�
 
 | 場所 | 値 |
 |---|---|
-| 設定ファイル `router.refunds` | `{ "policy": "manual", "contact": "<返金用の連絡先>" }`。`manual` は連絡先が必須。公開の `GET /v1/routes` の `refunds` に出る |
+| 設定ファイル `router.refunds` | `{ "policy": "manual", "contact": "refunds@subethalabs.com" }`。`manual` は連絡先が必須（連絡先はオーナーの決定、2026-12-13）。公開の `GET /v1/routes` の `refunds` に出る |
 | env `ROUTER_REFUND_OPERATOR_PORT` | 運用者の口の port。**常に `127.0.0.1`**。公開の port・facts の port と別にする |
 | env `ROUTER_REFUND_OPERATOR_TOKEN` | 32 バイト以上の乱数。無い・短い時は口を立てない（stderr に理由が出る） |
 
