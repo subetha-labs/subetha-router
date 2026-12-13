@@ -57,7 +57,66 @@ v1 は Codex（`gpt-6-astra`、CLI、read-only。`.claude_workflow/local/mpp-pul
 
 - M-T0 で未確認の 4 点のどれかが成り立たない場合（設計に戻す）。
 - M-T9 で、本物の `mppx/server` を合成の RPC で動かせない場合（AC-M1 が未達）。
-- M-T10 の範囲の確認。
+- M-T10 の範囲の確認（2026-12-14 に承認、実施済み）。
+
+## M-T10 の支払いの範囲（オーナーの承認、2026-12-14）
+
+実購入の前に書く（AGENTS.md）。この範囲の外は行わない。
+
+| 項目 | 範囲 |
+|---|---|
+| ネットワーク・資産 | testnet だけ。受信は Base Sepolia の USDC、上流への支払いは Tempo Moderato（`eip155:42431`）の pathUSD。ほかのネットワークは設定に書かない |
+| Router | 手元（127.0.0.1）でこの branch の版。hosted には配備しない。journal と保管は新しい作業用の場所。終わったら止める |
+| 入口 | `usdc-mpp` の 1 本 |
+| 上流 | 自前の testnet の Provider（`provider-mpp.subethalabs.com/v1/eth/snapshot`。1 回 10,000 = 0.01 pathUSD） |
+| 鍵 | 既存の testnet 用の鍵（買い手の EVM、Router の Tempo の送信鍵）。値は読み出さない・記録しない |
+| 受信 | 専用の受取先（受け取るだけのアドレス）、facilitator は x402.org |
+| 件数 | 計画 2 件、やり直しを含めて上限 3 件。1 件ずつ |
+| 上限 | 買い手: USDC 0.05（1 件は最大 16,000）。Router: pathUSD 0.02 + ガス代 |
+| しないこと | zUSDC の入口の実購入、mainnet、返金の送金、第三者の Provider、hosted への配備 |
+
+| # | 内容 | 確かめること |
+|---|---|---|
+| 1 | `@x402/fetch` で買い、返った `Authorization` を別の接続から Provider に出す | `200` と領収; 領収の参照 = 記録の取引の hash; チェーンの取引が記録と一致; ガス代 ≤ 記録の上限; Router からの送出 0 回; 再起動の後の取り直しが同じ値 |
+| 2 | 買って、使わない | 期限のあと Router の鍵の残高が動いていない; `credential_issued` のまま; 期限のあとに 1 回だけ出すと断られる |
+| 3 | 予備（環境の理由でやり直しになった場合だけ） | 同上 |
+
+**止める条件**: 範囲の外のネットワーク・相手・額が要ると分かったとき、上限に達したとき、想定と違う送金が 1 件でもあったとき。
+
+### M-T10 の実施の結果（2026-12-14）
+
+2 件を行った（予備の 3 件目は使っていない）。Router は手元で起動し、終わったあと止めた。額は最小単位（6 桁）。
+
+| # | 買い手が払った（Base Sepolia USDC） | Router の鍵から出た（Tempo pathUSD） | 結果 |
+|---|---|---|---|
+| 1 | 11,000（受信 `0x2dcad6d2…6f49`） | 10,029（上流 10,000 + ガス代 29） | Provider が `200` と領収とデータを返した。Tempo の取引 `0x1fe78256…2570` |
+| 2 | 11,000（受信 `0xf14bef17…d611`） | 0 | 使わなかった。期限のあとも取引はチェーンに無い |
+
+合計: 買い手 22,000（上限 50,000 の内）、Router 10,029（上限 20,000 + ガス代の内）。Router の鍵の pathUSD は 78,262 → 68,233（前の値は実行時の画面の読み取りで、ファイルには残していない。チェーンの領収の引かれた額 10,029 と合う）。鍵の値は表示も記録もしていない（道具が env から読むだけ）。
+
+**1 件目で確かめたこと**
+
+- 手を加えていない `@x402/fetch` で払い、`credential_issued` と `Authorization`（1,603 バイト）を受け取った。行は `created` → … → `source_settled` → `handover_issuance_reserved` → `handover_tempo_authorization` → `handover_issued` の順。
+- Provider に出す前、その取引（hash は値の中の署名済みの取引から計算）はチェーンに無かった（実行時の画面の読み取り。この読み取りの結果はファイルに残していない）。別の接続から Provider に出すと `200`、領収の参照 = その hash、`status: success`。
+- チェーンの取引は成功。送金元は Router の鍵、宛先は pathUSD のコントラクト、呼び出しのデータ（`transferWithMemo`。受取先・10,000・memo）・gas の上限（59,278。使われたのは 46,683）・単価の上限・`validBefore`・手数料の資産が、記録（`handover_tempo_authorization`）と一致。肩代わり（fee payer）は無し。
+- ガス代は 29。注文に結び付けた上限は 172（見積り 86）で、その内。設定の天井（5,000）には遠い。
+- Router を再起動したあとの取り直しは、中の取引の hash と値の長さが同じで、行は増えなかった（値そのものの 1 バイトごとの比較はしていない）。
+- 期限のあと、Router がこの注文に行 `handover_credential_expired` を 1 つ書いた（2 件目の確認の時の起動中）。
+
+**2 件目で確かめたこと**
+
+- 期限（`validBefore`）を 26 秒過ぎた時点（残高の読み取りのブロックの時刻）で、Router の鍵の残高は動いておらず、その直後の読み取りで取引はチェーンに無い。
+- 期限のあとの取り直しは `410`（`handover_credential_expired`）。状態は `credential_issued` のままで、行 `handover_credential_expired` が 1 つ増えた。
+- 期限の前に手元に置いた値を、期限のあとに 1 回だけ Provider に出した: Provider は `500`（`internal-payment-error`）と新しい challenge を返し、データは返さなかった。そのあとも残高は動かず、取引はチェーンに無い。置いた値は確認のあと消した。
+
+**分かったこと・限界**
+
+- 「Router からの送出の RPC が 0 回」は、RPC の一覧を記録して確かめたのではない。根拠は、Provider に出す前は取引がチェーンに無かったこと（1 件目。画面の読み取りだけ）と、出さなければ確認の時点まで無かったこと（2 件目。ファイルあり）。Router の RPC の呼び出しそのものは記録していない。
+- 期限の切れた値への Provider の応答は `402` ではなく `500`（`internal-payment-error`）と新しい challenge だった。Provider の中で何が起きたか、期限が理由だったかは、この応答からは分からない。買い手からも区別できない。開示（`upstream_failure_not_proof`）の範囲内。
+- 設定の予算（3 件、USDC 48,000、pathUSD 45,000）は承認の上限（Router の pathUSD 20,000 + ガス代）より広い。上限は、1 件ずつ結果を見て進めることで守った（設定では強制していない）。
+- チェーンの読み取りはその時点の状態で、確定（finality）の確認ではない。受信（Base Sepolia）の取引は Router の記録の参照だけで、チェーンの領収は読んでいない。Router の再起動・停止、置いた値の削除は、実行時の操作で、証拠のファイルは無い。チェーンの読み取りのファイルには、問い合わせた hash を書いていない。
+- 設定には、空にできない静的 route を 1 本（同じ 2 つのネットワーク）置いた。使ったのは `usdc-mpp` だけ。
+- zUSDC の入口（`zusdc-mpp`）は実購入をしていない（wire の試験だけ）。件数は 2 件で、Provider は自前の 1 つだけ。
 
 ## 実施の記録
 
@@ -79,6 +138,7 @@ v1 は Codex（`gpt-6-astra`、CLI、read-only。`.claude_workflow/local/mpp-pul
 | M-T8 | 済（2026-12-13） | 合成: MPP のプロファイルがあるときだけ Tempo の rail を、同じ守られた transport の上に 1 つ作り、core に `outboundMpp` として渡す。起動時に断るもの: Tempo の能力が無い・署名しない fixture（`signer_not_authorized`）、秘密鍵の local account でない、別の chain、client が素の http transport でない、RPC のホストを `dependencyUrls` で申告していない（どれも `ConfigError`）。M-T1 の「MPP は未対応」の拒否を外した。x402 で `entry` が `pay` と違うプロファイルは今も起動時に拒む。MPP のプロファイルの無い設定では、配線の形・受取先の検査・起動の順は今と同じ（Tempo の rail も確認も無い）。試験 6 件を足し、M-T1 の「未対応」の試験 1 件を置き換えた。sabotage: 能力の検査を外す → 「missing capability」ほか 1 件。全試験: 基点で落ちる 3 件（`tests/wire/guarded-transport.test.ts`）だけが失敗 |
 | M-T9 | 済（2026-12-13。**AC-M10 と実購入を除く**） | wire の試験 2 本（実 `startRouter` の子・実 `mppx/server`・合成の RPC。Tempo の鍵は起動ごとの乱数、資金は動かない）。`tests/wire/handover-mpp-http.test.ts`（7 件）: 手を加えていない `@x402/fetch` で USDC・zUSDC のそれぞれで払い、受け取った `Authorization` を別の接続から本物の `mppx/server` に出して `200` と領収（参照 = Router が署名した取引の hash）。発行した取引を復号して記録の行の全欄・署名の対象・署名者と照らす。Router の RPC は一覧の読取だけで送出 0 回。元の鍵の呼び出しは 1 購入に 1 回（子の側で実測）。上流が送出のあと応答を返さない場合（接続を切る）も、状態は `credential_issued` のまま・取り直しは同じ値・署名は増えない。`tests/wire/handover-mpp-restart.test.ts`（8 件）: 予約の後、記録の後・鍵の前、署名の途中、署名の後、保管の後で止めて再起動 → `unknown`・再署名なし; 発行の記録の後 → 同じ値を取り直せて本物の `mppx/server` に通る; 上限（2048 バイト）に入る最大の実物の credential が発行 → 再起動 → 取り直し → 上流まで通り、1 段大きい challenge は注文を作らない。試験基盤（`tests/fixtures/handover-harness.ts`・`router-handover-process.ts`）は選択式の追加だけ（既定は今の構成）。**受入との対応**: AC-M1 = `wire/handover-mpp-http`; AC-M2 = `unit/handover-tempo-shared`・`-sign`、`wire/handover-mpp-http`・`-restart`; AC-M3 = `unit/handover-mpp-config`・`handover-tempo-prepare`・`-sign`・`handover-mpp-issue`; AC-M4・AC-M5 = `unit/handover-mpp-issue`; AC-M6 = `unit/handover-tempo-prepare`、`wire/handover-mpp-http`; AC-M7 = `unit/handover-tempo-sign`・`-mutation`; AC-M8 = `unit/handover-mpp-order`・`handover-tempo-prepare`・`handover-mpp-issue`; AC-M9 = `unit/handover-mpp-store`・`handover-mpp-issue`・`handover-tempo-sign`、`wire/handover-mpp-restart`; AC-M11 = `unit/handover-mpp-entry`、`wire/handover-mpp-http`・`-restart`; AC-M12 = `unit/handover-mpp-config`・`handover-compose`・`handover-mpp-entry`、既存の試験が変更なしで通ること; AC-M13 = `unit/handover-mpp-order`・`handover-mpp-issue`・`handover-vault`、`wire/handover-mpp-restart`。**未達**: AC-M10（返金との統合。M-T11）、Moderato の実購入（M-T10）。**設計との違い**: 実際の rail は上限を超える challenge を読み取りの段で候補から外すので、HTTP の拒否の理由は `no_matching_offer`（注文は作らない）。**全試験**（3 回）: 失敗は基点の 3 件（`tests/wire/guarded-transport.test.ts` の T-A5・T-A6・T-A8）と、時間に依って時々落ちる既知の 2 件（`sign-diagnostics-entry` の「送出の後に応答が止まる」= M-T0 に記録済み、`mcp-ingress` の「408」= 単独では通る。どちらもこの変更の触らない経路）。1 回だけ `subetha-exact-restart` の 1 件が落ちた（単独と、その後の 2 回の全体では通る）。golden と x402 の指紋の試験は変更なしで通る |
 | R-j の反映 | 済（2026-12-14） | 新しいモデルでの見直し（下の R-j）の指摘を反映。**直したもの**: (1) ガス代の予算の区分を `destination.asset` の綴りで数える。設定を読んだ後の `feeAsset` も `asset` の綴りで持つ（綴りが違うと別のバケットに落ち、合算の上限を外れた）; (2) attribution memo は文字列を常に UTF-8 で hash する（`0x…` の形の challenge の id・realm を hex として読んでいて、SDK と食い違った。既存の秘匿購入の MPP の rail と共有の関数で、SDK の `Attribution.encode` との一致を試験で確かめる）; (3) Tempo の rail の運用者の集合に、この口の全プロファイルの専用の受取先を足す; (4) 署名の前の記録の無い MPP の発行を、store が書かない・replay でも発行にしない; (5) 手数料の上限の式を 1 つに（`feeBoundOf`）、使っていない引数を削除。新しい試験は、直す前の状態で落ちることを確かめた（予算・memo・store）。**指紋**: `feeAsset` の綴りは MPP の指紋を変えなくなった（x402 の指紋・golden は変更なし）。**全試験**（3 回、負荷の高い状態）: 失敗は基点の 3 件と、時間に依って落ちる試験（回ごとに違う: `mcp-ingress`、`multirail-compose`、`subetha-exact-restart`、`diagnostics-sink`、`dynamic-core`、`entry-drain`、`router-cli`。どれも単独では通る。`subetha-exact-restart` の §6 は 4 ファイルの実行で 1 回落ち、単独の 3 回は通った）。**残したもの（オーナーに戻す）**: 起動時の `eth_chainId` の確認（RPC の一覧が 5 つになり、起動時の読取が増える設計の変更。レビューは「今の設計では止めない」）; 整理の候補 3 つ（core の読み取り・rail の選択の共通化、署名の口の型を `never` から狭い型へ、用意とヘッダの検査の切り出し。中リスク）と、合成の二重の検査; **既存の x402 の受け渡しの rail にも同じ「別のプロファイルの受取先」の穴がある**（main にある。この branch では変えていない） |
+| M-T10 | 済（2026-12-14。オーナーの承認の範囲で 2 件） | 上の「M-T10 の実施の結果」。コードの変更は無い。Router からの送出が無いことは、チェーンの状態からの間接の確認（RPC の一覧は記録していない） |
 
 ## 独立レビューの記録
 
@@ -95,3 +155,4 @@ v1 は Codex（`gpt-6-astra`、CLI、read-only。`.claude_workflow/local/mpp-pul
 | R-g | 2026-12-13 | `gpt-6-astra`（M-T7c の差分、M-T8 の差分を別々に） | M-T7c: **APPROVE WITH CHANGES**（必須なし。推奨 2: 署名の途中で止まる場合の再起動、署名の間に寿命が最小を割る場合の試験）。試験 2 件を足した（反映の後は再レビューしていない）。M-T8: 1 回目 **CHANGES_REQUIRED**（必須 3: rail が署名できない account を起動時に通す、能力の client を起動時に確かめていない、Tempo の RPC のホストが拒否ホストに入っていることを確かめていない）→ 2 回目 **APPROVE** |
 | R-h | 2026-12-13 | `gpt-6-astra`（全体。branch の全ファイルと wire の試験） | 1 回目 **APPROVE WITH CHANGES**（実装の必須なし。推奨 4 はどれも受入の試験の証拠: 「応答なし」が完全な 500 だった、署名の回数を RPC の数から推していた・鍵の前後の実プロセスの停止点が無い、記録と署名済みの取引の照合が calldata だけ、上限いっぱいの実物の credential が無い）→ 試験を足して 2 回目 **APPROVE WITH CHANGES**（4 件は解消。推奨 1: 試験のポーリングの後始末）→ 反映（その後は再レビューしていない）。**実装の必須の指摘は 2 回とも無いが、判定の語は APPROVE ではなく APPROVE WITH CHANGES** |
 | R-j | 2026-12-14 | **`gpt-6.3-astra`**（Codex CLI の既定が替わった。オーナーの指示で、branch の全体を新しいモデルで見直し。正しさと、整理の候補の 2 つの目的） | 1 回目 **CHANGES_REQUIRED**（必須 3: ガス代と上流の額が別の予算のバケットに落ち得る、attribution memo が `0x…` の形の文字列を hex として hash する、Tempo の rail の運用者の集合に別のプロファイルの受取先が無い。推奨 2: 記録の無い MPP の発行を store が受ける、起動時に RPC の chain を確かめない。整理 5）→ 2 回目 **CHANGES_REQUIRED**（必須 1: 過去の行の綴り違いの合算。推奨 3: 試験 2 つの弱さ、x402 の同じ穴の報告）→ 設定で綴りを揃え（この行は未配備の branch にしか無いので移行は無し）、試験を直して 3 回目 **APPROVE**（残る推奨 1: x402 の穴を別に追う）。古いモデル（`gpt-6-astra`）の R-a〜R-h が見落とした必須が 3 件あった |
+| R-m | 2026-12-14 | `gpt-6.3-astra`（Codex CLI、read-only。M-T10 の記録を手元の証拠と照らす） | 1 回目 **CHANGES_REQUIRED**（必須 3: ファイルに残していない読み取りを証拠のように書いていた、取り直しの「同じ値」が言い過ぎ）→ 書き直して 2 回目 **APPROVE WITH CHANGES**（推奨 4: 時刻の書き方、gas の上限と実績の区別、問い合わせた hash が証拠に無い、静的 route の存在。反映）。範囲の逸脱・公開してはいけない記述は無し |
