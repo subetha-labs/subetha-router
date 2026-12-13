@@ -154,8 +154,9 @@ export function handoverReservationOf(profile: HandoverProfile, pricing: Handove
     { network: profile.destination.network, asset: profile.destination.asset, amount: pricing.upstreamAmount },
   ];
   // 上流が MPP: Router の鍵が払うガス代の上限も数える（`docs/handover-mpp-upstream-design.md` §4.4）。
-  // `feeAsset` は `destination.asset` と同じなので、上流の額と同じバケットに合算される。
-  if (profile.rail === "mpp") legs.push({ network: profile.destination.network, asset: profile.destination.feeAsset, amount: pricing.maxFee ?? profile.destination.maxFee });
+  // `feeAsset` は `destination.asset` と同じ資産（設定の検査は大文字・小文字を区別しない）。区分の鍵は文字列そのものなので、
+  // 綴りが違っても上流の額と同じバケットに合算されるよう、`destination.asset` の綴りで数える。
+  if (profile.rail === "mpp") legs.push({ network: profile.destination.network, asset: profile.destination.asset, amount: pricing.maxFee ?? profile.destination.maxFee });
   return { legs };
 }
 
@@ -1383,13 +1384,13 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
       const entryProfile = handoverProfileByEntryOf(handover, input.pay);
       return refuseWith("order_unreadable", entryProfile === undefined ? handoverDisclosuresOf(input.pay === "zusdc" ? "zusdc" : "usdc") : handoverDisclosuresOf(entryProfile.pay, entryProfile.rail === "mpp" ? "mpp" : undefined));
     }
-    const refuse = (reason: HandoverNotAcceptedReason, _pay: HandoverPay, presentedValidBefore?: number): HandoverPurchaseResult => refuseWith(reason, disclosuresOf(recorded), presentedValidBefore);
+    const refuse = (reason: HandoverNotAcceptedReason, presentedValidBefore?: number): HandoverPurchaseResult => refuseWith(reason, disclosuresOf(recorded), presentedValidBefore);
     if (handoverEntryOf(recorded) !== input.pay || recorded.url !== input.url) return { kind: "order_mismatch" };
     const offerRaw: unknown = promoted !== undefined ? promoted.source.offer : (unpaid as LedgerQuote).record["source"];
     const offer = (promoted !== undefined ? offerRaw : isRecord(offerRaw) ? offerRaw["offer"] : undefined) as InboundOffer | undefined;
-    if (!isRecord(offer) || !isRecord(offer.extra)) return refuse("order_unreadable", recorded.pay);
+    if (!isRecord(offer) || !isRecord(offer.extra)) return refuse("order_unreadable");
     // 入口をまたがない（設計 §5.3）: この口が扱うのは印 `handover` の offer だけ。外への呼び出しの前。
-    if (offer.extra["entry"] !== HANDOVER_ENTRY) return refuse("entry_mismatch", recorded.pay);
+    if (offer.extra["entry"] !== HANDOVER_ENTRY) return refuse("entry_mismatch");
 
     // 2. 同じ credential か（今の標準入口と同じ digest）。時刻の検査より先に決める。
     const presented = input.presented;
@@ -1408,7 +1409,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     } else if (promoted !== undefined && promoted.status !== "created") {
       return stateOfPromoted(promoted);
     }
-    if (digest === undefined) return refuse("credential_mismatch", recorded.pay);
+    if (digest === undefined) return refuse("credential_mismatch");
     const inbound = deps.inbound[recorded.profileId];
     if (inbound === undefined) return { kind: "handover_unavailable", reason: "inbound_unavailable" };
     const credential: PaymentCredential = {
@@ -1445,7 +1446,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
 
       // 3. 手元の検査（最初の credential）。落ちれば結び付けない・外へ送らない・何も書かない。
       const checked = await localChecks(recorded, inbound, offer, credential, presented);
-      if (!checked.ok) return refuse(checked.reason, recorded.pay, checked.presentedValidBefore);
+      if (!checked.ok) return refuse(checked.reason, checked.presentedValidBefore);
       const profile = checked.profile;
       if (budget.blocked !== undefined) return { kind: "handover_unavailable", reason: "budget_blocked" };
 

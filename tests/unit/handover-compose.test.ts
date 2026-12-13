@@ -30,6 +30,7 @@ import {
   handoverInboundKeyOf,
   handoverProfileIdOfBinding,
   handoverTempoCapabilityOf,
+  handoverTempoOperatorAddressesOf,
   startRouter,
   type HandoverRecipientCheckInput,
   type RouterCapabilities,
@@ -569,6 +570,23 @@ describe("合成: 上流が MPP のプロファイル（`docs/handover-mpp-upstr
     // 合成の全体でも起動しない。
     expect(() => attempt(withoutTempo)).toThrow();
     expect(() => attempt(capabilitiesOf())).toThrow(expect.objectContaining({ code: "signer_not_authorized" }));
+  });
+
+  test("Tempo の rail の運用者の集合は、この口の全てのプロファイルの専用の受取先を含む（受取先の無い zUSDC のプロファイルの rail でも、USDC の受取先に払う challenge を通さない）", () => {
+    const made = setup({ profiles: mixed(), handover: MPP_HANDOVER });
+    const all = load(made.env).router.handover!.profiles;
+    const receivers = all.flatMap((profile) => (profile.source.payTo === undefined ? [] : [profile.source.payTo]));
+    expect(receivers.length).toBeGreaterThan(0);
+    expect(all.some((profile) => profile.rail === "mpp" && profile.source.payTo === undefined)).toBe(true);
+    const operator = `0x${"7".repeat(40)}`;
+    // 受取先は最初の一覧に無い: 足されるのは関数の仕事。
+    expect(handoverTempoOperatorAddressesOf(all, [operator])).toEqual([...new Set([operator, ...receivers])]);
+    // プロファイルごとに受取先が違っても全部入る（重複は 1 つ）。
+    const first = `0x${"a".repeat(40)}`;
+    const second = `0x${"b".repeat(40)}`;
+    const synthetic = [{ source: { payTo: first } }, { source: {} }, { source: { payTo: second } }, { source: { payTo: first } }] as never;
+    expect(handoverTempoOperatorAddressesOf(synthetic, [operator])).toEqual([operator, first, second]);
+    expect(handoverTempoOperatorAddressesOf([], [operator])).toEqual([operator]);
   });
 
   test("能力が別の chain・local でない account → 起動しない", () => {

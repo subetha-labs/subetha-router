@@ -927,6 +927,8 @@ function reduceHandover(current: Intent, handover: IntentHandover, event: string
       // 予約の後・`source_settled` のままの注文にだけ効く（終端を発行済みに書き換えない）。
       const issuance = handoverIssuanceOf(patch);
       if (issuance === undefined || current.status !== "source_settled" || handover.reservation === undefined || handover.issuance !== undefined) return current;
+      // 上流が MPP: 署名の前の記録の行が先に無い発行は成り立たない（鍵は記録の後にだけ呼ぶ）。読めない記録と同じ扱い（終端は `unknown`）。
+      if (handover.rail === "mpp" && handover.tempoAuthorization === undefined) return inconsistentTempoAuthorizationOf(base);
       // Router は上流へ払っていない。署名が使われたかは分からない（要件 FR-H16）ので、送信レグは `unknown`。
       return { ...base, status: "credential_issued", destination: { ...current.destination, outcome: "unknown" }, handover: { ...handover, issuance } };
     }
@@ -1465,6 +1467,8 @@ export class IntentStore {
       if (handoverIssuanceOf(patch) === undefined || intent === undefined || intent.status !== "source_settled" || intent.handover?.reservation === undefined || intent.handover.issuance !== undefined) {
         return "unavailable";
       }
+      // 上流が MPP の注文は、署名の前の記録が書けている場合だけ発行にできる。
+      if (intent.handover.rail === "mpp" && intent.handover.tempoAuthorization === undefined) return "unavailable";
       await this.#appendLocked(paymentId, HANDOVER_ISSUED_EVENT, patch);
       return "recorded";
     });

@@ -285,6 +285,24 @@ describe("読取専用の RPC guard（§6.2 1）", () => {
   });
 });
 
+describe("attribution memo は pinned SDK と同じ（文字列は常に UTF-8）", () => {
+  test("ふつうの値と、`0x…` の形の値（hex として読まない）で、SDK の `Attribution.encode` と一致する", async () => {
+    // `mppx` は公開の入口からこれを出していないので、配布物のファイルを直接読む。
+    const sdk = (await import("../../node_modules/mppx/dist/tempo/Attribution.js")) as { encode(parameters: { challengeId: string; serverId: string }): string };
+    const cases: [string, string][] = [
+      ["challenge-1", "provider.example"],
+      ["0x4142", "provider.example"],
+      ["AB", "0x4142"],
+      ["0xdeadbeef", "0x00"],
+      ["0x", "0xzz"],
+    ];
+    for (const [challengeId, serverId] of cases) expect([challengeId, serverId, attributionMemoOf(challengeId, serverId)]).toEqual([challengeId, serverId, sdk.encode({ challengeId, serverId })]);
+    // hex の形の id と、その bytes を文字として読んだ id は、別の memo。
+    expect(attributionMemoOf("0x4142", "r")).not.toBe(attributionMemoOf("AB", "r"));
+    expect(attributionMemoOf("c", "0x4142")).not.toBe(attributionMemoOf("c", "AB"));
+  });
+});
+
 describe("署名口の calldata の完全一致（expectedData）と raw の再検査", () => {
   const NOW = Date.now();
   const NOW_S = Math.floor(NOW / 1000);

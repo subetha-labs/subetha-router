@@ -11,7 +11,7 @@
 import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
-import { handoverDisclosuresOf, handoverReservationOf } from "../../src/core/handover.js";
+import { handoverBudgetCheck, handoverDisclosuresOf, handoverReservationOf } from "../../src/core/handover.js";
 import type { HandoverOrderCreated, HandoverPurchaseResult } from "../../src/core/handover-types.js";
 import { handoverFieldsOf } from "../../src/core/store.js";
 import { BASE_URL, ORDER_A, ORDER_B, SRC_NETWORK, URL_A, URL_B, USDC, ZUSDC, makeWorkDir, presentedFor, removeWorkDir, unpaidOrderOf } from "./handover-core-helpers.js";
@@ -308,6 +308,21 @@ describe("予算（設計 §4.4、要件 FR-M4b）", () => {
       ],
     });
     expect(handoverReservationOf(h.config.profiles[0]!, { upstreamAmount: "10000", converted: "10000", fee: "1100", total: "11100" }).legs).toHaveLength(2);
+  });
+
+  test("fee leg: `feeAsset` の綴り（大文字・小文字）が `asset` と違っても、ガス代は上流の額と同じバケットに数える", async () => {
+    const h = await start();
+    const created = await order(h);
+    const mixed = { ...USDC_MPP_PROFILE, destination: { ...USDC_MPP_PROFILE.destination, feeAsset: PATH_USD.replace("0x20c", "0x20C") } };
+    expect(mixed.destination.feeAsset).not.toBe(PATH_USD);
+    const { legs } = handoverReservationOf(mixed, created.pricing);
+    expect(legs.slice(1).map((leg) => leg.asset)).toEqual([PATH_USD, PATH_USD]);
+    // 合算で見る: バケットは 1 つ（`asset` の綴り）で足り、1 件の上限は 上流の額 + ガス代の上限。
+    const limits = { maxPurchases: 10, buckets: [{ network: SRC_NETWORK, asset: USDC, maxTotal: "1000000", maxPerPurchase: "1000000" }, { network: TEMPO_NETWORK, asset: PATH_USD, maxTotal: "1000000", maxPerPurchase: String(10000n + BigInt(CAP)) }] };
+    const empty = { purchases: 0, spentOf: () => 0n };
+    expect(handoverBudgetCheck(limits as never, empty as never, { legs })).toBeUndefined();
+    limits.buckets[1]!.maxPerPurchase = String(10000n + BigInt(CAP) - 1n);
+    expect(handoverBudgetCheck(limits as never, empty as never, { legs })).toBe("per_purchase_limit");
   });
 
   test("fee leg: 未払いでは数えない。settle の前に 3 区分を予約し、行に残る。後ろの 2 つは同じバケットに合算", async () => {

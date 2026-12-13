@@ -32,7 +32,7 @@ import {
 import type { DestinationOffer, FeeEstimate, MppTempoCapability } from "../../ports/outbound.js";
 import { checkRawPreparedTransfer } from "./handover-tempo-check.js";
 import { createPreparedTempoSigner } from "./handover-tempo-signer.js";
-import { baseFeeOf, chainIdOf, estimateTempoTransferFee, FeeEstimateError, feePerGasOf, MPP_DYNAMIC_DEFAULTS, TempoSigningRefusedError } from "./mpp-dynamic.js";
+import { baseFeeOf, chainIdOf, estimateTempoTransferFee, feeBoundOf, FeeEstimateError, feePerGasOf, MPP_DYNAMIC_DEFAULTS, TempoSigningRefusedError } from "./mpp-dynamic.js";
 import { attributionMemoOf, expectedTransferDataOf } from "./private-mpp.js";
 import { allowlistedRpcRequestOf, guardedTempoRpcOf, readTempoCandidates, type TempoCandidate } from "./tempo-shared.js";
 
@@ -65,11 +65,6 @@ function deepFreeze<T>(value: T): T {
     for (const key of Reflect.ownKeys(value)) deepFreeze((value as Record<PropertyKey, unknown>)[key]);
   }
   return value;
-}
-
-/** `ceil(gas × maxFeePerGas / 10^12)`（`feeAsset` の base units）。 */
-function feeOf(gas: bigint, maxFeePerGas: bigint): bigint {
-  return (gas * maxFeePerGas + 10n ** 12n - 1n) / 10n ** 12n;
 }
 
 /** SDK の client と同じ `source`（`Proof.proofSource`。`mppx` は公開の入口から出していないので、同じ式を持つ。単体テストが SDK の値と一致を確かめる）。 */
@@ -242,7 +237,7 @@ export function createHandoverTempoRail(capability: MppTempoCapability, options:
       const gas = BigInt(estimated.gas) + HANDOVER_TEMPO_LIMITS.gasCushion;
       const maxFeePerGas = BigInt(estimated.maxFeePerGas);
       if (gas > HANDOVER_TEMPO_LIMITS.maxGas || maxFeePerGas >= HANDOVER_TEMPO_LIMITS.maxFeePerGasExclusive) throw new FeeEstimateError("fee_estimate_unavailable");
-      return { gas: gas.toString(), maxFeePerGas: estimated.maxFeePerGas, bound: feeOf(gas, maxFeePerGas).toString(), viaFillTransaction: estimated.viaFillTransaction };
+      return { gas: gas.toString(), maxFeePerGas: estimated.maxFeePerGas, bound: feeBoundOf(gas, maxFeePerGas).toString(), viaFillTransaction: estimated.viaFillTransaction };
     },
 
     sizeBound(profileId, offer, challenge): number | undefined {
@@ -309,7 +304,7 @@ export function createHandoverTempoRail(capability: MppTempoCapability, options:
       const affordable = (cap * 10n ** 12n) / gas;
       const wanted = feePerGasOf(baseFee);
       const maxFeePerGas = wanted < affordable ? wanted : affordable;
-      if (maxFeePerGas < baseFee || maxFeePerGas >= HANDOVER_TEMPO_LIMITS.maxFeePerGasExclusive || feeOf(gas, maxFeePerGas) > cap) return no("fee_over_cap");
+      if (maxFeePerGas < baseFee || maxFeePerGas >= HANDOVER_TEMPO_LIMITS.maxFeePerGasExclusive || feeBoundOf(gas, maxFeePerGas) > cap) return no("fee_over_cap");
 
       // 4. validBefore = min((a) 今 + 寿命, (b) challenge の期限, (c) ブロックの時刻 + 300 − 余白)。
       const validBefore = Math.min(

@@ -98,7 +98,10 @@ describe("受け入れ", () => {
     expect(parsed(withMpp([usdcMpp()], { tempo: { credentialLifetimeSeconds: 180, validityMarginSeconds: 120, minCredentialLifetimeMs: 120_000 } })).tempo?.validityMarginSeconds).toBe(120);
     expect((parsed(withMpp([usdcMpp({ destination: mppDestination({ feeMargin: 15_000 }) })])).profiles[0] as HandoverMppProfile).destination.feeMargin).toBe(15_000);
     // feeAsset の大文字小文字は問わない。
-    expect(parsed(withMpp([usdcMpp({ destination: mppDestination({ feeAsset: PATHUSD.toUpperCase().replace("0X", "0x") }) })])).profiles).toHaveLength(1);
+    const upper = parsed(withMpp([usdcMpp({ destination: mppDestination({ feeAsset: PATHUSD.toUpperCase().replace("0X", "0x") }) })])).profiles;
+    expect(upper).toHaveLength(1);
+    // 読んだ後のプロファイルは、`asset` の綴りで持つ（予算の区分の鍵が食い違わない）。
+    expect((upper[0]!.destination as { asset: string; feeAsset: string }).feeAsset).toBe(PATHUSD);
   });
   test("x402 と MPP のプロファイルは、同じ pay でも entry が違えば並べられる（入口で引き分ける）", () => {
     const config = parsed(withMpp([usdcX402(), usdcMpp()]));
@@ -273,10 +276,12 @@ describe("指紋（handoverAuthoritativeTermsOf）", () => {
     expect(changed[0]).toBe(baseline[0]);
     expect(changed[0]).toBe(X402_USDC_BASELINE);
   });
+  test("fingerprint: `destination.feeAsset` の綴り（大文字小文字）は指紋を変えない（読んだ後は `asset` の綴りで持つ）", () => {
+    expect(fingerprintsOf(pair({ destination: mppDestination({ feeAsset: PATHUSD.replace("0x20c", "0x20C") }) }))).toEqual(baseline);
+  });
   test.each<[string, Doc]>([
     ["entry", { entry: "usdc-tempo" }],
     ["destination.asset（feeAsset も）", { destination: mppDestination({ asset: "0x20c0000000000000000000000000000000000001", feeAsset: "0x20c0000000000000000000000000000000000001" }) }],
-    ["destination.feeAsset の綴り（大文字小文字）", { destination: mppDestination({ feeAsset: PATHUSD.replace("0x20c", "0x20C") }) }],
     ["destination.maxFee", { destination: mppDestination({ maxFee: "5001" }) }],
     ["destination.feeMargin", { destination: mppDestination({ feeMargin: 20_001 }) }],
     ["maxUpstreamAmount", { maxUpstreamAmount: "10001" }],

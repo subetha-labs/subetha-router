@@ -314,7 +314,7 @@ interface CheckedTransfer {
 }
 
 /** 手数料の上限（`feeAsset` の base units、6 桁）: ceil(gas × maxFeePerGas / 10^12)。設計 §3.3 の T0-b。 */
-function feeBoundOf(gas: bigint, maxFeePerGas: bigint): bigint {
+export function feeBoundOf(gas: bigint, maxFeePerGas: bigint): bigint {
   return (gas * maxFeePerGas + 10n ** 12n - 1n) / 10n ** 12n;
 }
 

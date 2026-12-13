@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
 import { HANDOVER_DISCLOSURES, HANDOVER_MPP_DISCLOSURES, HANDOVER_USDC_DISCLOSURE, createHandoverCore, handoverDisclosuresOf, handoverOrderDigestOf } from "../../src/core/handover.js";
 import { handleHandoverEntry } from "../../src/http/handover-entry.js";
+import { HANDOVER_TEMPO_ABSENT_FIELDS, type HandoverTempoAuthorizationRecord } from "../../src/ports/handover-outbound.js";
 import { readFileSync } from "node:fs";
 
 import { BASE_URL, ORDER_A, ORDER_B, URL_A, URL_B, USDC_PROFILE, ZUSDC_PROFILE, makeWorkDir, openHarness, presentedFor, removeWorkDir } from "./handover-core-helpers.js";
@@ -52,6 +53,35 @@ async function placeIssued(h: MppHarness, paymentId: string, n: number, order: s
   await h.store.append(paymentId, "source_pending", {});
   await h.store.append(paymentId, "source_settled", { txRef: `0xtx-${String(n)}`, eventId: `0xnonce-${String(n)}` });
   expect(await h.store.reserveHandoverIssuance(paymentId, digest, `x402|eip155:84532|0xtx-${String(n)}|0xnonce-${String(n)}`)).toBe("reserved");
+  // 署名の前の記録（発行の行の前提）。形どおりの値。
+  const pathUsd = "0x20c0000000000000000000000000000000000000";
+  const recipient = `0x${"9".repeat(40)}`;
+  const memo = `0x${"e".repeat(64)}`;
+  const authorization = {
+    rv: 1,
+    network: "eip155:42431",
+    chainId: 42431,
+    from: `0x${"5".repeat(40)}`,
+    to: pathUsd,
+    data: `0x95777d59${"0".repeat(24)}${recipient.slice(2)}${(10000).toString(16).padStart(64, "0")}${memo.slice(2)}`,
+    value: "0",
+    feeToken: pathUsd,
+    gas: "59290",
+    maxFeePerGas: "48000000001",
+    maxPriorityFeePerGas: "1",
+    nonce: "0",
+    nonceKey: `0x${"f".repeat(64)}`,
+    validBefore: 1_800_000_240,
+    absent: [...HANDOVER_TEMPO_ABSENT_FIELDS],
+    unsigned: `0x76${"ab".repeat(200)}`,
+    signPayload: `0x${"c".repeat(64)}`,
+    challengeId: "challenge-1",
+    challengeExpiresAtMs: 1_800_000_300_000,
+    recipient,
+    amount: "10000",
+    memo,
+  } as HandoverTempoAuthorizationRecord;
+  expect(await h.store.recordHandoverTempoAuthorization(paymentId, authorization)).toBe("recorded");
   const expiresAtMs = h.clock.now() + 200_000;
   expect(h.vault.reserve(paymentId, 6144)).toBe(true);
   const put = h.vault.put(paymentId, { headerName: "Authorization", headerValue: HEADER_VALUE, expiresAtMs });

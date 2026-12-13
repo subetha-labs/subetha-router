@@ -980,6 +980,14 @@ export function handoverTempoCapabilityOf(capability: MppTempoCapability | undef
 }
 
 /**
+ * 上流が MPP の受け渡しの rail に渡す運用者の集合: 設定の運用者アドレスに、**この口の全てのプロファイル**の専用の受取先を足す。
+ * rail は自分のプロファイルの受取先しか知らない（zUSDC のプロファイルには受取先が無い）ので、別のプロファイルの受取先に払う challenge が通らないようにここで足す。純粋関数。
+ */
+export function handoverTempoOperatorAddressesOf(profiles: readonly HandoverProfile[], operatorAddresses: readonly string[]): readonly string[] {
+  return [...new Set([...operatorAddresses, ...profiles.flatMap((profile) => (profile.source.payTo === undefined ? [] : [profile.source.payTo]))])];
+}
+
+/**
  * 上流が MPP の受け渡しの、起動時の確認（client を読むので非同期）: 能力の client が、プロファイルの chain の viem の素の `http` transport であること
  * （rail は RPC を守られた transport の上で組み直す）、その RPC のホストが拒否ホストに入っていること（上流の宛先にできない。`dependencyUrls` で申告する）。
  */
@@ -1058,7 +1066,7 @@ export function composeHandover(config: RuntimeConfig, deps: HandoverComposeDeps
       tempo: handover.tempo,
       transport,
       denyHosts: deps.denyHosts,
-      operatorAddresses: deps.operatorAddresses,
+      operatorAddresses: handoverTempoOperatorAddressesOf(handover.profiles, deps.operatorAddresses),
     });
     tempoSigner = { network: mppProfiles[0]!.destination.network, address: capability.account.address };
     verify = () => assertHandoverTempoClient(capability, mppProfiles, deps.denyHosts);

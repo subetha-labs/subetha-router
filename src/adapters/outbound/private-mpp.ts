@@ -14,7 +14,7 @@
 import { Challenge, Constants, Credential, Receipt } from "mppx";
 import { Mppx, tempo } from "mppx/client";
 import { TxEnvelopeTempo } from "ox/tempo";
-import { createClient as createViemClient, custom, encodeFunctionData, keccak256, toBytes, type Client, type Hex } from "viem";
+import { createClient as createViemClient, custom, encodeFunctionData, keccak256, stringToBytes, toBytes, type Client, type Hex } from "viem";
 import { Abis } from "viem/tempo";
 
 import type { DynamicProfile } from "../../config.js";
@@ -73,11 +73,13 @@ export interface PrivateMppOptions {
  */
 export function attributionMemoOf(challengeId: string, serverId: string): Hex {
   const out = new Uint8Array(32);
-  const tag = toBytes(keccak256(toBytes("mpp"))).slice(0, 4);
+  // SDK は文字列を常に UTF-8 として hash する（`Bytes.fromString`）。viem の `toBytes` は `0x…` の形の文字列を hex として読むので使わない
+  // （`0x4142` と `AB` が同じ memo になり、上流の検査と食い違う）。
+  const tag = toBytes(keccak256(stringToBytes("mpp"))).slice(0, 4);
   out.set(tag, 0);
   out[4] = 0x01;
-  out.set(toBytes(keccak256(toBytes(serverId))).slice(0, 10), 5);
-  out.set(toBytes(keccak256(toBytes(challengeId))).slice(0, 7), 25);
+  out.set(toBytes(keccak256(stringToBytes(serverId))).slice(0, 10), 5);
+  out.set(toBytes(keccak256(stringToBytes(challengeId))).slice(0, 7), 25);
   return `0x${Buffer.from(out).toString("hex")}`;
 }
 

@@ -1444,7 +1444,8 @@ function parseHandoverProfile(value: unknown, index: number, routes: Readonly<Re
         network: HANDOVER_TEMPO_NETWORK,
         asset: body.destination.asset,
         decimals: body.destination.decimals,
-        feeAsset,
+        // 手数料の資産は送信資産そのもの（上で、大文字・小文字を区別せずに確かめた）。予算の区分の鍵が食い違わないよう、`asset` の綴りに揃えて持つ。
+        feeAsset: body.destination.asset,
         maxFee,
         feeMargin,
       },

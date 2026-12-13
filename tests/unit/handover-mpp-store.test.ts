@@ -365,10 +365,32 @@ describe("行 handover_tempo_authorization（store）", () => {
     await settled("pay-x", 2, DIGEST_B, false);
     await store.reserveHandoverIssuance("pay-x", DIGEST_B, "inbound-2");
     expect(await store.recordHandoverTempoAuthorization("pay-x", record())).toBe("unavailable");
-    // 発行の後。
-    expect(await store.recordHandoverIssued("pay-1", ISSUED)).toBe("recorded");
-    expect(await store.recordHandoverTempoAuthorization("pay-1", record())).toBe("unavailable");
+    // 署名の前の記録が無い MPP の注文は、発行にできない（1 バイトも書かない）。
+    const before = (await rows()).length;
+    expect(await store.recordHandoverIssued("pay-1", ISSUED)).toBe("unavailable");
+    expect((await rows()).length).toBe(before);
+    expect(store.byPaymentId("pay-1")?.status).toBe("source_settled");
     expect((await rows()).filter((row) => row.event === HANDOVER_TEMPO_AUTHORIZATION_EVENT)).toEqual([]);
+    // 記録 → 発行の後には、記録は書けない。
+    expect(await store.recordHandoverTempoAuthorization("pay-1", record())).toBe("recorded");
+    expect(await store.recordHandoverIssued("pay-1", ISSUED)).toBe("recorded");
+    expect(await store.recordHandoverTempoAuthorization("pay-1", record({ challengeId: "challenge-2" }))).toBe("unavailable");
+    expect((await rows()).filter((row) => row.event === HANDOVER_TEMPO_AUTHORIZATION_EVENT)).toHaveLength(1);
+  });
+
+  test("replay: 署名の前の記録の無い発行の行（MPP）は、発行にならない（読めない記録と同じ扱い）", async () => {
+    await settled("pay-1", 1, DIGEST_A);
+    await store.reserveHandoverIssuance("pay-1", DIGEST_A, "inbound-1");
+    await store.append("pay-1", "handover_issued", { ...ISSUED });
+    const now = store.byPaymentId("pay-1");
+    expect(now?.status).not.toBe("credential_issued");
+    expect(now?.handoverInvalid).toBe(true);
+    // journal を開き直しても同じ（行から読み直す）。発行は無く、照合は `unknown` にする。
+    const reopened = await reopen();
+    const replayedIntent = reopened.byPaymentId("pay-1");
+    expect(replayedIntent?.status).toBe("unknown");
+    expect(replayedIntent?.handoverInvalid).toBe(true);
+    expect(replayedIntent?.handover?.issuance).toBeUndefined();
   });
 
   test("journal に書けなければ reject（集合にも記録にも入れない）", async () => {
