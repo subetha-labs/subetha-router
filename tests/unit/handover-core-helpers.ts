@@ -62,6 +62,7 @@ export const BEARER_CANARY = "bearer-canary-eyJ4NDAyVmVyc2lvbiI6Mn0";
 
 export const USDC_PROFILE: HandoverProfile = {
   profileId: USDC_PROFILE_ID,
+  entry: "usdc",
   pay: "usdc",
   sourceRail: "x402",
   source: { network: SRC_NETWORK, asset: USDC, decimals: 6, payTo: HANDOVER_PAY_TO },
@@ -74,6 +75,7 @@ export const USDC_PROFILE: HandoverProfile = {
 
 export const ZUSDC_PROFILE: HandoverProfile = {
   profileId: ZUSDC_PROFILE_ID,
+  entry: "zusdc",
   pay: "zusdc",
   sourceRail: "subetha-exact",
   source: { network: SRC_NETWORK, asset: ZUSDC, decimals: 6 },

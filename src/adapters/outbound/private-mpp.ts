@@ -19,26 +19,20 @@ import { Abis } from "viem/tempo";
 
 import type { DynamicProfile } from "../../config.js";
 import { stableJson } from "../../core/intent.js";
-import { DYNAMIC_RESPONSE_LIMITS } from "../../net/bounded-body.js";
-import { discardBody, type GuardedTransport } from "../../net/guarded-fetch.js";
-import { guardedRpcTransport } from "../../net/guarded-rpc.js";
-import { parseUpstreamUrl } from "../../net/upstream-url.js";
+import type { GuardedTransport } from "../../net/guarded-fetch.js";
 import type { DestinationOffer, FeeEstimate, MppTempoCapability, UpstreamTarget } from "../../ports/outbound.js";
 import type { IssueCredentialArgs, IssueOutcome, PrivateDiscovery, PrivateOutboundRail, ReceiptCheck } from "../../ports/private-outbound.js";
 import {
   baseFeeOf,
-  chainFor,
   chainIdOf,
-  checkDynamicMppChallenge,
   checkRawTempoTransfer,
   createGuardedTempoAccount,
   createMppDynamicPath,
   MPP_DYNAMIC_DEFAULTS,
   payerMatches,
-  plainHttpTransportOf,
   TempoSigningRefusedError,
-  withDeadline,
 } from "./mpp-dynamic.js";
+import { allowlistedRpcRequestOf, guardedTempoRpcOf, readTempoCandidates } from "./tempo-shared.js";
 
 /**
  * pinned の pull 経路（mppx 0.11.0 `tempo/client/Charge.js`: `prepareTransactionRequest → signTransaction`）が呼び得る**読取**の RPC。
@@ -102,23 +96,8 @@ interface Candidate {
  * 例外なく拒否し、予算（`deadlineMs`）を過ぎたら出さない。`send` は SSRF 防御 A の transport に乗った JSON-RPC。
  */
 export function privateReadOnlyRequestOf(send: (method: string, params?: unknown) => Promise<unknown>, policy: { readonly now: () => number; readonly deadlineMs: number }): (raw: unknown) => Promise<unknown> {
-  return async (raw: unknown): Promise<unknown> => {
-    const method: unknown = isRecord(raw) ? raw["method"] : undefined;
-    if (typeof method !== "string" || !PRIVATE_RPC_READ_METHODS.has(method)) {
-      throw new TempoSigningRefusedError("private_rpc_method_refused");
-    }
-    if (policy.now() >= policy.deadlineMs) {
-      throw new TempoSigningRefusedError("destination_rpc_budget_exhausted");
-    }
-    let params: unknown;
-    try {
-      const given: unknown = (raw as Record<string, unknown>)["params"];
-      params = given === undefined ? undefined : (JSON.parse(JSON.stringify(given)) as unknown);
-    } catch {
-      throw new TempoSigningRefusedError("destination_rpc_request_refused");
-    }
-    return send(method, params);
-  };
+  // 本体は共有の guard（`tempo-shared.ts`。挙動は同じ）。
+  return allowlistedRpcRequestOf(send, { allowedMethods: PRIVATE_RPC_READ_METHODS, now: policy.now, deadlineMs: policy.deadlineMs, refusal: "private_rpc_method_refused" });
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -168,32 +147,9 @@ export function createPrivateMppRail(capability: MppTempoCapability, options: Pr
   const estimator = createMppDynamicPath({ ...capability, mode: "push" }, { profiles: Object.fromEntries(profiles), transport, denyHosts, now, ...(options.operatorAddresses === undefined ? {} : { operatorAddresses: options.operatorAddresses }) });
 
   async function readCandidates(profile: DynamicProfile, target: UpstreamTarget, ctx: { routeId: string; operation: string }, via: GuardedTransport = transport): Promise<Candidate[]> {
-    const parsed = parseUpstreamUrl(target.url, { denyHosts });
-    if (!parsed.ok) throw new Error("private mpp probe rejected: url");
-    const method = target.method ?? "GET";
-    const init: RequestInit =
-      method === "POST"
-        ? { method: "POST", headers: { "content-type": "application/json" }, body: target.body ?? "{}", redirect: "error", signal: AbortSignal.timeout(unpaidTimeoutMs) }
-        : { method: "GET", redirect: "error", signal: AbortSignal.timeout(unpaidTimeoutMs) };
-    const response = await via.fetch(target.url, init, ctx);
-    const header = response.headers.get(Constants.Headers.wwwAuthenticate);
-    discardBody(response);
-    if (response.status !== 402) throw new Error("private mpp probe rejected: status");
-    if (header === null || header === "") throw new Error("private mpp probe rejected: no_header");
-    let challenges: readonly Challenge.Challenge[];
-    try {
-      challenges = Challenge.deserializeList(header);
-    } catch {
-      throw new Error("private mpp probe rejected: undecodable");
-    }
-    if (challenges.length > DYNAMIC_RESPONSE_LIMITS.maxOffers) throw new Error("private mpp probe rejected: too_many_offers");
-    const operators = operatorAddressesOf(profile);
-    const candidates: Candidate[] = [];
-    for (const challenge of challenges) {
-      const check = checkDynamicMppChallenge(challenge, profile, operators, target.url, now(), { mode: "pull", method });
-      if (check.ok) candidates.push({ challenge, offer: check.offer });
-    }
-    return candidates;
+    // 本体は共有の探り（`tempo-shared.ts`。挙動は同じ）。
+    const candidates = await readTempoCandidates({ transport: via, denyHosts, unpaidTimeoutMs, now, profile, operatorAddresses: operatorAddressesOf(profile), target, ctx, label: "private mpp probe" });
+    return candidates.map((candidate) => ({ challenge: candidate.challenge, offer: candidate.offer }));
   }
 
   return {
@@ -236,23 +192,13 @@ export function createPrivateMppRail(capability: MppTempoCapability, options: Pr
       let chain: Client["chain"];
       const rpcDeadline = now() + rpcBudgetMs;
       try {
-        const client = await withDeadline(Promise.resolve(capability.getClient({ chainId })), rpcTimeoutMs);
-        const plain = plainHttpTransportOf(client);
-        const resolved = chainFor(client, chainId);
-        if (plain === undefined || resolved === undefined) {
+        // 本体は共有の組み立て（`tempo-shared.ts`。挙動は同じ）。
+        const rpc = await guardedTempoRpcOf({ capability, transport, chainId, rpcTimeoutMs, ctx: { routeId: args.profileId, operation: "private_rpc" } });
+        if (rpc === undefined) {
           return { ok: false, reason: "destination_capability_unsupported", signed: false };
         }
-        chain = resolved;
-        const guarded = createViemClient({
-          chain: resolved,
-          transport: guardedRpcTransport(transport, plain.url, () => ({ routeId: args.profileId, operation: "private_rpc" }), {
-            fetchOptions: plain.fetchOptions,
-            retryCount: 0,
-            timeout: Math.min(plain.timeout ?? rpcTimeoutMs, rpcTimeoutMs),
-          }),
-        });
-        const send = guarded.request.bind(guarded) as (a: { method: string; params?: unknown }, o?: Record<string, unknown>) => Promise<unknown>;
-        request = (method, params) => withDeadline(send(params === undefined ? { method } : { method, params }, { retryCount: 0 }), rpcTimeoutMs + 1_000);
+        chain = rpc.chain;
+        request = rpc.request;
       } catch {
         return { ok: false, reason: "destination_capability_unsupported", signed: false };
       }

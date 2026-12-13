@@ -145,6 +145,7 @@ export type ChallengeRejection =
   | "push_only"
   | "fee_payer"
   | "expired"
+  | "no_expiry"
   | "opaque_undecodable"
   | "scope";
 
@@ -156,9 +157,15 @@ export type ChallengeCheck =
  * challenge の検査（設計 §3.3 (i)、キーは T0-c の 4）。入力は**実 SDK が解析した** challenge。
  * `operatorAddresses` は「運用者自身」（支払い元・受信の受取先）。そこへ払う challenge は候補にしない。
  */
+/** challenge の検査が読むプロファイルの欄だけ（動的プロファイルと、上流が MPP の受け渡しのプロファイルの両方が満たす）。 */
+export interface MppChallengeProfile {
+  readonly destination: { readonly scheme: string; readonly network: string; readonly asset: string };
+  readonly maxUpstreamAmount: string;
+}
+
 export function checkDynamicMppChallenge(
   challenge: unknown,
-  profile: DynamicProfile,
+  profile: MppChallengeProfile,
   operatorAddresses: readonly string[],
   url: string,
   nowMs: number,
@@ -166,7 +173,12 @@ export function checkDynamicMppChallenge(
    * 既定は従来の動的 push（`{mode: "push", method: "GET"}`。挙動不変）。秘匿購入の pull 経路（`docs/zktls-router-design.md` §6.2）は
    * `{mode: "pull", method}`: `supportedModes` が無いか `pull` を含むものだけを候補にし、`feePayer: true` は候補外、scope は `${method} ${url}`。
    */
-  options: { readonly mode?: "push" | "pull"; readonly method?: "GET" | "POST" } = {},
+  options: {
+    readonly mode?: "push" | "pull";
+    readonly method?: "GET" | "POST";
+    /** 真なら、期限（`expires`）の無い challenge を候補にしない（`no_expiry`）。既定は今のまま（無ければ不問）。受け渡しの口（`docs/handover-mpp-upstream-design.md` §4.1）。 */
+    readonly requireExpiry?: boolean;
+  } = {},
 ): ChallengeCheck {
   const mode = options.mode ?? "push";
   const httpMethod = options.method ?? "GET";
@@ -223,6 +235,8 @@ export function checkDynamicMppChallenge(
   if (expires !== undefined) {
     expiresAt = typeof expires === "string" ? Date.parse(expires) : Number.NaN;
     if (!Number.isFinite(expiresAt) || expiresAt <= nowMs) return no("expired");
+  } else if (options.requireExpiry === true) {
+    return no("no_expiry");
   }
   // scope: 「あれば照合・無ければ不問」。`opaque` は中身を変えずに保つ。
   let meta: Record<string, unknown> | null = null;
@@ -714,6 +728,130 @@ export function payerMatches(payer: unknown, chainId: number, address: string): 
   return claimed === account || claimed === `eip155:${chainId}:${account}` || claimed === `did:pkh:eip155:${chainId}:${account}`;
 }
 
+/** `estimateTempoTransferFee` の引数。`createMppDynamicPath` の `estimateFee` は既定（一覧なし・見積り用の memo）で呼ぶ。 */
+export interface TempoFeeEstimateArgs {
+  readonly capability: Pick<MppTempoCapability, "account" | "getClient">;
+  readonly transport: GuardedTransport;
+  readonly chainId: number;
+  /** 送金する token（TIP-20 の contract）。 */
+  readonly asset: Hex;
+  readonly feeToken: Hex;
+  /** token への calldata（`transferWithMemo`）。受け渡しの口は challenge から決まる実際の memo のものを渡す（`docs/handover-mpp-upstream-design.md` §4.3）。 */
+  readonly data: Hex;
+  readonly routeId: string;
+  readonly estimateRpcTimeoutMs: number;
+  readonly estimateRpcBudgetMs: number;
+  readonly now: () => number;
+  /** あれば、この一覧に無い RPC のメソッドを接続の前に拒否する。無ければ今と同じ（署名・送金系だけを拒否）。 */
+  readonly allowedMethods?: ReadonlySet<string>;
+}
+
+/**
+ * Tempo の token 送金の手数料の見積り（読取だけ。署名も送金もしない）。`createMppDynamicPath` の `estimateFee` の本体を切り出したもの
+ * （挙動は同じ。`docs/handover-mpp-upstream-tasks.md` M-T2）。
+ */
+export async function estimateTempoTransferFee(args: TempoFeeEstimateArgs): Promise<FeeEstimate> {
+  const { capability, transport, chainId, feeToken, estimateRpcTimeoutMs, estimateRpcBudgetMs, now } = args;
+  const allowed = args.allowedMethods;
+  const deadline = Date.now() + estimateRpcBudgetMs;
+  /** 要求ごとの期限 = min(1 回の上限, 残りの予算)。尽きていれば 0 以下（transport は出さずに失敗する）。 */
+  const remaining = (): number => Math.min(estimateRpcTimeoutMs, deadline - Date.now());
+
+  let readOnly: Client;
+  let readOnlyRequest: ((args: unknown) => Promise<unknown>) | undefined;
+  // fill が成功したときだけ真（block の読取など、他の読取では変えない。設計 §8.2）。
+  let viaFillTransaction = false;
+  try {
+    // 能力が client を返すのを待つのも予算の中。
+    const client = await withDeadline(Promise.resolve(capability.getClient({ chainId })), Math.max(1, remaining()));
+    const plain = plainHttpTransportOf(client);
+    const chain = chainFor(client, chainId);
+    if (plain === undefined || chain === undefined) {
+      throw new FeeEstimateError("fee_estimate_capability_unsupported");
+    }
+    const guarded = createViemClient({
+      chain,
+      transport: guardedRpcTransport(transport, plain.url, () => ({ routeId: args.routeId, operation: "estimate_rpc" }), {
+        fetchOptions: plain.fetchOptions,
+        retryCount: 0,
+        timeout: remaining,
+      }),
+    });
+    const guardedSend = guarded.request.bind(guarded) as RpcRequest;
+    /**
+     * 読取だけの guard: 署名・送金系のメソッドは**例外なく**拒否する（支払いの guard が検査済みの raw に限って許す例外はここには無い）。
+     * method は原始値として 1 度だけ読み、params は JSON の写しだけを送る。期限後は出さない。
+     */
+    readOnlyRequest = async (args: unknown): Promise<unknown> => {
+      const method: unknown = isRecord(args) ? args["method"] : undefined;
+      // 一覧（`allowedMethods`）があれば、それに無いメソッドも接続の前に拒否する（無ければ今と同じ: 署名・送金系だけを拒否）。
+      if (typeof method !== "string" || isSendOrSignMethod(method) || (allowed !== undefined && !allowed.has(method))) {
+        throw new TempoSigningRefusedError("destination_estimate_method_refused");
+      }
+      const budget = remaining();
+      if (budget <= 0) {
+        throw new RpcBudgetExhaustedError();
+      }
+      let params: unknown;
+      try {
+        const raw: unknown = (args as Record<string, unknown>)["params"];
+        params = raw === undefined ? undefined : (JSON.parse(JSON.stringify(raw)) as unknown);
+      } catch {
+        throw new TempoSigningRefusedError("destination_rpc_request_refused");
+      }
+      const result = await withDeadline(guardedSend(params === undefined ? { method } : { method, params }, { retryCount: 0 }), budget + 1_000);
+      if (method === "eth_fillTransaction") viaFillTransaction = true;
+      return result;
+    };
+    readOnly = createViemClient({
+      chain: { ...chain, feeToken } as never,
+      transport: custom({ request: readOnlyRequest as never }, { retryCount: 0 }),
+    });
+  } catch (error) {
+    throw error instanceof FeeEstimateError ? error : new FeeEstimateError("fee_estimate_capability_unsupported");
+  }
+
+  // 署名しない facade（`address`・`type` だけ。`signTransaction` を持たない）。
+  const facade = { address: capability.account.address as Hex, type: "local" as const };
+  const data = args.data;
+  let prepared: { gas?: unknown; maxFeePerGas?: unknown; maxPriorityFeePerGas?: unknown };
+  let maxFeePerGas: bigint;
+  try {
+    // 単価は Router が決める（設計 §8.2）: 最新ブロックの baseFee から。ノードの提案（priority）は使わない。
+    const baseFee = baseFeeOf(await readOnlyRequest!({ method: "eth_getBlockByNumber", params: ["latest", false] }));
+    maxFeePerGas = feePerGasOf(baseFee);
+    // SDK の push 経路（`sendTransactionSync`）が渡すのと同じ欄＋Router の単価（viem は渡された手数料を優先し、fill・fallback で上書きしない）。
+    prepared = (await withDeadline(
+      prepareTransactionRequest(readOnly as never, {
+        account: facade as never,
+        calls: [{ to: args.asset, data, value: 0n }],
+        feeToken,
+        nonceKey: "expiring",
+        validBefore: Math.floor(now() / 1000) + SDK_VALIDITY_SECONDS,
+        maxFeePerGas,
+        maxPriorityFeePerGas: ROUTER_PRIORITY_FEE_PER_GAS,
+      } as never),
+      // 全体の期限は予算そのもの（余裕を足さない）。transport の abort とは別に、準備の経路が止まっても予算で打ち切る。
+      Math.max(1, deadline - Date.now()),
+    )) as { gas?: unknown; maxFeePerGas?: unknown; maxPriorityFeePerGas?: unknown };
+  } catch {
+    throw new FeeEstimateError("fee_estimate_unavailable");
+  }
+  const gas = prepared.gas;
+  if (typeof gas !== "bigint" || gas <= 0n) {
+    throw new FeeEstimateError("fee_estimate_unavailable");
+  }
+  // 返ってきた手数料の欄が Router の値のままであること（fill は truthy の値だけを置き換える）。
+  if (prepared.maxFeePerGas !== maxFeePerGas || prepared.maxPriorityFeePerGas !== ROUTER_PRIORITY_FEE_PER_GAS) {
+    throw new FeeEstimateError("fee_estimate_unavailable");
+  }
+  const bound = feeBoundOf(gas, maxFeePerGas);
+  if (bound.toString().length > 30) {
+    throw new FeeEstimateError("fee_estimate_unavailable");
+  }
+  return { gas: gas.toString(), maxFeePerGas: maxFeePerGas.toString(), bound: bound.toString(), viaFillTransaction };
+}
+
 /** 期限の既定（各 option を渡さないとき）。drain の上限の試験（タスク R-0）が読む。 */
 export const MPP_DYNAMIC_DEFAULTS = Object.freeze({ unpaidTimeoutMs: 5_000, paidTimeoutMs: 30_000, rpcTimeoutMs: 5_000, rpcBudgetMs: 20_000, estimateRpcTimeoutMs: 3_000, estimateRpcBudgetMs: 6_000 });
 
@@ -815,103 +953,18 @@ export function createMppDynamicPath(capability: MppTempoCapability, options: Mp
       if (!AMOUNT_PATTERN.test(offer.amount) || !ADDRESS_PATTERN.test(offer.payTo) || !sameAddress(offer.asset, profile.destination.asset)) {
         throw new FeeEstimateError("fee_estimate_offer_invalid");
       }
-      const feeToken = profile.destination.feeAsset as Hex;
-      const deadline = Date.now() + estimateRpcBudgetMs;
-      /** 要求ごとの期限 = min(1 回の上限, 残りの予算)。尽きていれば 0 以下（transport は出さずに失敗する）。 */
-      const remaining = (): number => Math.min(estimateRpcTimeoutMs, deadline - Date.now());
-
-      let readOnly: Client;
-      let readOnlyRequest: ((args: unknown) => Promise<unknown>) | undefined;
-      // fill が成功したときだけ真（block の読取など、他の読取では変えない。設計 §8.2）。
-      let viaFillTransaction = false;
-      try {
-        // 能力が client を返すのを待つのも予算の中。
-        const client = await withDeadline(Promise.resolve(capability.getClient({ chainId })), Math.max(1, remaining()));
-        const plain = plainHttpTransportOf(client);
-        const chain = chainFor(client, chainId);
-        if (plain === undefined || chain === undefined) {
-          throw new FeeEstimateError("fee_estimate_capability_unsupported");
-        }
-        const guarded = createViemClient({
-          chain,
-          transport: guardedRpcTransport(transport, plain.url, () => ({ routeId: profileId, operation: "estimate_rpc" }), {
-            fetchOptions: plain.fetchOptions,
-            retryCount: 0,
-            timeout: remaining,
-          }),
-        });
-        const guardedSend = guarded.request.bind(guarded) as RpcRequest;
-        /**
-         * 読取だけの guard: 署名・送金系のメソッドは**例外なく**拒否する（支払いの guard が検査済みの raw に限って許す例外はここには無い）。
-         * method は原始値として 1 度だけ読み、params は JSON の写しだけを送る。期限後は出さない。
-         */
-        readOnlyRequest = async (args: unknown): Promise<unknown> => {
-          const method: unknown = isRecord(args) ? args["method"] : undefined;
-          if (typeof method !== "string" || isSendOrSignMethod(method)) {
-            throw new TempoSigningRefusedError("destination_estimate_method_refused");
-          }
-          const budget = remaining();
-          if (budget <= 0) {
-            throw new RpcBudgetExhaustedError();
-          }
-          let params: unknown;
-          try {
-            const raw: unknown = (args as Record<string, unknown>)["params"];
-            params = raw === undefined ? undefined : (JSON.parse(JSON.stringify(raw)) as unknown);
-          } catch {
-            throw new TempoSigningRefusedError("destination_rpc_request_refused");
-          }
-          const result = await withDeadline(guardedSend(params === undefined ? { method } : { method, params }, { retryCount: 0 }), budget + 1_000);
-          if (method === "eth_fillTransaction") viaFillTransaction = true;
-          return result;
-        };
-        readOnly = createViemClient({
-          chain: { ...chain, feeToken } as never,
-          transport: custom({ request: readOnlyRequest as never }, { retryCount: 0 }),
-        });
-      } catch (error) {
-        throw error instanceof FeeEstimateError ? error : new FeeEstimateError("fee_estimate_capability_unsupported");
-      }
-
-      // 署名しない facade（`address`・`type` だけ。`signTransaction` を持たない）。
-      const facade = { address: capability.account.address as Hex, type: "local" as const };
-      const data = encodeFunctionData({ abi: Abis.tip20, functionName: "transferWithMemo", args: [offer.payTo as Hex, BigInt(offer.amount), ESTIMATE_MEMO] });
-      let prepared: { gas?: unknown; maxFeePerGas?: unknown; maxPriorityFeePerGas?: unknown };
-      let maxFeePerGas: bigint;
-      try {
-        // 単価は Router が決める（設計 §8.2）: 最新ブロックの baseFee から。ノードの提案（priority）は使わない。
-        const baseFee = baseFeeOf(await readOnlyRequest!({ method: "eth_getBlockByNumber", params: ["latest", false] }));
-        maxFeePerGas = feePerGasOf(baseFee);
-        // SDK の push 経路（`sendTransactionSync`）が渡すのと同じ欄＋Router の単価（viem は渡された手数料を優先し、fill・fallback で上書きしない）。
-        prepared = (await withDeadline(
-          prepareTransactionRequest(readOnly as never, {
-            account: facade as never,
-            calls: [{ to: profile.destination.asset as Hex, data, value: 0n }],
-            feeToken,
-            nonceKey: "expiring",
-            validBefore: Math.floor(now() / 1000) + SDK_VALIDITY_SECONDS,
-            maxFeePerGas,
-            maxPriorityFeePerGas: ROUTER_PRIORITY_FEE_PER_GAS,
-          } as never),
-          // 全体の期限は予算そのもの（余裕を足さない）。transport の abort とは別に、準備の経路が止まっても予算で打ち切る。
-          Math.max(1, deadline - Date.now()),
-        )) as { gas?: unknown; maxFeePerGas?: unknown; maxPriorityFeePerGas?: unknown };
-      } catch {
-        throw new FeeEstimateError("fee_estimate_unavailable");
-      }
-      const gas = prepared.gas;
-      if (typeof gas !== "bigint" || gas <= 0n) {
-        throw new FeeEstimateError("fee_estimate_unavailable");
-      }
-      // 返ってきた手数料の欄が Router の値のままであること（fill は truthy の値だけを置き換える）。
-      if (prepared.maxFeePerGas !== maxFeePerGas || prepared.maxPriorityFeePerGas !== ROUTER_PRIORITY_FEE_PER_GAS) {
-        throw new FeeEstimateError("fee_estimate_unavailable");
-      }
-      const bound = feeBoundOf(gas, maxFeePerGas);
-      if (bound.toString().length > 30) {
-        throw new FeeEstimateError("fee_estimate_unavailable");
-      }
-      return { gas: gas.toString(), maxFeePerGas: maxFeePerGas.toString(), bound: bound.toString(), viaFillTransaction };
+      return estimateTempoTransferFee({
+        capability,
+        transport,
+        chainId,
+        asset: profile.destination.asset as Hex,
+        feeToken: profile.destination.feeAsset as Hex,
+        data: encodeFunctionData({ abi: Abis.tip20, functionName: "transferWithMemo", args: [offer.payTo as Hex, BigInt(offer.amount), ESTIMATE_MEMO] }),
+        routeId: profileId,
+        estimateRpcTimeoutMs,
+        estimateRpcBudgetMs,
+        now,
+      });
     },
 
     async pay(request): Promise<PayResult> {

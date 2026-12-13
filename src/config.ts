@@ -372,12 +372,17 @@ export function privateAuthoritativeTermsOf(config: PrivateConfig, profileId: st
 /**
  * 上流用の支払いの署名を返す購入（credential handover）のプロファイル（`docs/credential-handover-design.md` §2、要件 FR-H3）。
  * 動的プロファイルと同じ形の検査を通すが、**型も名前空間の置き場も別**（`dynamic.profiles` には入らない。`DynamicProfile.sourceRail` は変えない）。
- * 送信は x402 の EVM だけ（`rail`・`par` は固定値）。
+ * 送信は x402 の EVM（`rail: "x402"`）か、MPP の Tempo Moderato（`rail: "mpp"`。`docs/handover-mpp-upstream-design.md` §2）。`par` は固定値。
  */
-export interface HandoverProfile {
+interface HandoverProfileBase {
   /** 設定の `id`。`routeId`・動的プロファイルと同じ文字種・同じ名前空間（重複したら起動しない）。 */
   readonly profileId: string;
-  /** 買い手が払う資産。同じ値のプロファイルは 1 つまで。 */
+  /**
+   * 入口の名前（`docs/handover-mpp-upstream-design.md` §1b・§2）。プロファイルの間で一意。設定で省けば `pay` と同じ（`rail: "mpp"` では必須）。
+   * x402 のプロファイルの指紋には入れない（今の注文の指紋を変えない）。
+   */
+  readonly entry: string;
+  /** 買い手が払う資産。同じ `pay`・受信 rail・上流の方式のプロファイルは 1 つまで。 */
   readonly pay: "usdc" | "zusdc";
   /** 受信レール。`usdc` は `x402`、`zusdc` は `subetha-exact`。 */
   readonly sourceRail: "x402" | "subetha-exact";
@@ -388,6 +393,16 @@ export interface HandoverProfile {
     readonly decimals: number;
     readonly payTo?: string;
   };
+  /** 受信資産と送信資産は 1:1（換算は無い。桁も同じ）。 */
+  readonly par: true;
+  /** 上流額の上限（送信資産の base units）。 */
+  readonly maxUpstreamAmount: string;
+  /** 手数料規則（受信資産の base units）。`max(min, flat + ceil(額 × bps / 10000))`。 */
+  readonly fee: { readonly flat: string; readonly bps: number; readonly min: string };
+}
+
+/** 上流が x402（EVM の `exact`）のプロファイル（今の形 + `entry`）。 */
+export interface HandoverX402Profile extends HandoverProfileBase {
   readonly rail: "x402";
   readonly destination: {
     readonly scheme: string;
@@ -397,13 +412,57 @@ export interface HandoverProfile {
     /** EIP-712 domain の権威（上流の offer ではなくここ）。 */
     readonly tokenDomain: { readonly name: string; readonly version: string };
   };
-  /** 受信資産と送信資産は 1:1（換算は無い。桁も同じ）。 */
-  readonly par: true;
-  /** 上流額の上限（送信資産の base units）。 */
-  readonly maxUpstreamAmount: string;
-  /** 手数料規則（受信資産の base units）。`max(min, flat + ceil(額 × bps / 10000))`。 */
-  readonly fee: { readonly flat: string; readonly bps: number; readonly min: string };
 }
+
+/** この口の MPP の上流の network（Tempo Moderato だけ。mainnet は設定で拒む）。 */
+export const HANDOVER_TEMPO_NETWORK = "eip155:42431";
+/** Tempo mainnet（この口では拒む。メッセージで名指しする）。 */
+export const HANDOVER_TEMPO_MAINNET_NETWORK = "eip155:4217";
+export const HANDOVER_TEMPO_SCHEME = "tempo/charge";
+
+/** 上流が MPP（Tempo Moderato の `tempo/charge`）のプロファイル（`docs/handover-mpp-upstream-design.md` §2）。 */
+export interface HandoverMppProfile extends HandoverProfileBase {
+  readonly rail: "mpp";
+  readonly destination: {
+    readonly scheme: typeof HANDOVER_TEMPO_SCHEME;
+    readonly network: typeof HANDOVER_TEMPO_NETWORK;
+    readonly asset: string;
+    readonly decimals: number;
+    /** `asset` と同じ（大文字小文字は問わない）。 */
+    readonly feeAsset: string;
+    readonly maxFee: string;
+    readonly feeMargin: number;
+  };
+}
+
+export type HandoverProfile = HandoverX402Profile | HandoverMppProfile;
+
+/** `handover.tempo`（`rail: "mpp"` のプロファイルがあるとき必須、無いとき禁止。設計 §2）。 */
+export interface HandoverTempoConfig {
+  readonly credentialLifetimeSeconds: number;
+  readonly minCredentialLifetimeMs: number;
+  readonly blockSkewToleranceSeconds: number;
+  readonly validityMarginSeconds: number;
+  readonly maxCredentialBytes: number;
+}
+
+/** `handover.tempo` の既定と範囲（両端を含む）。`minCredentialLifetimeMs` の上限は `credentialLifetimeSeconds × 1000`。 */
+export const HANDOVER_TEMPO_DEFAULTS: HandoverTempoConfig = Object.freeze({
+  credentialLifetimeSeconds: 240,
+  minCredentialLifetimeMs: 120_000,
+  blockSkewToleranceSeconds: 30,
+  validityMarginSeconds: 15,
+  maxCredentialBytes: 6144,
+});
+export const HANDOVER_TEMPO_RANGES = Object.freeze({
+  credentialLifetimeSeconds: [30, 285],
+  minCredentialLifetimeMs: [10_000, undefined],
+  blockSkewToleranceSeconds: [1, 60],
+  validityMarginSeconds: [5, 120],
+  maxCredentialBytes: [2048, 8192],
+} as const);
+/** `credentialLifetimeSeconds + validityMarginSeconds` の上限（チェーンの上限 = ブロックの時刻から 300 秒）。 */
+export const HANDOVER_TEMPO_MAX_LIFETIME_PLUS_MARGIN_SECONDS = 300;
 
 /** この口の門の上限（設計 §4.3）。動的の門と同じ欄に、未決済の昇格の上限（直近 24 時間。設計 §5.1 の 4）を足す。 */
 export interface HandoverLimits extends DynamicLimits {
@@ -426,6 +485,8 @@ export interface HandoverConfig {
   readonly vaultDir: string;
   readonly maxStoredCredentials: number;
   readonly maxStoredBytes: number;
+  /** MPP（Tempo）の上流の署名の条件。`rail: "mpp"` のプロファイルがあるときだけある。 */
+  readonly tempo?: HandoverTempoConfig;
 }
 
 /** `handover.acceptSeconds` の上限（受信 offer の有効期間の env と同じ 3600）。 */
@@ -434,16 +495,61 @@ export const HANDOVER_ACCEPT_SECONDS_MAX = 3600;
 export const HANDOVER_MAX_STORED_CREDENTIALS_LIMIT = 100_000;
 export const HANDOVER_MAX_STORED_BYTES_LIMIT = 1_073_741_824;
 
-/** プロファイルを引く（`pay` は 1 つまでなので一意）。 */
-export function handoverProfileOf(handover: HandoverConfig, pay: string): HandoverProfile | undefined {
-  return handover.profiles.find((profile) => profile.pay === pay);
+/**
+ * 今の入口（`pay` で引く）のプロファイル: 上流が x402 で、`pay` が一致し、`entry` も `pay` と同じもの（今の設定では今と同じ結果）。
+ * `entry` だけで引くと、`pay: "zusdc", entry: "usdc"` のプロファイルが `/usdc` から zUSDC の注文を作ってしまう（レビュー R-a 1）。
+ * 入口の名前で引くのは `handoverProfileByEntryOf`。
+ */
+export function handoverProfileOf(handover: HandoverConfig, pay: string): HandoverX402Profile | undefined {
+  return handover.profiles.find((profile): profile is HandoverX402Profile => profile.rail === "x402" && profile.pay === pay && profile.entry === pay);
+}
+
+/** 入口の名前（`entry`、一意）でプロファイルを引く。 */
+export function handoverProfileByEntryOf(handover: HandoverConfig, entry: string): HandoverProfile | undefined {
+  return handover.profiles.find((profile) => profile.entry === entry);
 }
 
 /**
  * この口の**支払いの権威**（設計 §2 の指紋、要件 FR-H8）: プロファイルの全体 + 3 つの期限。注文に写し、購入の各段で照合する。
  * 保管の場所と枠・門の上限・予算は支払いの条件ではないので含めない。
+ * x402 のプロファイルは今と 1 バイトも同じ（`entry`・`tempo` を入れない）。MPP のプロファイルは `entry` と `handover.tempo` の全体を足す（設計 §2）。
  */
 export function handoverAuthoritativeTermsOf(profile: HandoverProfile, handover: HandoverConfig): unknown {
+  if (profile.rail === "mpp") {
+    const tempo = handover.tempo;
+    if (tempo === undefined) throw new ConfigError(`handover.tempo is required when a profile has rail "mpp" (${profile.profileId})`);
+    return {
+      handover: true,
+      profileId: profile.profileId,
+      entry: profile.entry,
+      pay: profile.pay,
+      sourceRail: profile.sourceRail,
+      source: { network: profile.source.network, asset: profile.source.asset, decimals: profile.source.decimals, payTo: profile.source.payTo },
+      rail: profile.rail,
+      destination: {
+        scheme: profile.destination.scheme,
+        network: profile.destination.network,
+        asset: profile.destination.asset,
+        decimals: profile.destination.decimals,
+        feeAsset: profile.destination.feeAsset,
+        maxFee: profile.destination.maxFee,
+        feeMargin: profile.destination.feeMargin,
+      },
+      par: profile.par,
+      maxUpstreamAmount: profile.maxUpstreamAmount,
+      fee: { flat: profile.fee.flat, bps: profile.fee.bps, min: profile.fee.min },
+      acceptSeconds: handover.acceptSeconds,
+      issueGraceMs: handover.issueGraceMs,
+      minCredentialLifetimeMs: handover.minCredentialLifetimeMs,
+      tempo: {
+        credentialLifetimeSeconds: tempo.credentialLifetimeSeconds,
+        minCredentialLifetimeMs: tempo.minCredentialLifetimeMs,
+        blockSkewToleranceSeconds: tempo.blockSkewToleranceSeconds,
+        validityMarginSeconds: tempo.validityMarginSeconds,
+        maxCredentialBytes: tempo.maxCredentialBytes,
+      },
+    };
+  }
   return {
     handover: true,
     profileId: profile.profileId,
@@ -1242,9 +1348,20 @@ function parseHandoverProfile(value: unknown, index: number, routes: Readonly<Re
   if (pay === "zusdc" && sourceRail !== SUBETHA_EXACT_RAIL) {
     throw new ConfigError(`${at}.sourceRail must be "subetha-exact" when pay is "zusdc"`);
   }
-  // 送信は x402 の EVM だけ（設計 §2）。`rail` は設定の欄ではないが、書くなら x402。
-  if (value["rail"] !== undefined && value["rail"] !== "x402") {
-    throw new ConfigError(`${at}.rail must be "x402" when present (a handover profile pays x402 on an EVM network)`);
+  // 上流の方式（`docs/handover-mpp-upstream-design.md` §2）: 省くか `"x402"` なら今の検査のまま、`"mpp"` は Tempo Moderato だけ。
+  const rail = value["rail"];
+  if (rail !== undefined && rail !== "x402" && rail !== "mpp") {
+    throw new ConfigError(`${at}.rail must be "x402" or "mpp" when present`);
+  }
+  const rawEntry = value["entry"];
+  let entry: string;
+  if (rawEntry === undefined) {
+    if (rail === "mpp") throw new ConfigError(`${at}.entry is required when rail is "mpp"`);
+    entry = pay;
+  } else if (typeof rawEntry !== "string" || !HANDOVER_ENTRY_PATTERN.test(rawEntry)) {
+    throw new ConfigError(`${at}.entry must match ${HANDOVER_ENTRY_PATTERN.source}`);
+  } else {
+    entry = rawEntry;
   }
   const source = requireRecord(value, "source", at);
   const sourceNetwork = requireString(source, "network", `${at}.source`);
@@ -1260,18 +1377,37 @@ function parseHandoverProfile(value: unknown, index: number, routes: Readonly<Re
   }
   const destination = requireRecord(value, "destination", at);
   const destinationNetwork = requireString(destination, "network", `${at}.destination`);
-  if (networkFamilyOf(destinationNetwork) !== "evm") {
-    throw new ConfigError(`${at}.destination.network must be an EVM network (a handover profile pays x402 on an EVM network)`);
-  }
-  for (const key of ["feeAsset", "maxFee", "feeMargin"] as const) {
-    if (Object.hasOwn(destination, key)) {
-      throw new ConfigError(`${at}.destination.${key} is not allowed (a handover profile pays x402, not mpp)`);
+  if (rail === "mpp") {
+    // 上流が MPP（設計 §2）: Tempo Moderato の `tempo/charge` だけ。mainnet は名指しで拒む（R SR-M4・M-10）。
+    if (destinationNetwork === HANDOVER_TEMPO_MAINNET_NETWORK) {
+      throw new ConfigError(`${at}.destination.network "${HANDOVER_TEMPO_MAINNET_NETWORK}" is Tempo mainnet, which is not allowed (only Tempo Moderato "${HANDOVER_TEMPO_NETWORK}")`);
+    }
+    if (destinationNetwork !== HANDOVER_TEMPO_NETWORK) {
+      throw new ConfigError(`${at}.destination.network must be "${HANDOVER_TEMPO_NETWORK}" (Tempo Moderato) when rail is "mpp"`);
+    }
+    for (const key of ["tokenDomain", "tokenProgram"] as const) {
+      if (Object.hasOwn(destination, key)) {
+        throw new ConfigError(`${at}.destination.${key} is not allowed when rail is "mpp"`);
+      }
+    }
+    if (destination["scheme"] !== HANDOVER_TEMPO_SCHEME) {
+      throw new ConfigError(`${at}.destination.scheme must be "${HANDOVER_TEMPO_SCHEME}" when rail is "mpp"`);
+    }
+  } else {
+    if (networkFamilyOf(destinationNetwork) !== "evm") {
+      throw new ConfigError(`${at}.destination.network must be an EVM network (a handover profile pays x402 on an EVM network)`);
+    }
+    for (const key of ["feeAsset", "maxFee", "feeMargin"] as const) {
+      if (Object.hasOwn(destination, key)) {
+        throw new ConfigError(`${at}.destination.${key} is not allowed (a handover profile pays x402, not mpp)`);
+      }
+    }
+    if (destination["scheme"] !== "exact") {
+      throw new ConfigError(`${at}.destination.scheme must be "exact" (a handover profile pays x402 on an EVM network)`);
     }
   }
-  if (destination["scheme"] !== "exact") {
-    throw new ConfigError(`${at}.destination.scheme must be "exact" (a handover profile pays x402 on an EVM network)`);
-  }
-  const body = parseProfileBody(value, at, "x402", source, sourceNetwork);
+  // `rail: "mpp"` は動的 MPP のプロファイルと同じ関数を通す（`feeAsset`・`maxFee` 必須、`feeMargin` の既定と範囲、`feeAsset = asset`、桁が同じ）。
+  const body = parseProfileBody(value, at, rail === "mpp" ? "mpp" : "x402", source, sourceNetwork);
   // 買い手が払える資産は 2 つだけ（要件 D-6）。表の引数が無くても検査する（受信は EIP-3009 の Base Sepolia だけを実装している）。
   const approved = handoverSourceAssetOf(pay);
   const approvedName = pay === "usdc" ? "USDC" : "zUSDC";
@@ -1287,6 +1423,43 @@ function parseHandoverProfile(value: unknown, index: number, routes: Readonly<Re
   if (body.source.decimals !== approved.decimals) {
     throw new ConfigError(`${at}.source.decimals must be ${String(approved.decimals)} when pay is "${pay}"`);
   }
+  if (rail === "mpp") {
+    const { feeAsset, maxFee, feeMargin } = body.destination;
+    // `parseProfileBody` の mpp の EVM の枝が 3 つとも埋める（無ければその前に ConfigError）。
+    if (feeAsset === undefined || maxFee === undefined || feeMargin === undefined) {
+      throw new ConfigError(`${at}.destination.feeAsset and destination.maxFee are required when rail is "mpp"`);
+    }
+    if (body.source.decimals !== body.destination.decimals) {
+      throw new ConfigError(`${at}: source.decimals must equal destination.decimals (the pair is 1:1 without conversion)`);
+    }
+    const mpp: HandoverMppProfile = {
+      profileId,
+      entry,
+      pay,
+      sourceRail,
+      source: { ...body.source, ...(payTo === undefined ? {} : { payTo }) },
+      rail: "mpp",
+      destination: {
+        scheme: HANDOVER_TEMPO_SCHEME,
+        network: HANDOVER_TEMPO_NETWORK,
+        asset: body.destination.asset,
+        decimals: body.destination.decimals,
+        feeAsset,
+        maxFee,
+        feeMargin,
+      },
+      par: true,
+      maxUpstreamAmount: body.maxUpstreamAmount,
+      fee: body.fee,
+    };
+    // zUSDC: x402 のプロファイルと同じ上限。MPP の手数料は `max(規則の手数料, cap)`（cap ≤ `maxFee`。設計 §4.3）なので、最大の手数料に `maxFee` も入れる。
+    const ruleFee = maxHandoverFeeOf(mpp);
+    const maxFeeOf = BigInt(maxFee) > ruleFee ? BigInt(maxFee) : ruleFee;
+    if (pay === "zusdc" && BigInt(mpp.maxUpstreamAmount) + maxFeeOf > SUBETHA_EXACT_MAX_AMOUNT) {
+      throw new ConfigError(`${at}: maxUpstreamAmount plus the maximum fee must not be above ${SUBETHA_EXACT_MAX_AMOUNT.toString()} when pay is "zusdc"`);
+    }
+    return mpp;
+  }
   const tokenDomain = body.destination.tokenDomain;
   if (tokenDomain === undefined) {
     throw new ConfigError(`${at}.destination.tokenDomain must be an object`);
@@ -1295,8 +1468,9 @@ function parseHandoverProfile(value: unknown, index: number, routes: Readonly<Re
   if (body.source.decimals !== body.destination.decimals) {
     throw new ConfigError(`${at}: source.decimals must equal destination.decimals (the pair is 1:1 without conversion)`);
   }
-  const profile: HandoverProfile = {
+  const profile: HandoverX402Profile = {
     profileId,
+    entry,
     pay,
     sourceRail,
     source: { ...body.source, ...(payTo === undefined ? {} : { payTo }) },
@@ -1332,7 +1506,40 @@ function configuredRecipientsOf(routes: Readonly<Record<string, RouteConfig>>, d
   return recipients;
 }
 
-const HANDOVER_KEYS: readonly string[] = ["profiles", "budget", "limits", "acceptSeconds", "issueGraceMs", "minCredentialLifetimeMs", "vaultDir", "maxStoredCredentials", "maxStoredBytes"];
+const HANDOVER_KEYS: readonly string[] = ["profiles", "budget", "limits", "acceptSeconds", "issueGraceMs", "minCredentialLifetimeMs", "vaultDir", "maxStoredCredentials", "maxStoredBytes", "tempo"];
+
+/** 入口の名前（設計 §2: 小文字の英数字と `-`、32 字まで）。 */
+const HANDOVER_ENTRY_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
+
+/** `handover.tempo`（設計 §2）。欄はどれも safe integer、省けば既定。範囲は両端を含む。 */
+function parseHandoverTempo(raw: unknown): HandoverTempoConfig {
+  const at = "handover.tempo";
+  if (!isRecord(raw)) {
+    throw new ConfigError(`${at} must be an object`);
+  }
+  for (const key of Object.keys(raw)) {
+    if (!Object.hasOwn(HANDOVER_TEMPO_DEFAULTS, key)) {
+      throw new ConfigError(`${at}.${key} is not a known field`);
+    }
+  }
+  const field = (key: keyof HandoverTempoConfig, min: number, max: number): number => {
+    const value = raw[key] === undefined ? HANDOVER_TEMPO_DEFAULTS[key] : raw[key];
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min || value > max) {
+      throw new ConfigError(`${at}.${key} must be an integer in ${String(min)}..${String(max)}`);
+    }
+    return value;
+  };
+  const range = HANDOVER_TEMPO_RANGES;
+  const credentialLifetimeSeconds = field("credentialLifetimeSeconds", ...range.credentialLifetimeSeconds);
+  const minCredentialLifetimeMs = field("minCredentialLifetimeMs", range.minCredentialLifetimeMs[0], credentialLifetimeSeconds * 1000);
+  const blockSkewToleranceSeconds = field("blockSkewToleranceSeconds", ...range.blockSkewToleranceSeconds);
+  const validityMarginSeconds = field("validityMarginSeconds", ...range.validityMarginSeconds);
+  const maxCredentialBytes = field("maxCredentialBytes", ...range.maxCredentialBytes);
+  if (credentialLifetimeSeconds + validityMarginSeconds > HANDOVER_TEMPO_MAX_LIFETIME_PLUS_MARGIN_SECONDS) {
+    throw new ConfigError(`${at}: credentialLifetimeSeconds plus validityMarginSeconds must be at most ${String(HANDOVER_TEMPO_MAX_LIFETIME_PLUS_MARGIN_SECONDS)}`);
+  }
+  return { credentialLifetimeSeconds, minCredentialLifetimeMs, blockSkewToleranceSeconds, validityMarginSeconds, maxCredentialBytes };
+}
 
 function requireBoundedInt(source: Record<string, unknown>, key: string, at: string, max: number, unit = ""): number {
   const value = requirePositiveInt(source, key, at, undefined);
@@ -1366,9 +1573,15 @@ function parseHandover(raw: unknown, routes: Readonly<Record<string, RouteConfig
     if (profiles.findIndex((other) => other.profileId === profile.profileId) !== index) {
       throw new ConfigError(`${at}.profiles[${index}].id repeats another handover profile id`);
     }
-    // `pay` は allowlist の鍵（要件 FR-H3）: 同じ値は 1 つまで。
-    if (profiles.findIndex((other) => other.pay === profile.pay) !== index) {
-      throw new ConfigError(`${at}.profiles[${index}].pay repeats another handover profile (at most one profile per pay)`);
+    // 同じ `pay`・受信 rail・上流の方式のプロファイルは 1 つまで（設計 §2。今の設定では「pay ごとに 1 つ」と同じ結果・同じ文言の頭）。
+    if (profiles.findIndex((other) => other.pay === profile.pay && other.sourceRail === profile.sourceRail && other.rail === profile.rail) !== index) {
+      // x402 のプロファイルの文言は今のまま（レビュー R-a 2）。
+      const rule = profile.rail === "x402" ? "at most one profile per pay" : "at most one profile per pay, sourceRail and rail";
+      throw new ConfigError(`${at}.profiles[${index}].pay repeats another handover profile (${rule})`);
+    }
+    // 入口の名前は一意（設計 §1b・§3）。
+    if (profiles.findIndex((other) => other.entry === profile.entry) !== index) {
+      throw new ConfigError(`${at}.profiles[${index}].entry repeats another handover profile entry`);
     }
     // USDC の受取先はこの口に専用（設計 §2・§5.3）。
     if (profile.source.payTo !== undefined && !isHandoverRecipientDedicated(profile.source.payTo, configuredRecipientsOf(routes, dynamic, profile.source.network, profile.source.asset))) {
@@ -1386,6 +1599,15 @@ function parseHandover(raw: unknown, routes: Readonly<Record<string, RouteConfig
   if (typeof vaultDir !== "string" || vaultDir === "") {
     throw new ConfigError(`${at}.vaultDir must be a non-empty string`);
   }
+  // `tempo` は MPP の上流のプロファイルがあるとき必須、無いとき禁止（設計 §2）。
+  const hasMpp = profiles.some((profile) => profile.rail === "mpp");
+  if (hasMpp && raw["tempo"] === undefined) {
+    throw new ConfigError(`${at}.tempo is required when a profile has rail "mpp"`);
+  }
+  if (!hasMpp && raw["tempo"] !== undefined) {
+    throw new ConfigError(`${at}.tempo is not allowed when no profile has rail "mpp"`);
+  }
+  const tempo = hasMpp ? parseHandoverTempo(raw["tempo"]) : undefined;
   return {
     profiles,
     budget,
@@ -1397,6 +1619,8 @@ function parseHandover(raw: unknown, routes: Readonly<Record<string, RouteConfig
     vaultDir,
     maxStoredCredentials: requireBoundedInt(raw, "maxStoredCredentials", at, HANDOVER_MAX_STORED_CREDENTIALS_LIMIT),
     maxStoredBytes: requireBoundedInt(raw, "maxStoredBytes", at, HANDOVER_MAX_STORED_BYTES_LIMIT),
+    // 無ければ欄そのものが無い（x402 だけの設定の解析結果は今と同じ）。
+    ...(tempo === undefined ? {} : { tempo }),
   };
 }
 
@@ -1486,10 +1710,16 @@ export function validateRouterConfigAgainstTable(router: RouterConfig, networks:
     }, networks);
   }
   // この口（handover）のプロファイルも動的と同じ表の検査（受信の rail・資産・桁・受取先、送信の x402・資産・桁・domain）。
+  // 上流が MPP のプロファイルは、送信の mpp・資産・桁を同じ表で照合する（network は解析で Moderato に固定。表の Moderato の資産は pathUSD だけなので、組は
+  // Base Sepolia の USDC／zUSDC → Moderato の pathUSD に決まる。`feeAsset` は送信資産そのものに限るので資産の照合で一緒に決まる）。
   (router.handover?.profiles ?? []).forEach((profile, index) => {
     const at = `handover.profiles[${index}]`;
     validateTermsAgainstTable(`${at}.source`, { direction: "inbound", rail: profile.sourceRail, network: profile.source.network, asset: profile.source.asset, decimals: profile.source.decimals, ...(profile.source.payTo === undefined ? {} : { payTo: profile.source.payTo }) }, networks);
-    validateTermsAgainstTable(`${at}.destination`, { direction: "outbound", rail: profile.rail, network: profile.destination.network, asset: profile.destination.asset, decimals: profile.destination.decimals, tokenDomain: profile.destination.tokenDomain }, networks);
+    if (profile.rail === "mpp") {
+      validateTermsAgainstTable(`${at}.destination`, { direction: "outbound", rail: profile.rail, network: profile.destination.network, asset: profile.destination.asset, decimals: profile.destination.decimals }, networks);
+    } else {
+      validateTermsAgainstTable(`${at}.destination`, { direction: "outbound", rail: profile.rail, network: profile.destination.network, asset: profile.destination.asset, decimals: profile.destination.decimals, tokenDomain: profile.destination.tokenDomain }, networks);
+    }
   });
 }
 

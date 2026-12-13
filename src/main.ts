@@ -942,6 +942,18 @@ function configuredRecipients(router: RouterConfig): HandoverRecipient[] {
 }
 
 /**
+ * 上流が MPP（`rail: "mpp"`）の受け渡しのプロファイルは、この時点ではまだ合成できない（`docs/handover-mpp-upstream-tasks.md` M-T1。M-T8 で外す）。
+ * 設定の解析は通る（`src/config.ts`）が、起動はここで `ConfigError` で止める。
+ */
+export function assertHandoverProfilesSupported(handover: HandoverConfig | undefined): void {
+  for (const profile of handover?.profiles ?? []) {
+    if (profile.rail === "mpp") throw new ConfigError(`handover.profiles.${profile.profileId}: rail "mpp" is not supported yet`);
+    // 入口の名前を `pay` と別にできるのは、入口の振り分けが `entry` で引くようになってから（M-T7a）。それまでは起動しない。
+    if (profile.entry !== profile.pay) throw new ConfigError(`handover.profiles.${profile.profileId}: entry other than pay is not supported yet`);
+  }
+}
+
+/**
  * この口（credential handover）の合成（設計 §9、タスク T-7）。`router.handover` が無ければ `undefined`（何も作らない）。あれば:
  * 門 → 守られた transport → 2 つの受信 adapter → 送信 rail（宛先の network ごとに署名能力。無ければ `signer_not_authorized`）を作り、
  * 受取先の検査のうち設定だけで決まる分（送信鍵のアドレス）をここで確かめる。journal に依る分は `assertRecipients`・`open`。
@@ -949,6 +961,7 @@ function configuredRecipients(router: RouterConfig): HandoverRecipient[] {
 export function composeHandover(config: RuntimeConfig, deps: HandoverComposeDeps): HandoverWiring | undefined {
   const handover = config.router.handover;
   if (handover === undefined) return undefined;
+  assertHandoverProfilesSupported(handover);
   const gate = new DynamicGate({ limits: handover.limits });
   const transport = deps.guardedTransport(gate);
   if (transport.allowLoopback || !transport.boundsDns) {
@@ -1247,6 +1260,8 @@ export function composeRails(
   })();
   /** この口（credential handover）の設定とプロファイル（無ければ空: 以下の配線は何も足さない）。 */
   const handoverConfig = config.router.handover;
+  // 上流が MPP のプロファイルはまだ合成しない（`docs/handover-mpp-upstream-tasks.md` M-T1。M-T8 で外す）。
+  assertHandoverProfilesSupported(handoverConfig);
   const handoverProfiles = handoverConfig?.profiles ?? [];
   const handoverZusdc = handoverProfiles.find((profile) => profile.sourceRail === "subetha-exact");
   /**

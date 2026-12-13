@@ -9,7 +9,7 @@
  * 有料の要求を送る関数は持たない（要件 FR-H10・FR-Z05）。
  */
 
-import type { DynamicProfile, HandoverProfile } from "../../config.js";
+import type { DynamicProfile, HandoverProfile, HandoverX402Profile } from "../../config.js";
 import type { GuardedTransport } from "../../net/guarded-fetch.js";
 import type { DestinationOffer, EvmSigningCapability, UpstreamTarget } from "../../ports/outbound.js";
 import type { IssueCredentialArgs, IssueOutcome, PrivateDiscovery, PrivateOutboundRail, ReceiptCheck } from "../../ports/private-outbound.js";
@@ -167,10 +167,14 @@ export function handoverOperatorAddressesOf(signerAddress: string, profile: Hand
  * 上流へ有料の要求は送らない。
  */
 export function createHandoverX402Rail(capability: EvmSigningCapability, options: HandoverX402Options): PrivateOutboundRail {
-  const profiles: Record<string, HandoverProfile> = {};
-  for (const profile of options.profiles) profiles[profile.profileId] = profile;
+  const profiles: Record<string, HandoverX402Profile> = {};
+  for (const profile of options.profiles) {
+    // この rail は上流が x402 のプロファイルだけ（上流が MPP のプロファイルは別の rail。`docs/handover-mpp-upstream-design.md` §8）。
+    if (profile.rail !== "x402") throw new Error(`handover profile ${profile.profileId} is not an x402 upstream profile (rail "${profile.rail}")`);
+    profiles[profile.profileId] = profile;
+  }
   const configured = options.operatorAddresses ?? [];
-  return createX402IssueRail<HandoverProfile>(capability, {
+  return createX402IssueRail<HandoverX402Profile>(capability, {
     label: "handover",
     probeOperation: "challenge",
     profiles,

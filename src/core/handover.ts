@@ -263,6 +263,8 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
 
   // 構成の検査: プロファイルごとに受信 rail があること。x402 の受信は `maxTimeoutSeconds` が要る（注文の受信の期限。設計 §4.2）。
   for (const profile of handover.profiles) {
+    // 上流が MPP のプロファイルはこの core ではまだ扱わない（`docs/handover-mpp-upstream-tasks.md` M-T1。M-T7a で置き換える）。
+    if (profile.rail !== "x402") throw new Error(`handover profile ${profile.profileId}: rail "${profile.rail}" is not supported`);
     const inbound = deps.inbound[profile.profileId];
     if (inbound === undefined) throw new Error(`handover profile ${profile.profileId} has no inbound rail`);
     if (profile.sourceRail === "x402" && !(Number.isSafeInteger(inbound.maxTimeoutSeconds) && (inbound.maxTimeoutSeconds as number) > 0)) {
@@ -652,7 +654,8 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
   /** 注文の時点の設定が今の設定と同じか（設計 §2 の指紋）。同じなら今のプロファイル。 */
   function currentProfileOf(recorded: IntentHandover): HandoverProfile | undefined {
     const profile = handover.profiles.find((candidate) => candidate.profileId === recorded.profileId);
-    if (profile === undefined || profile.pay !== recorded.pay) return undefined;
+    // 上流が MPP のプロファイルはまだ扱わない（構成の検査で既に断っている。ここでも「同じ条件ではない」として扱う）。
+    if (profile === undefined || profile.rail !== "x402" || profile.pay !== recorded.pay) return undefined;
     return recorded.termsFingerprint === fingerprintOf(handoverAuthoritativeTermsOf(profile, handover)) ? profile : undefined;
   }
 
