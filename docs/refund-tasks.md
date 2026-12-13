@@ -75,6 +75,29 @@ testnet の実購入（T-12 として分け、許可を待つ）、hosted への
 | しないこと | 返金の送金、mainnet、hosted の変更 |
 | PR のマージ | まだしない |
 
+### T-12 の実施の結果（2026-12-13）
+
+手元の Router（127.0.0.1、`task/refund-policy` の版、`router.refunds = { policy: "manual", contact: "refunds@subethalabs.com" }`、新しい journal）で 10 件。受信の facilitator は x402.org。鍵は 10 月の受け入れで使った testnet 用のもの（買い手の EVM・Solana、Router の送信）。faucet は使っていない。終わったあと Router は止めた。
+
+| # | 受信レール → 上流 | 買い手の支払い | 結果 | 一覧（`npm run refunds -- list`） |
+|---|---|---|---|---|
+| 1 | x402（Base Sepolia USDC）静的 → MPP（Tempo） | 10,000 | delivered | N、`payer` あり |
+| 2 | 同、動的 | 11,000 | delivered | N、`payer` あり |
+| 3 | MPP（Solana devnet USDC）静的 → x402 | 10,000 | delivered | N、`payer` あり |
+| 4 | 同、動的 | 11,000 | delivered | N、`payer` あり |
+| 5 | x402（Solana devnet USDC）静的 → x402 | 10,000 | delivered | N、`payer` あり |
+| 6 | 同、動的 | 11,000 | delivered | N、`payer` あり |
+| 7 | MPP（Tempo pathUSD）静的 → x402 | 10,000 | delivered | N、`payer` なし（決定どおり申告で扱う） |
+| 8 | 同、動的 | 11,000 | delivered | N、`payer` なし |
+| 9 | x402（Base Sepolia USDC）→ Arc testnet の x402 の上流 | 10,000 | **delivered（想定と違う）** | N、`payer` あり |
+| 10 | 署名を返す形（USDC、専用の受取先） | 11,000 | `credential_issued`。署名は使っていない | **U**（`authorization_recorded`）、`payer` あり |
+
+- **9 は「上流が断る」を再現できなかった。** Router の送信鍵に Arc testnet の USDC の残高が無い前提で選んだが、残高があり、上流が通って Router が Arc testnet の USDC を 10,000 払った。**Arc testnet は承認した範囲のネットワークの一覧に入っていない**（testnet の少額だが、範囲の外の送信が 1 件あった）。ほかの起こし方は試していない。「上流が断る → U → 未使用」の流れは、合成レールの通しの試験（T-11）だけで確かめている。
+- 10 の額は、範囲の表の見込み（2,000）ではなく 11,000（上流 10,000 + 手数料 1,000）。買い手の上限の内。
+- 残高の動き（最小単位）: 買い手 Base Sepolia USDC −42,000（上限 50,000）、Solana devnet USDC −42,000（上限 60,000）、pathUSD −21,244（上限 30,000 + 手数料）。Router の送信 Base Sepolia USDC −60,000（上限 80,000）、pathUSD −20,000 と手数料（上限 30,000）、Arc testnet USDC −10,000（範囲の外）。
+- 10 の署名は、期限のあと `npm run outbound:unused -- --all` で `unused_after_expiry`（確定したブロックの時刻が `validBefore` を過ぎてから。Base Sepolia の確定は 20 分ほど遅れるので、それまでは `too_early`）。
+- 返金の送金はしていない。運用者の口（`/operator/refunds/*`）への書き込みもしていない（一覧と未使用の確認は読むだけ）。
+
 ## 実施の記録
 
 基準（T-0、`origin/main` `5d6a70e`）: `npm run types` は通る。`npm test` は 4909 通過・4 失敗・57 skip。失敗は環境に依るもので、この変更の前からある（`tests/wire/guarded-transport.test.ts` の T-A5・T-A6・T-A8、`tests/wire/multirail-compose.test.ts` の 1 件。後者は通る回もある）。
@@ -92,7 +115,7 @@ testnet の実購入（T-12 として分け、許可を待つ）、hosted への
 | T-9 | 済 | 区分（`classifyRefundCandidate`）、`npm run refunds`、`npm run outbound:unused -- --all`。区分の表の全行に試験。試験が「知らない種類が R に落ちる」を見つけ、既定を U に直した |
 | T-10 | 一部 | 済: `status` の `refund` 欄、一覧（`GET /v1/routes`）の `refunds`（`manual` だけ）、署名を返す形の開示の差し替え（USDC の注文、`manual` だけ）、既存の要件 4 文書・`README.md`・`CLAUDE.md` の例外、`docs/DEPLOY.md` §6b。**していない**: 見積もりごとの動的な `disclosures`・`src/mcp/tools.ts`・`@subetha/payer` の文（下の 13） |
 | T-11 | 済（ローカル） | `tests/wire/refund-flow.test.ts`（合成レール + 実際の運用者の口 + 道具）。全試験: 基準と同じ 4 件の失敗だけ（下） |
-| T-12 | 未着手 | testnet の実購入。オーナーの許可のあと |
+| T-12 | 済（9 を除く） | testnet の実購入 10 件（上の「T-12 の実施の結果」）。受信レール 4 種 × 静的・動的は delivered、`payer` は決定どおり。署名を返す形は U、期限のあと未使用。**「上流が断る」は再現できていない** |
 
 設計の文面と違えた点（どれも厳しい側、または文面の誤りの訂正）:
 
