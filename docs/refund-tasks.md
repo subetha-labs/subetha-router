@@ -59,6 +59,20 @@ testnet の実購入（T-12 として分け、許可を待つ）、hosted への
 | 返金用の連絡先（R Q5） | `refunds@subethalabs.com`（同日、追って決定。今のドメインのまま、`SECURITY.md` の `contact@` とは別）。`manual` の配備で `router.refunds.contact` に設定する |
 | MPP（Tempo）で受けた支払いの送り主 | RPC は足さない。返金先の記録なしのまま、申告だけで扱う（下の 10 のまま） |
 | T-12（testnet の実購入） | 進めてよい。範囲・額・チェーンを先に書き、確認をもらってから行う |
+
+### T-12 の支払いの範囲（オーナーの承認、2026-12-13）
+
+| 項目 | 範囲 |
+|---|---|
+| ネットワーク・資産 | testnet だけ: Base Sepolia の USDC、Tempo Moderato の pathUSD、Solana devnet の USDC（と手数料の SOL）。mainnet は使わない |
+| Router | 手元（127.0.0.1）で `task/refund-policy` の版。hosted・デモ機には配備しない。journal は新しい作業用のファイル |
+| 鍵 | 既存の testnet 用の鍵（買い手と Router の送信）。値は記録・表示しない |
+| 上流 | 自前の testnet の Provider。1 回 10,000（0.01） |
+| 件数 | 計画 10 件、やり直しを含めて上限 12 件。1 件ずつ |
+| 買い手の支払いの上限 | Base Sepolia USDC 0.05、Solana devnet USDC 0.06、pathUSD 0.03（手数料は別） |
+| Router の送信の上限 | Base Sepolia USDC 0.08、pathUSD 0.03 |
+| 内訳 | 受信レール 4 種 × 静的・動的の 8 件、上流が断る 1 件、署名を返す形で署名を使わない 1 件 |
+| しないこと | 返金の送金、mainnet、hosted の変更 |
 | PR のマージ | まだしない |
 
 ## 実施の記録
