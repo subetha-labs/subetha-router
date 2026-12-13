@@ -61,7 +61,14 @@ v1 は Codex（`gpt-6-astra`、CLI、read-only。`.claude_workflow/local/mpp-pul
 
 ## 実施の記録
 
-（実装の開始のあとに書く）
+試験の実行: `openssl` は OpenSSL 3 系のものを使う（macOS の標準の LibreSSL は fixture の証明書を SHA-1 で署名し、Node が拒む）。
+
+| タスク | 状態 | 記録 |
+|---|---|---|
+| M-T0 | 済（2026-12-13） | `npm run types` 通過。全体の試験 4910 通過・3 失敗・57 skip。**基準の失敗 3 件**: `tests/wire/guarded-transport.test.ts` の T-A5・T-A6・T-A8（この機械で 127.0.0.2 が使えない）。時間に依る試験が、負荷の高い全体の実行で時々落ちる（`sign-diagnostics-entry` の「送出の後に応答が止まる」は、この変更の無い枝でも 3 回中 2 回落ちた）。未確認の 4 点は全て成り立つ: (1) `getSignPayload` に署名したものから送金元を復元できる、(2) 見積もりの読取は実際の calldata を受ける、(3) 合成の RPC で本物の `mppx/server` が検査・送出・領収まで通り、領収の参照 = 署名済みの取引の hash、(4) PR 239 の道具は知らない行を読み飛ばす。設計に戻す点は無い |
+| M-T1 | 済（2026-12-13、`eec8533`） | x402 のプロファイルの指紋は固定の値のまま（試験で固定）。設計に無い点: (a) MPP のプロファイルで `tokenProgram` も拒む、(b) zUSDC の上限の検査は `max(規則の手数料, maxFee)` で行う、(c) x402 で `entry` が `pay` と違うプロファイルは、入口の振り分け（M-T7a）までは起動しない（レビュー R-a の指摘から）。sabotage 2 件とも名指しの試験が落ちた |
+| M-T2 | 済（2026-12-13、`eec8533`） | `estimateTempoTransferFee`・`tempo-shared.ts`（`readTempoCandidates`・`guardedTempoRpcOf`・`allowlistedRpcRequestOf`）。既存の 3 つの試験ファイル（226 件）は変更なしで通る。sabotage 2 件（「allowlist」「no_expiry」）とも落ちた |
+| M-T3 | 済（2026-12-13） | 既知の限界: `validBefore < 2^40` の検査は、SDK が解析できる challenge の期限（9999 年まで）が先に縛るので到達できない（二重の守りとして残し、到達できないことを試験で確かめた）。`src/ports/handover-outbound.ts`・`src/adapters/outbound/handover-tempo.ts`。設計との違い: (a) 見積もりの関数が自分でもブロックを読むので、ブロックの読取は 2 回になる（P の単価と時刻は、見積もりの**後**の 1 回の読取だけから決める）、(b) 見積もりが取れない失敗に理由 `fee_estimate_unavailable` を足した、(c) 用意でも発行の期限（`issueBy`）を見る。sabotage 3 件（「block time bound」「gas cushion」「size bound」）とも落ちた。fixture の合成の RPC に、ブロックの時刻と読取の失敗の切り替えを足した（既定は今のまま） |
 
 ## 独立レビューの記録
 
@@ -69,3 +76,5 @@ v1 は Codex（`gpt-6-astra`、CLI、read-only。`.claude_workflow/local/mpp-pul
 |---|---|---|---|
 | K-1 | 2026-12-13 | `gpt-6-astra`（Codex CLI、read-only。v1） | **CHANGES_REQUIRED**（必須 5: 途中の状態で型が通らない順序、`entry` の永続化が無い、名指しの完了条件が無い項（FR-M16・AC-M9・AC-M13・受け継ぐ受入）、M-T10 と M-T11 が直列、M-T11 のファイルと不変の確認。推奨 2: M-T7・M-T4 が大きい、基準と実購入の証拠の精度）。**v2 で反映** |
 | K-2 | 2026-12-13 | `gpt-6-astra`（v2 の読み直し） | **APPROVE WITH CHANGES**（前回の 7 件は全て解決。推奨 1: 「既存の試験が全て通る」と「基準の失敗は許す」が食い違う）。反映（完了の決まりを 1 つにした。この 1 点は再レビューしていない） |
+| R-a | 2026-12-13 | `gpt-6-astra`（M-T1・M-T2 の差分） | **CHANGES_REQUIRED**（必須 2: 今の入口の引き当てが `pay` を見ていない、x402 の重複の文言が変わった。推奨 1: 探りの失敗の試験が検査を通っていない）→ 3 件とも反映 → 読み直しで **APPROVE**（新しい指摘なし） |
+| R-b | 2026-12-13 | `gpt-6-astra`（M-T3 の差分） | **APPROVE WITH CHANGES**（推奨 4、どれも試験: 余裕の試験が循環、見積もりに渡る calldata を見ていない、2 回目のブロックの読取の失敗と値の違い、`gas` 以外の最大）。反映（4 件目の `validBefore` は到達できないと分かり、その事実の試験にした。反映の後は再レビューしていない） |
