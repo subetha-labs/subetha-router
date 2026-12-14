@@ -880,3 +880,27 @@ describe("射影（設計 §7・§8）", () => {
     expect(handoverProjectionOf(store.byPaymentId("pay-p")!)).toBeUndefined();
   });
 });
+
+describe("返金の保留（`docs/refund-design.md` §6.3）", () => {
+  test("受信の支払いに返金の予定がある間、発行は予約できない（`held`。1 バイトも書かない）。予定を取り消せば予約できる", async () => {
+    const { store, journal } = await load();
+    const tx = `0x${"ab".repeat(32)}`;
+    const payTo = `0x${"11".repeat(20)}`;
+    const from = `0x${"22".repeat(20)}`;
+    const planned = await store.planRefund(
+      { inboundKey: `${NETWORK}|${tx}`, to: from, amount: "1", asset: USDC, network: NETWORK, reason: "claim", manualClaim: true, evidence: { inbound: { block: { number: "1", hash: "0xab" }, amount: "1", payTo, tx, asset: USDC, from } } },
+      { policy: "manual", sourceRailOf: () => "x402", recipients: [{ network: NETWORK, asset: USDC, payTo }] },
+    );
+    if (!planned.ok) throw new Error(planned.code);
+    await store.append("pay-1", "created", created(1, DIGEST_A));
+    await store.append("pay-1", "source_credential_bound", BOUND);
+    await store.append("pay-1", "source_pending", {});
+    await store.append("pay-1", "source_settled", { txRef: tx, eventId: "0xnonce-1", rv: 1 });
+    const before = journal.records.length;
+    expect(await store.reserveHandoverIssuance("pay-1", DIGEST_A, "id-1")).toBe("held");
+    expect(journal.records.length).toBe(before);
+    expect(store.hasIssuedOrder(DIGEST_A)).toBe(false);
+    expect(await store.cancelRefund(planned.refund.refundId)).toMatchObject({ ok: true });
+    expect(await store.reserveHandoverIssuance("pay-1", DIGEST_A, "id-1")).toBe("reserved");
+  });
+});

@@ -457,3 +457,27 @@ describe("proxy 型の記録（T-X5）", () => {
     await expect(load()).rejects.toThrow(/malformed tls mode/);
   });
 });
+
+describe("返金の保留（`docs/refund-design.md` §6.3）", () => {
+  test("受信の支払いに返金の予定がある間、秘匿購入の発行は予約できない（使用済みの受信支払いと同じ扱い）。予定を取り消せば予約できる", async () => {
+    const { store, journal } = await load();
+    const network = "eip155:84532";
+    const tx = `0x${"ab".repeat(32)}`;
+    const payTo = `0x${"11".repeat(20)}`;
+    const from = `0x${"22".repeat(20)}`;
+    const planned = await store.planRefund(
+      { inboundKey: `${network}|${tx}`, to: from, amount: "1", asset: USDC, network, reason: "claim", manualClaim: true, evidence: { inbound: { block: { number: "1", hash: "0xab" }, amount: "1", payTo, tx, asset: USDC, from } } },
+      { policy: "manual", sourceRailOf: () => "x402", recipients: [{ network, asset: USDC, payTo }] },
+    );
+    if (!planned.ok) throw new Error(planned.code);
+    await store.append("pay-1", "created", createdPatch({ quoteId: "0xq1" }));
+    await store.append("pay-1", "source_pending", {});
+    await store.append("pay-1", "source_settled", { txRef: tx, eventId: "0xnonce-auth", rv: 1 });
+    const rows = journal.records.length;
+    expect(await store.reservePrivateIssuance("pay-1", INTENT_SHA, "x402|eip155:84532|tx|0xnonce-auth")).toBe("collision");
+    expect(journal.records.length).toBe(rows);
+    expect(store.byPaymentId("pay-1")?.status).toBe("source_settled");
+    expect(await store.cancelRefund(planned.refund.refundId)).toMatchObject({ ok: true });
+    expect(await store.reservePrivateIssuance("pay-1", INTENT_SHA, "x402|eip155:84532|tx|0xnonce-auth")).toBe("reserved");
+  });
+});

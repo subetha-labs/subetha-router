@@ -20,9 +20,9 @@ import { assertLoopbackUrl } from "../../config.js";
 import { stableJson } from "../../core/intent.js";
 import { discardBody, type GuardedTransport } from "../../net/guarded-fetch.js";
 import type { DestinationOffer, EvmSigningCapability, OutboundRail, PayRequest, PayResult, SentAuthorization, UpstreamTarget } from "../../ports/outbound.js";
-import { DynamicTargetUnsupportedError } from "../../ports/outbound.js";
+import { AUTHORIZATION_UNRECORDED_REASON, DynamicTargetUnsupportedError } from "../../ports/outbound.js";
 import { readX402Challenge, type X402Challenge } from "./x402-challenge.js";
-import { createRebuildingSigner, createX402DynamicPath, EVM_RECEIPT_FORM, isSigningRefusal, paidOutcomeOf, type X402DynamicOptions } from "./x402-dynamic.js";
+import { createRebuildingSigner, createX402DynamicPath, EVM_RECEIPT_FORM, isSigningRefusal, paidOutcomeOf, recordBeforeSigning, SigningRefusedError, type X402DynamicOptions } from "./x402-dynamic.js";
 import { DYNAMIC_RESPONSE_LIMITS } from "../../net/bounded-body.js";
 import type { DiagnosticsSink } from "../../shared/diagnostics.js";
 import { diagStart, evmCidInputOf, outboundDiagnosticsEnabled, recordChallengeFailure, recordPaid, recordPayTransportFailure, recordSignNotSent, type PayDiagnostics } from "./outbound-diagnostics.js";
@@ -194,6 +194,8 @@ export function createSyntheticX402Outbound(options: SyntheticX402Options): Outb
  * ------------------------------------------------------------------------- */
 
 export interface X402OutboundOptions {
+  /** `true` なら、署名の前の記録（`PayRequest.recordAuthorization`）が無い要求では署名しない（`docs/refund-design.md` §4.2。本番の合成が立てる）。動的経路にも同じ値を渡す。 */
+  readonly requireAuthorizationRecord?: boolean;
   /** `routeId` → 上流 canonical URL（クエリ無しの GET 1 本）。実 URL は設定値の差し替えだけで届く。 */
   readonly upstreams: Readonly<Record<string, string>>;
   /** 署名能力（無いまま組み立てない。呼び出し側が fail closed を決める）。 */
@@ -318,6 +320,8 @@ export function createX402Outbound(options: X402OutboundOptions): OutboundRail {
           ...(options.operatorAddresses === undefined ? {} : { operatorAddresses: options.operatorAddresses }),
           ...(diagnostics === undefined ? {} : { diagnostics }),
           ...options.dynamic,
+          // 必須の指定は、動的の option より後に置く（内側の `false` で外側の `true` を消させない）。
+          ...(options.requireAuthorizationRecord === true ? { requireAuthorizationRecord: true } : {}),
         });
 
   // 接続先は起動時に固定する（要求ごとに URL を組み立てない）。
@@ -371,7 +375,7 @@ export function createX402Outbound(options: X402OutboundOptions): OutboundRail {
     if (tokenDomain === undefined) {
       return { outcome: "not_sent", reason: "destination_offer_not_allowed" };
     }
-    const guard = createRebuildingSigner({ signer: capability.signer, destination: { network: approved.network, asset: approved.asset, tokenDomain }, offer: approved, now, deadlineMs: request.deadlineMs });
+    const guard = createRebuildingSigner({ signer: capability.signer, destination: { network: approved.network, asset: approved.asset, tokenDomain }, offer: approved, now, deadlineMs: request.deadlineMs, recordAuthorization: request.recordAuthorization, requireAuthorizationRecord: options.requireAuthorizationRecord });
     const client = new x402Client((_version, requirements) => {
       if (requirements.length !== 1 || !sameOfferFields(approved, requirements[0]!)) {
         throw new NotSentError("destination_selected_offer_mismatch");
@@ -394,7 +398,7 @@ export function createX402Outbound(options: X402OutboundOptions): OutboundRail {
     try {
       payload = await httpClient.createPaymentPayload({ ...challenge.parsed, accepts: [selected] });
     } catch (error) {
-      const reason = isSigningRefusal(error, "destination_deadline") ? "destination_deadline" : "destination_not_signed";
+      const reason = isSigningRefusal(error, AUTHORIZATION_UNRECORDED_REASON) ? AUTHORIZATION_UNRECORDED_REASON : isSigningRefusal(error, "destination_deadline") ? "destination_deadline" : "destination_not_signed";
       recordSignNotSent(diagnostics, reason);
       return { outcome: "not_sent", reason };
     }
@@ -522,6 +526,19 @@ export function createX402Outbound(options: X402OutboundOptions): OutboundRail {
           if (!(now() < request.deadlineMs)) {
             throw new NotSentError("destination_deadline");
           }
+          // 署名の前の記録（`docs/refund-design.md` §4.1）: 署名する値の `nonce`・`validBefore` を、署名器に渡す前に耐久に書く。形が読めなければ、記録できないので署名しない。
+          const nonce = inner["nonce"];
+          const validBefore = inner["validBefore"];
+          if (request.recordAuthorization !== undefined || options.requireAuthorizationRecord === true) {
+            if (typeof nonce !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(nonce) || typeof validBefore !== "bigint" || validBefore <= 0n) {
+              throw new SigningRefusedError(AUTHORIZATION_UNRECORDED_REASON);
+            }
+            await recordBeforeSigning({ recordAuthorization: request.recordAuthorization, requireAuthorizationRecord: options.requireAuthorizationRecord }, { network: approved.network, asset: approved.asset, from: capability.signer.address, nonce: nonce.toLowerCase(), validBefore: validBefore.toString() });
+            // 記録の間に期限を越えたかもしれない。委譲の直前にもう一度。
+            if (!(now() < request.deadlineMs)) {
+              throw new NotSentError("destination_deadline");
+            }
+          }
           return capability.signer.signTypedData(message);
         },
       };
@@ -568,7 +585,7 @@ export function createX402Outbound(options: X402OutboundOptions): OutboundRail {
         });
       } catch (error) {
         // payload 生成の失敗は**送信前**。署名も送信もしていない。期限の拒否は理由をそのまま出す（他の拒否は固定の理由）。
-        const reason = isDeadlineRefusal(error) ? "destination_deadline" : "destination_not_signed";
+        const reason = isSigningRefusal(error, AUTHORIZATION_UNRECORDED_REASON) ? AUTHORIZATION_UNRECORDED_REASON : isDeadlineRefusal(error) ? "destination_deadline" : "destination_not_signed";
         recordSignNotSent(diagnostics, reason);
         return { outcome: "not_sent", reason };
       } finally {

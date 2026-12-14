@@ -165,7 +165,11 @@ export type SettleResult =
    * `eventId`（任意）: 支払いイベントの識別子（x402 受信 = 検証済み payload の authorization `nonce`、小文字）。秘匿購入の二重一意性（FR-Z06 (b)）の材料で、
    * core は `source_settled` の行に写す。返さない rail では秘匿購入が fail closed になる（黙って `txRef` だけに落とさない）。
    */
-  | { readonly outcome: "settled"; readonly txRef: string; readonly eventId?: string }
+  /**
+   * `payer`（任意）: 返金先（`docs/refund-design.md` §3.1）。adapter が**検証できた時だけ**返す（引き落とされたアドレスそのもの）。
+   * 取れない・確かめられない時は欄ごと省く。core は形どおりの値だけを `source_settled` の行に写し、公開の射影には出さない。
+   */
+  | { readonly outcome: "settled"; readonly txRef: string; readonly eventId?: string; readonly payer?: string }
   | { readonly outcome: "rejected"; readonly reason: string }
   /** `mayStillSettleUntil`（任意）: `subetha-exact` の表 B（`docs/subetha-exact-inbound-design.md` §3.8）。core は verify で得た値を使い、この欄は記録と契約のため。 */
   | { readonly outcome: "unknown"; readonly reason: string; readonly mayStillSettleUntil?: number };

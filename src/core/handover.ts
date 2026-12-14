@@ -54,6 +54,7 @@ import { fingerprintOf, handoverEntryOf, handoverProjectionOf, stableJson, toPub
 import { standardCredentialDigest } from "./orchestrator.js";
 import { LedgerDuplicateError, LedgerLifetimeError, LedgerRecordTooLargeError, MAX_QUOTE_LIFETIME_MS, type LedgerQuote } from "./quote-ledger.js";
 import { handoverBindingOf, handoverCreatedPatch, handoverFieldsOf } from "./store.js";
+import { refundSettlePatch } from "./inbound-key.js";
 
 export type * from "./handover-types.js";
 
@@ -118,6 +119,15 @@ export const HANDOVER_USDC_DISCLOSURE: HandoverDisclosure = Object.freeze({
   text: "With USDC the payment signature is not cryptographically bound to this order: whoever holds it can present it to another USDC order of the same amount whose order value and principal they know.",
 });
 
+/**
+ * 返金の方針が `manual` の配備で、USDC で払う注文に `no_refund` の代わりに出す文（`docs/refund-requirements.md` FR-R9）。
+ * zUSDC で払う注文は返金の範囲外なので、今の文のまま。
+ */
+export const HANDOVER_MANUAL_REFUND_DISCLOSURE: HandoverDisclosure = Object.freeze({
+  id: "refund_manual_only_if_no_credential_usable",
+  text: "There is no refund while a credential issued for your payment can still be used, or after it was used. If no usable credential exists for your payment, the operator refunds it by hand after checking the chain; this is not automatic, takes time, and is not guaranteed when it cannot be confirmed.",
+});
+
 /** x402 の集合のうち、上流が MPP の入口でも使う 5 つ（`docs/handover-mpp-upstream-design.md` §6）。 */
 const MPP_SHARED_DISCLOSURE_IDS: ReadonlySet<string> = new Set(["may_pay_without_credential", "issued_once_not_executed_once", "router_does_not_see_upstream", "payer_is_router_key", "order_value_is_secret"]);
 
@@ -136,10 +146,18 @@ export const HANDOVER_MPP_DISCLOSURES: readonly HandoverDisclosure[] = Object.fr
   ].map((entry) => Object.freeze(entry)),
 ]);
 
-/** 開示の集合。`rail` を省けば x402（今と同じ）。 */
-export function handoverDisclosuresOf(pay: HandoverPay, rail?: "mpp"): readonly HandoverDisclosure[] {
-  const base = rail === "mpp" ? HANDOVER_MPP_DISCLOSURES : HANDOVER_DISCLOSURES;
-  return pay === "usdc" ? [...base, HANDOVER_USDC_DISCLOSURE] : base;
+/**
+ * 開示の集合。2 つ目の引数は入口の種類:
+ * - 省く・`false`: x402、返金の方針 `none`（今と同じ）。
+ * - `true`: x402、返金の方針 `manual`。USDC で払う注文だけ `no_refund` を手作業の返金の文に替える。
+ * - `"mpp"`: 上流が MPP の入口。**配備の返金の方針に依らず同じ集合**（`no_refund_mpp`。返金を約束しない。
+ *   `docs/handover-mpp-upstream-design.md` §7、要件 FR-M15）。方針を渡す口を持たないので、`manual` の文が混ざる道が無い。
+ */
+export function handoverDisclosuresOf(pay: HandoverPay, variant: boolean | "mpp" = false): readonly HandoverDisclosure[] {
+  if (variant === "mpp") return pay === "usdc" ? [...HANDOVER_MPP_DISCLOSURES, HANDOVER_USDC_DISCLOSURE] : HANDOVER_MPP_DISCLOSURES;
+  if (pay !== "usdc") return HANDOVER_DISCLOSURES;
+  const base = variant ? HANDOVER_DISCLOSURES.map((entry) => (entry.id === "no_refund" ? HANDOVER_MANUAL_REFUND_DISCLOSURE : entry)) : HANDOVER_DISCLOSURES;
+  return [...base, HANDOVER_USDC_DISCLOSURE];
 }
 
 /** `402` の `resource.url`（設計 §3）。入口の名前まで。注文の値と上流の URL を含まない。 */
@@ -300,6 +318,9 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
   const { handover, store, budget, ledger, vault, gate, outbound, now, note } = deps;
   const randomBytes = deps.randomBytes ?? ((size: number): Uint8Array => cryptoRandomBytes(size));
   const denyHosts = deps.denyHosts ?? [];
+  /** 開示の文。返金の方針が `manual` の配備では、USDC の注文の `no_refund` を差し替える（`docs/refund-requirements.md` FR-R9）。 */
+  // 上流が MPP の入口は、配備の返金の方針に依らず同じ集合（返金を約束しない）。x402 の入口だけが方針を見る。
+  const disclosuresFor = (pay: HandoverPay, rail?: "mpp"): readonly HandoverDisclosure[] => handoverDisclosuresOf(pay, rail === "mpp" ? "mpp" : deps.refundsManual === true);
   let closed = false;
   /**
    * 上限の検査を通り、昇格の途中にある購入の paymentId。未決済の昇格の上限には、このうち **まだ store に無いもの** だけを足して比べる
@@ -386,7 +407,10 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
 
   /** 注文の記録からの開示（方式ごとの集合）。記録が読めない注文は方式が分からないので、今と同じ x402・USDC の集合。 */
   function disclosuresOf(recorded: IntentHandover | undefined): readonly HandoverDisclosure[] {
-    return handoverDisclosuresOf(recorded?.pay ?? "usdc", recorded?.rail);
+    // 記録が読めない注文には、返金の方針が `manual` の配備でも、手作業の返金を約束しない（`no_refund` のまま）: 方式が分からず、
+    // 上流が MPP の注文かもしれない（その注文は返金の区分でも R にならない。`docs/handover-mpp-upstream-design.md` §7、レビュー R-i M3）。
+    if (recorded === undefined) return handoverDisclosuresOf("usdc", false);
+    return disclosuresFor(recorded.pay, recorded.rail);
   }
 
   /**
@@ -945,6 +969,8 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
 
     // 4. 発行の予約（注文ごと + 受信支払いごと。行を fsync してから署名へ）。ここから先の失敗は全て `unknown`。
     const reserved = await store.reserveHandoverIssuance(paymentId, recorded.orderDigest, inboundIdentity);
+    // 返金の保留（`docs/refund-design.md` §6.3）: 予約していない = 署名は作られていない。未発行の終端にする（`unknown` ではない）。
+    if (reserved === "held") return undelivered("refund_hold");
     if (reserved === "collision") return unknown("handover_issuance_duplicate", "none");
     if (reserved !== "reserved") return unknown("handover_issuance_unknown");
     await stop("issue_after_reservation", paymentId);
@@ -988,7 +1014,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
       if (issued.expiresAtMs - now() < tempoLimits.minCredentialLifetimeMs) return unknown("handover_credential_lifetime");
     } else {
       try {
-        const outcome = await outbound.issueCredential({ profileId: profile.profileId, offer: recorded.upstreamOffer, target, challenge: discovered.challenge, deadlineMs: recorded.issueBy });
+        const outcome = await outbound.issueCredential({ profileId: profile.profileId, offer: recorded.upstreamOffer, target, challenge: discovered.challenge, deadlineMs: recorded.issueBy, recordAuthorization: (sent) => store.recordHandoverAuthorization(paymentId, sent) });
         if (!isRecord(outcome) || outcome.ok !== true || !isRecord(outcome.issued)) return unknown("handover_issue_failed");
         issued = outcome.issued;
       } catch {
@@ -1350,7 +1376,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     const eventId = isRecord(settled) ? settled["eventId"] : undefined;
     if (outcome === "settled" && typeof txRef === "string" && txRef !== "") {
       try {
-        await store.append(paymentId, "source_settled", { txRef, ...(typeof eventId === "string" && eventId !== "" ? { eventId } : {}) });
+        await store.append(paymentId, "source_settled", { txRef, ...(typeof eventId === "string" && eventId !== "" ? { eventId } : {}), ...refundSettlePatch(settled) });
       } catch {
         // 受信は成立したが記録できなかった。別の行を書こうとせず、発行へ進まない（帰結は再起動の後、残った行で決まる）。
         note?.(`source_settled could not be journaled (paymentId=${paymentId}); answering unresolved`);
@@ -1380,9 +1406,11 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     if (recorded === undefined) {
       // 記録が読めない注文は実行しない。昇格済みで先へ進んだものは状態だけを返す。
       if (promoted !== undefined && promoted.status !== "created") return stateOfPromoted(promoted);
-      // 方式が分からないので、開示は入口の今のプロファイルから（無ければ今と同じ x402 の集合）。
+      // 記録の方式が分からない（注文の値は入口を縛らない: MPP の注文を x402 の入口から出し直せる）。開示は入口の今のプロファイルから選ぶが、
+      // 方針が `manual` の配備でも手作業の返金は約束しない（x402 の入口は `no_refund` の集合。レビュー R-i M3）。
       const entryProfile = handoverProfileByEntryOf(handover, input.pay);
-      return refuseWith("order_unreadable", entryProfile === undefined ? handoverDisclosuresOf(input.pay === "zusdc" ? "zusdc" : "usdc") : handoverDisclosuresOf(entryProfile.pay, entryProfile.rail === "mpp" ? "mpp" : undefined));
+      const entryPay: HandoverPay = entryProfile?.pay ?? (input.pay === "zusdc" ? "zusdc" : "usdc");
+      return refuseWith("order_unreadable", handoverDisclosuresOf(entryPay, entryProfile?.rail === "mpp" ? "mpp" : false));
     }
     const refuse = (reason: HandoverNotAcceptedReason, presentedValidBefore?: number): HandoverPurchaseResult => refuseWith(reason, disclosuresOf(recorded), presentedValidBefore);
     if (handoverEntryOf(recorded) !== input.pay || recorded.url !== input.url) return { kind: "order_mismatch" };
@@ -1502,8 +1530,10 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     if (closed) return { kind: "handover_unavailable", reason: "closed" };
     const orderDigest = handoverOrderDigestOf(input.principalId, input.order);
     if (orderDigest === undefined) return { kind: "invalid_order" };
+    // 実行中の購入の計数（`docs/refund-design.md` §6.2 の 7）: `created` のまま上流を読みに行く間も数える。
+    const purchaseDone = store.beginPurchase();
     // 注文の鍵（注文の作成と同じ鍵）の中で、記録を読み直して判断する（鍵の前の写しで判断しない）。
-    return withOrder(orderDigest, async (): Promise<HandoverPurchaseResult> => {
+    const running = withOrder(orderDigest, async (): Promise<HandoverPurchaseResult> => {
       if (closed) return { kind: "handover_unavailable", reason: "closed" };
       // 受付は再起動の照合が済むまで開かない（設計 §8）。
       if (!vault.snapshot().reconciled) return { kind: "handover_unavailable", reason: "not_reconciled" };
@@ -1521,6 +1551,9 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
       if (!admitted.ok) return { kind: "rate_limited", reason: admitted.reason, retryAfterMs: retryAfterOf(admitted.reason, now()) };
       return withLease(admitted.lease, () => purchaseAdmitted(input, orderDigest, found));
     });
+    // 返すのは `withOrder` の Promise そのもの（今までと同じ。計数を戻す枝は別に付ける）。
+    void running.then(purchaseDone, purchaseDone);
+    return running;
   }
 
   function describe(): HandoverDescription {
@@ -1536,7 +1569,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
         fee: { flat: profile.fee.flat, bps: profile.fee.bps, min: profile.fee.min },
         // 上流が MPP の入口だけ: 入口の名前・方式・ガス代の上限（x402 の項目は 1 欄も変えない）。
         ...(profile.rail === "mpp" ? { entry: profile.entry, upstreamRail: "mpp" as const, maxFee: profile.destination.maxFee } : {}),
-        disclosures: handoverDisclosuresOf(profile.pay, profile.rail === "mpp" ? "mpp" : undefined),
+        disclosures: disclosuresFor(profile.pay, profile.rail === "mpp" ? "mpp" : undefined),
       })),
       acceptSeconds: handover.acceptSeconds,
       issueGraceMs: handover.issueGraceMs,

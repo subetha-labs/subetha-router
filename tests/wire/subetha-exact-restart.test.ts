@@ -104,6 +104,8 @@ test("§6: 送出の途中（upstream の stall）で落ちる → unknown、com
   const quote = await quoteOf(h, "req-5");
   const purchase = purchaseOf(h, quote.body, "req-5", await credentialOf(h, quote.body.source.offer)).catch(() => undefined);
   await waitFor(async () => (await h.journal()).some((r) => r.paymentId === quote.body.paymentId && r.event === "destination_pending"), "destination_pending");
+  // 送出の途中で落とす: 署名の前の記録（`destination_authorization`）の後、上流に有料の要求が届いてから。
+  await waitFor(async () => (await upstreamPays(h)) === 1, "upstream pay");
   await h.killRouter();
   await purchase;
   await h.restartRouter();

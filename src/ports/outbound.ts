@@ -115,6 +115,11 @@ export interface PayRequest {
    * core が journal に束ねて渡す。使うのは SVM の rail だけ。無ければその rail は署名しない（fail closed）。
    */
   readonly reserveMessage?: (messageHash: string) => Promise<MessageReservation>;
+  /**
+   * 上流用の署名の記録（`docs/refund-design.md` §4）。x402（EVM）の rail は、**署名器へ渡す直前に**これを呼び、`recorded` が返った時だけ署名する。
+   * core が journal の行（`destination_authorization`）に束ねて渡す。署名そのものは渡さない。
+   */
+  readonly recordAuthorization?: RecordAuthorization;
   /** 動的購入のときだけ。静的 route では付けない。 */
   readonly target?: UpstreamTarget;
   /**
@@ -142,6 +147,15 @@ export interface SentAuthorization {
   readonly nonce: string;
   readonly validBefore: string;
 }
+
+/**
+ * 署名の前の記録（`docs/refund-design.md` §4.1）。「この値の署名が存在しうる」を耐久に書けた時だけ `recorded`。
+ * それ以外（`unavailable`・例外）なら、呼び出した rail は署名しない。
+ */
+export type RecordAuthorization = (sent: SentAuthorization) => Promise<"recorded" | "unavailable">;
+
+/** 記録が無い・書けないために署名しなかった時の理由（`not_sent`）。 */
+export const AUTHORIZATION_UNRECORDED_REASON = "destination_authorization_unrecorded";
 
 export type PayResult =
   /** 上流が課金し、データも返した。 */

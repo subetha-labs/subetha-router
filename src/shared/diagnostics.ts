@@ -85,6 +85,8 @@ export const DIAG_OPS = [
   "read_challenge",
   "svm_settle_follow_up",
   "mpp_solana_follow_up",
+  "svm_refund_payer_owner",
+  "mpp_solana_refund_payer_owner",
   "mpp_solana_send",
   "mpp_solana_send_recovery",
   "mpp_solana_ata",

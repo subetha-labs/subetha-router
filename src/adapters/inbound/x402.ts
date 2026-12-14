@@ -35,7 +35,7 @@ import type {
 } from "../../ports/inbound.js";
 import { readBoundedBody } from "../../net/bounded-body.js";
 import type { DiagnosticsSink } from "../../shared/diagnostics.js";
-import { eip3009AuthorizationOf, eip3009LocallySigned } from "../../shared/eip3009.js";
+import { eip3009AuthorizationOf, eip3009LocallySigned, eip3009PayerOf } from "../../shared/eip3009.js";
 import { emitInboundRoundTrip, inboundDiagnosticsOn, verifyResponseClassOf, withInboundDiagScope, type SettleResponseClass } from "./inbound-diagnostics.js";
 import { bodyHashOf } from "./seller-proof.js";
 
@@ -464,7 +464,13 @@ export function createX402Inbound(options: X402InboundOptions): InboundRail {
         const outcome = kind === "circle" ? settleOutcomeCircle(offer, status, json) : settleOutcomeX402(offer, status, json);
         // 支払いイベントの識別子（秘匿購入の二重一意性 FR-Z06 (b)）: facilitator に送った payload の authorization `nonce`。結果の決め方は変えない。
         const eventId = authorizationNonceOf(paymentPayload);
-        const { result, response } = outcome.result.outcome === "settled" && eventId !== undefined ? { ...outcome, result: { ...outcome.result, eventId } } : outcome;
+        // 返金先（`docs/refund-design.md` §3.1）: facilitator に送って settle が成立した payload の EIP-3009 `from`（引き落とされたアドレスそのもの）。
+        // facilitator の応答の `payer` は使わない。読めなければ欄ごと省く。結果の決め方は変えない。
+        const payer = eip3009PayerOf(isRecord(paymentPayload) ? paymentPayload["payload"] : undefined);
+        const { result, response } =
+          outcome.result.outcome === "settled" && (eventId !== undefined || payer !== undefined)
+            ? { ...outcome, result: { ...outcome.result, ...(eventId === undefined ? {} : { eventId }), ...(payer === undefined ? {} : { payer }) } }
+            : outcome;
         if (diagOn) emitInboundRoundTrip(diagnostics, { stage: "source_settle", facilitator: kind, network: offer.network, response, httpStatus: status, json, elapsedMs });
         return result;
       });

@@ -163,7 +163,19 @@ function viewHeaders(view: HandoverPaymentView): Record<string, string> {
   };
 }
 
-/** 説明の応答に載せる開示の全項（プロファイルごとの項の和。`id` で 1 つにまとめる）。 */
+/**
+ * 和の中で、入口ごとに返金の扱いが違うときだけ足す文（上流が MPP の入口と、手作業の返金を案内する x402 の入口が同じ配備にある）。
+ * 和だけを読んだ client が、手作業の返金の文を MPP の入口にも当てはめないようにする（`docs/handover-mpp-upstream-design.md` §7、レビュー R-i M4）。
+ */
+export const HANDOVER_REFUND_SCOPE_DISCLOSURE: HandoverDisclosure = Object.freeze({
+  id: "refund_terms_differ_by_entry",
+  text: "Refund terms differ by entry: read the disclosures of the profile you pay through. The manual refund applies only to entries whose profile lists it; entries whose upstream is MPP do not refund.",
+});
+
+/**
+ * 説明の応答に載せる開示の全項（プロファイルごとの項の和。`id` で 1 つにまとめる）。
+ * 手作業の返金の文と、MPP の入口の「返金は無い」の両方が和に入るときだけ、先頭に入口ごとの違いの文を足す（それ以外の和は今までと同じ）。
+ */
 export function allHandoverDisclosuresOf(profiles: readonly { readonly disclosures: readonly HandoverDisclosure[] }[]): HandoverDisclosure[] {
   const seen = new Set<string>();
   const out: HandoverDisclosure[] = [];
@@ -174,6 +186,7 @@ export function allHandoverDisclosuresOf(profiles: readonly { readonly disclosur
       out.push(disclosure);
     }
   }
+  if (seen.has("refund_manual_only_if_no_credential_usable") && seen.has("no_refund_mpp")) out.unshift(HANDOVER_REFUND_SCOPE_DISCLOSURE);
   return out;
 }
 

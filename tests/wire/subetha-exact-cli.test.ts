@@ -55,7 +55,7 @@ test("AC-1: R1 の一覧 → quote（facilitator の注文）→ 署名 → purc
   expect(((await (await fetch(`${h.upstream.baseUrl}/calls`)).json()) as { payCalls: number }).payCalls).toBe(1);
   // journal の行の順序と ledger の行。
   const events = (await h.journal()).filter((r) => r.paymentId === quote.body.paymentId).map((r) => r.event);
-  expect(events).toEqual(["created", "source_pending", "budget_reserved", "source_settled", "source_released", "destination_pending", "delivered", "source_completed"]);
+  expect(events).toEqual(["created", "source_pending", "budget_reserved", "source_settled", "source_released", "destination_pending", "destination_authorization", "delivered", "source_completed"]);
   const created = (await h.journal()).find((r) => r.event === "created")!;
   expect((created.patch["source"] as Record<string, unknown>)["settleWindow"]).toBe(offer.extra.expiresAt);
   // 同じ requestId の再 quote は core が文書を返す（createOffer を呼ばない）ので ledger の attempt は 1 つ。

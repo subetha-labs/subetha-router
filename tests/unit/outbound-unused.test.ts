@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
-import { authorizationStateCalldata, checkUnused, httpRpc, main, recordedAuthorizationOf, type Rpc } from "../../tools/outbound-unused.js";
+import { authorizationStateCalldata, checkAllUnused, checkUnused, httpRpc, main, recordedAuthorizationOf, recordedAuthorizationsOf, type Rpc } from "../../tools/outbound-unused.js";
 
 const PAYMENT = "pay-1";
 const SENT = { network: "eip155:84532", asset: "0x036CbD53842c5426634e7929541eC2318f3dCF7e", from: "0x5d78CBD6fFA81a5dBe435ccfC79271a0F6a42274", nonce: `0x${"ab".repeat(32)}`, validBefore: "1795676232" };
@@ -145,5 +145,89 @@ describe("U-5: RPC の transport と CLI", () => {
     expect(JSON.parse(out.pop()!)).toMatchObject({ result: "too_early" });
     expect(await main(["--journal", journal, "--payment", PAYMENT])).toBe(2);
     expect(await main(["--journal", journal, "--payment", PAYMENT, "--rpc", url])).toBe(2);
+  });
+});
+
+describe("`--all`: 署名の前の記録の行も読む（`docs/refund-design.md` §4.2・§7.2）", () => {
+  const SECOND = { ...SENT, nonce: `0x${"cd".repeat(32)}` };
+  const THIRD = { ...SENT, nonce: `0x${"ef".repeat(32)}`, validBefore: String(Number(SENT.validBefore) + 1000) };
+  const cleanup: Array<() => Promise<void>> = [];
+  afterEach(async () => {
+    for (const step of cleanup.splice(0)) await step();
+  });
+  const ALL = [row("created", {}), row("destination_authorization", SECOND), row("handover_authorization", THIRD), row("dest_failed", { outcome: "rejected", authorization: SENT }), row("destination_authorization", SENT), row("destination_authorization", SECOND, "pay-other")].join("\n");
+
+  test("3 種類の行から、組ごとに 1 つ。他の支払いの行は読まない。形の違う記録が 1 つでもあれば undefined", () => {
+    expect(recordedAuthorizationsOf(ALL, PAYMENT)).toEqual([SECOND, THIRD, SENT]);
+    expect(recordedAuthorizationsOf(JOURNAL, PAYMENT)).toEqual([SENT]);
+    expect(recordedAuthorizationsOf(row("created", {}), PAYMENT)).toEqual([]);
+    expect(recordedAuthorizationsOf([ALL, row("destination_authorization", { ...SENT, nonce: "0x12" })].join("\n"), PAYMENT)).toBeUndefined();
+    // 無指定の時の読み方（最後の dest_failed だけ）は変わらない。
+    expect(recordedAuthorizationOf(ALL, PAYMENT)).toEqual(SENT);
+  });
+
+  test("読めない行・行の形でない値が 1 つでもあれば undefined（途中でも、書きかけの最後の 1 行でも。黙って飛ばさない）", async () => {
+    const shape = (patch: unknown, event = "dest_failed", paymentId: unknown = PAYMENT): string => JSON.stringify({ seq: 1, paymentId, event, ...(patch === undefined ? {} : { patch }) });
+    for (const bad of [shape(null), shape(undefined), shape([]), shape("x"), shape(null, "created", "pay-other"), shape({}, "", PAYMENT), shape({}, "created", ""), shape({}, "created", 7), "{not json", "[]", "null", "7",JSON.stringify({ seq: 1, event: "destination_authorization", patch: SENT }), JSON.stringify({ seq: 1, paymentId: PAYMENT, patch: SENT }), '{"seq":9,"paymentId":"pay-1","event":"destination_authoriz']) {
+      expect(recordedAuthorizationsOf([row("dest_failed", { authorization: SENT }), bad, row("created", {})].join("\n"), PAYMENT), bad).toBeUndefined();
+      expect(recordedAuthorizationsOf([row("dest_failed", { authorization: SENT }), bad].join("\n"), PAYMENT), bad).toBeUndefined();
+      const { rpc, calls } = fakeRpc();
+      expect(await checkAllUnused([row("dest_failed", { authorization: SENT }), bad].join("\n"), PAYMENT, rpc)).toEqual([{ paymentId: PAYMENT, result: "no_authorization_recorded" }]);
+      expect(calls).toEqual([]);
+    }
+    // 空行（末尾の改行）は行ではない。
+    expect(recordedAuthorizationsOf(`${JOURNAL}\n`, PAYMENT)).toEqual([SENT]);
+  });
+
+  test("同じ署名の範囲で期限の違う記録は、遅い方を残す（どちらの順でも）。短い方の期限では「未使用」と言わない", async () => {
+    const LONG = { ...SENT, validBefore: String(Number(SENT.validBefore) + 100) };
+    for (const order of [[SENT, LONG], [LONG, SENT]]) {
+      const journal = order.map((entry) => row("destination_authorization", entry)).join("\n");
+      expect(recordedAuthorizationsOf(journal, PAYMENT)).toEqual([LONG]);
+      const between = await checkAllUnused(journal, PAYMENT, fakeRpc({ timestamp: Number(SENT.validBefore) + 50 }).rpc);
+      expect(between.map((entry) => [entry.result, entry.evidence])).toEqual([["too_early", undefined]]);
+    }
+  });
+
+  test("記録ごとに確かめ、network・asset・from・nonce を付けて返す。期限の前の 1 つは too_early のまま", async () => {
+    const { rpc, calls } = fakeRpc({ timestamp: Number(SENT.validBefore) + 100 });
+    const reports = await checkAllUnused(ALL, PAYMENT, rpc);
+    expect(reports.map((entry) => [entry.nonce, entry.result])).toEqual([[SECOND.nonce, "unused_after_expiry"], [THIRD.nonce, "too_early"], [SENT.nonce, "unused_after_expiry"]]);
+    expect(reports[0]).toMatchObject({ paymentId: PAYMENT, network: SENT.network, asset: SENT.asset, from: SENT.from, validBefore: SENT.validBefore, blockHash: HASH });
+    expect(calls.filter((call) => call.method === "eth_call")).toHaveLength(2);
+    expect(await checkAllUnused(row("created", {}), PAYMENT, rpc)).toEqual([{ paymentId: PAYMENT, result: "no_authorization_recorded" }]);
+    expect(await checkAllUnused([ALL, row("handover_authorization", { ...SENT, from: "0x1" })].join("\n"), PAYMENT, rpc)).toEqual([{ paymentId: PAYMENT, result: "no_authorization_recorded" }]);
+  });
+
+  test("CLI: 1 件 1 行。全部が確かめられた時だけ 0", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "ou-"));
+    const journal = path.join(dir, "j.ndjson");
+    writeFileSync(journal, `${ALL}\n`);
+    let timestamp = Number(THIRD.validBefore);
+    const server = createServer((req, res) => {
+      let text = "";
+      req.on("data", (c: Buffer) => (text += c.toString()));
+      req.on("end", () => {
+        const body = JSON.parse(text) as { method: string };
+        const result = body.method === "eth_chainId" ? hex(84532) : body.method === "eth_getBlockByNumber" ? { number: hex(5), hash: HASH, timestamp: hex(timestamp) } : word(0n);
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: 1, result }));
+      });
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    cleanup.push(async () => {
+      await new Promise((r) => server.close(r));
+      rmSync(dir, { recursive: true, force: true });
+      vi.restoreAllMocks();
+    });
+    const url = `http://127.0.0.1:${String((server.address() as { port: number }).port)}/rpc`;
+    const out: string[] = [];
+    vi.spyOn(process.stdout, "write").mockImplementation((chunk) => (out.push(String(chunk)), true));
+    vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    expect(await main(["--journal", journal, "--payment", PAYMENT, "--rpc", url, "--allow-loopback", "--all"])).toBe(0);
+    expect(out.map((line) => (JSON.parse(line) as { result: string }).result)).toEqual(["unused_after_expiry", "unused_after_expiry", "unused_after_expiry"]);
+    out.length = 0;
+    timestamp = Number(SENT.validBefore);
+    expect(await main(["--journal", journal, "--payment", PAYMENT, "--rpc", url, "--allow-loopback", "--all"])).toBe(1);
+    expect(out.map((line) => (JSON.parse(line) as { result: string }).result)).toEqual(["unused_after_expiry", "too_early", "unused_after_expiry"]);
   });
 });
