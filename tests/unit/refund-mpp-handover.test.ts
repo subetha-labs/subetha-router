@@ -386,9 +386,13 @@ describe("store: 印を付けない注文（今の扱いのまま）", () => {
 
   // `rail` の欄を落とした MPP の行。上流の offer の方式が残っている場合（tempo/charge）と、方式も落ちた場合。
   test.each([
-    ["方式は tempo/charge のまま", false],
-    ["方式の欄も無い", true],
-  ])("never R: `rail` の欄を落とした MPP の行（%s）は x402 として読まない。予約の後は U で、予定も、既にある予定への署名の印も断る（レビュー R-i M2・S1）", async (_name, dropScheme) => {
+    ["方式は tempo/charge のまま", "keep"],
+    ["方式の欄も無い", "drop"],
+    ["方式を exact に書き換え（宛先は Tempo のまま）", "exact"],
+    ["方式を exact に書き換え、行の宛先の network と asset も無い", "exact-no-destination"],
+    ["方式を exact に書き換え、行の宛先を x402 の network に書き換え（上流の offer と食い違う）", "exact-other-destination"],
+  ])("never R: `rail` の欄を落とした MPP の行（%s）は x402 として読まない。予約の後は U で、予定も、既にある予定への署名の印も断る（レビュー R-i M2・S1）", async (_name, variant) => {
+    const dropScheme = variant === "drop";
     let { store, journal } = await load();
     const id = "pay-1";
     const patch = createdPatch(1, true);
@@ -402,7 +406,19 @@ describe("store: 印を付けない注文（今の扱いのまま）", () => {
       delete offer["scheme"];
       handover["upstreamOffer"] = offer;
     }
-    await journal.append({ paymentId: id, event: "created", patch: { ...patch, handover: { ...handover, pricing } } });
+    let destination = { ...(patch["destination"] as Record<string, unknown>) };
+    if (variant.startsWith("exact")) {
+      // 上流の offer と、行の宛先に写してある同じ offer の両方を書き換える（2 つが食い違う行は今までも読まない）。
+      const offer = { ...(handover["upstreamOffer"] as Record<string, unknown>), scheme: "exact" };
+      handover["upstreamOffer"] = offer;
+      destination = { ...destination, selectedOffer: offer };
+      if (variant === "exact-no-destination") {
+        delete destination["network"];
+        delete destination["asset"];
+      }
+      if (variant === "exact-other-destination") destination = { ...destination, network: NET, asset: USDC };
+    }
+    await journal.append({ paymentId: id, event: "created", patch: { ...patch, destination, handover: { ...handover, pricing } } });
     ({ store, journal } = await reload());
     expect(store.byPaymentId(id)).toMatchObject({ handoverInvalid: true });
     expect(store.byPaymentId(id)?.handover).toBeUndefined();
@@ -425,6 +441,51 @@ describe("store: 印を付けない注文（今の扱いのまま）", () => {
     expect(journal.records.filter((entry) => entry.event === "refund_signed")).toEqual([]);
     expect(store.refundHeld(KEY)).toBe(true);
     expect(await store.cancelRefund(REFUND_ID)).toMatchObject({ ok: true, refund: { state: "cancelled" } });
+  });
+
+  const MPP_LEGS = [{ network: NET, asset: USDC, amount: TOTAL.mpp }, { network: TEMPO, asset: PATH_USD, amount: "10000" }, { network: TEMPO, asset: PATH_USD, amount: "3000" }];
+  const ONE_LEG = [{ network: NET, asset: USDC, amount: TOTAL.mpp }];
+  test.each<[string, string, unknown[][]]>([
+    ["x402 の network（Base Sepolia）、予約は元の 3 区分", NET, [MPP_LEGS]],
+    ["表に無い network、予約は元の 3 区分", "eip155:999999", [MPP_LEGS]],
+    ["予約は Tempo を含む 2 区分", NET, [MPP_LEGS.slice(0, 2)]],
+    ["予約は Base の 3 区分", NET, [[ONE_LEG[0]!, ONE_LEG[0]!, ONE_LEG[0]!]]],
+    ["予約のガス代の額の形が違う", NET, [[MPP_LEGS[0]!, MPP_LEGS[1]!, { ...MPP_LEGS[2]!, amount: "x" }]]],
+    ["1 区分の予約の後に、元の MPP の予約", NET, [ONE_LEG, MPP_LEGS]],
+  ])("never R: 注文の欄を全部 x402 らしく書き換えても（%s）、MPP の予算の予約の跡が残っていれば読めない注文。U で、予定も署名の印も断る（レビュー R-i M2 の 4・5 回目）", async (_name, network, reservations) => {
+    let { store, journal } = await load();
+    const id = "pay-1";
+    const patch = createdPatch(1, true);
+    const handover = { ...(patch["handover"] as Record<string, unknown>) };
+    const pricing = { ...(handover["pricing"] as Record<string, unknown>) };
+    delete handover["rail"];
+    delete pricing["maxFee"];
+    delete pricing["estimate"];
+    const offer = { ...(handover["upstreamOffer"] as Record<string, unknown>), scheme: "exact", network };
+    handover["upstreamOffer"] = offer;
+    const destination = { ...(patch["destination"] as Record<string, unknown>), network, selectedOffer: offer };
+    await journal.append({ paymentId: id, event: "created", patch: { ...patch, destination, handover: { ...handover, pricing } } });
+    ({ store, journal } = await reload());
+    // ここまでは x402 の行と見分けが付かない（読める）。
+    expect(store.byPaymentId(id)?.handover).toBeDefined();
+    await store.append(id, "source_credential_bound", { digest: "d".repeat(64), payer: PAYER, validBefore: 1_800_000_100 });
+    await store.append(id, "source_pending", {});
+    // MPP の注文の予算の予約: 受信・上流の元本・ガス代の上限の 3 区分（後ろの 2 つは Tempo）。
+    for (const legs of reservations) await journal.append({ paymentId: id, event: "handover_budget_reserved", patch: { reservation: { legs } } });
+    await journal.append({ paymentId: id, event: "source_settled", patch: { txRef: TX, eventId: "0xnonce-1", rv: 1, payer: PAYER } });
+    await journal.append({ paymentId: id, event: "handover_issuance_reserved", patch: { orderDigest: DIGESTS[0], inboundIdentity: "inbound-1" } });
+    await journal.append({ paymentId: id, event: "unknown", patch: { outcome: "unknown", reason: "handover_issue_failed" } });
+    ({ store, journal } = await reload());
+    expect(store.byPaymentId(id)).toMatchObject({ status: "unknown", handoverInvalid: true });
+    expect(store.byPaymentId(id)?.handover).toBeUndefined();
+    const row = candidateOf(store, KEY);
+    expect(row).toBeDefined();
+    expect(row!.class).toBe("U");
+    expect(await store.planRefund(fullPlan(id), env())).toEqual({ ok: false, code: "sibling_unreadable" });
+    await store.append(id, "refund_planned", plannedRow());
+    ({ store, journal } = await reload());
+    expect(await store.markRefundSigned(REFUND_ID)).toEqual({ ok: false, code: "mpp_handover_reserved" });
+    expect(journal.records.filter((entry) => entry.event === "refund_signed")).toEqual([]);
   });
 
   test("対照: 形どおりの x402 の行（方式は exact）は今までどおり読める。予約まで進んで unknown で終わった注文は R で、予定も署名の印も通る", async () => {

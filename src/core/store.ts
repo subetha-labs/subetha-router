@@ -6,6 +6,7 @@
 import { pricingMatches, type ExactPriceRecord } from "../shared/exact-pricing.js";
 import type { InboundOffer } from "../ports/inbound.js";
 import { networkFamilyOf } from "../config.js";
+import { KNOWN_NETWORKS, knownNetworkOf } from "../shared/networks.js";
 import type { MessageReservation, SentAuthorization } from "../ports/outbound.js";
 import type { DestinationOffer } from "../ports/outbound.js";
 import { HANDOVER_TEMPO_MAX_CHALLENGE_ID_BYTES, type HandoverTempoAuthorizationRecord } from "../ports/handover-outbound.js";
@@ -441,6 +442,18 @@ export function handoverFieldsOf(patch: Patch): { readonly handover?: IntentHand
   if (offer === undefined || offer["amount"] !== price.total) return invalid;
   const destination = isPlainRecord(patch["destination"]) ? patch["destination"] : {};
   if (stableJson(destination["selectedOffer"]) !== stableJson(upstreamOffer)) return invalid;
+  if (!mpp) {
+    // `rail` の無い行を x402 と読むには、宛先が x402 で払える所だと行から言えることを要る（方式の語 `exact` だけでは足りない:
+    // MPP の行の `rail` を落として方式を書き換えた行が、x402 として読まれないように。レビュー R-i M2 の 3 回目）。
+    // - 上流の offer に network と asset がある。行の宛先（`destination.network`・`asset`）と同じ
+    // - その network が、MPP でしか払えない所（Tempo）でない。表に無い network は、x402 でないとは言えないので通す（今までの行を読めるように）
+    const offerNetwork = upstreamOffer["network"];
+    const offerAsset = upstreamOffer["asset"];
+    if (typeof offerNetwork !== "string" || offerNetwork === "" || typeof offerAsset !== "string" || offerAsset === "") return invalid;
+    if (destination["network"] !== offerNetwork || typeof destination["asset"] !== "string" || !sameAddress(offerNetwork, destination["asset"], offerAsset)) return invalid;
+    const known = knownNetworkOf(KNOWN_NETWORKS, offerNetwork);
+    if (known !== undefined && !known.outbound.includes("x402")) return invalid;
+  }
   // 受信 offer の束縛（`handover|…`）。束縛を持たない offer はここでは判定しない（束縛そのものは受信 adapter が検証する）。あれば、この注文のものでなければ不可。
   const extra = isPlainRecord(offer["extra"]) ? offer["extra"] : {};
   const binding = extra["routeBinding"];
@@ -642,6 +655,22 @@ function handoverBudgetLegsOf(patch: Patch): NonNullable<IntentHandover["budgetR
     out.push({ network: leg["network"], asset: leg["asset"], amount: leg["amount"] });
   }
   return { legs: out };
+}
+
+/**
+ * 予算の予約の生の行が、上流が MPP の注文のものに見えるか: 区分が 3 つ以上（ガス代の区分）か、MPP でしか払えない network（Tempo）の区分がある。
+ * 形の検査（`handoverBudgetLegsOf`）より前に、読める所だけを見る（額の形が違う区分があっても network は見る）。
+ */
+function rawBudgetLegsLookMpp(patch: Patch): boolean {
+  const reservation = patch["reservation"];
+  const legs = isPlainRecord(reservation) ? reservation["legs"] : undefined;
+  if (!Array.isArray(legs)) return false;
+  if (legs.length > 2) return true;
+  return legs.some((leg: unknown) => {
+    const network = isPlainRecord(leg) ? leg["network"] : undefined;
+    const known = typeof network === "string" ? knownNetworkOf(KNOWN_NETWORKS, network) : undefined;
+    return known !== undefined && !known.outbound.includes("x402");
+  });
 }
 
 /** `pricing.maxFee`・`pricing.estimate` を形どおりに読む。片方でも形が違えば `undefined`（両方無いのも `undefined`）。 */
@@ -942,8 +971,19 @@ function inconsistentTempoAuthorizationOf(base: Intent): Intent {
 function reduceHandover(current: Intent, handover: IntentHandover, event: string, patch: Patch, base: Intent): Intent {
   switch (event) {
     case HANDOVER_BUDGET_RESERVED_EVENT: {
+      // 下の食い違いの検査は、形を読む前の生の行にも、2 行目以降の行にも掛ける（形の違う区分が 1 つある行・先に別の予約がある行で、検査を素通りさせない）。
+      if (handover.rail !== "mpp" && rawBudgetLegsLookMpp(patch)) return inconsistentTempoAuthorizationOf(base);
       const budgetReservation = handover.budgetReservation === undefined ? handoverBudgetLegsOf(patch) : undefined;
-      return budgetReservation === undefined ? current : { ...base, handover: { ...handover, budgetReservation } };
+      if (budgetReservation === undefined) return current;
+      // x402 と読んだ注文（`rail` 無し）の予算の予約は、受信と上流の元本の高々 2 区分で、どちらも x402 で払える network。
+      // ガス代の区分がある（3 区分以上）・MPP でしか払えない network（Tempo）の区分がある行は、上流が MPP の注文の予約:
+      // 注文の欄と食い違うので、この注文を読めない形にする（返金の区分でも開示でも x402 として扱わない。レビュー R-i M2 の 4 回目）。
+      const mppOnlyLeg = budgetReservation.legs.some((leg) => {
+        const known = knownNetworkOf(KNOWN_NETWORKS, leg.network);
+        return known !== undefined && !known.outbound.includes("x402");
+      });
+      if (handover.rail !== "mpp" && (budgetReservation.legs.length > 2 || mppOnlyLeg)) return inconsistentTempoAuthorizationOf(base);
+      return { ...base, handover: { ...handover, budgetReservation } };
     }
     case HANDOVER_RESERVED_EVENT:
       // 形は `#applyRecord` が先に検査済み。最初の行が勝つ。
