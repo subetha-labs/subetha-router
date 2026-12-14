@@ -165,6 +165,10 @@ async function startFixtures(): Promise<Fixtures> {
   // Router の ATA（送信元。残高 1,000,000）・受信の受取 ATA・Solana の Provider の ATA。
   const solRpc = await startSolanaRpc({ mint: MINT, decimals: 6, tls: TLS, atas: [{ address: ata, owner }, { address: solRouterAta, owner: solSigner.address, amount: "1000000" }, { address: solProviderAta, owner: solProvider }, { address: solMppProviderAta, owner: solMppProviderOwner }] });
   closers.push(solRpc.close);
+  // facilitator が送出した取引を RPC の fixture に載せる（x402 Solana 受信の、返金先の確認の `getTransaction` が読む。`docs/refund-design.md` §3.1）。
+  svm.state.onSent = (signature, base64) => {
+    solRpc.state.transactions.set(signature, { base64, err: null, slot: 1, blockTime: Math.floor(Date.now() / 1000) });
+  };
   const solRpcPlain = await startSolanaRpc({ mint: MINT, decimals: 6, shareStateWith: solRpc });
   closers.push(solRpcPlain.close);
   // Provider D（MPP Solana。本物の pay-kit の server、pull、externalId あり）。
@@ -602,13 +606,14 @@ describe("本番と同じ構成で、Arc と Solana から x402 と MPP の上�
     expect(calls.legacy).toEqual({ verify: 0, settle: 0 });
     // 受信の settle の後の追跡は無い（fixture の confirm は ok）: 起動時の分を除いて RPC 0。起動時は x402 受信の ATA 1 ＋ 送信の静的の宛先 ATA（tempo-sol）1 ＋
     // MPP Solana 受信の ATA 1 ＋ MPP Solana 送信の静的の宛先 ATA（base-solmpp・tempo-solmpp）2 = 5。
-    expect(solRpcCallsSince(fixtures, router)).toBe(0);
+    // Solana の受信だけ、settle の後に返金先の確認の `getTransaction` を 1 回読む（送金元の token account の持ち主。`docs/refund-design.md` §3.1）。
+    expect(fixtures.solRpc.calls.slice(router.rpcCallsAtStart).map((c) => c.method)).toEqual(source === "sol" ? ["getTransaction"] : []);
     expect(router.rpcCallsAtStart).toBe(5);
     if (source === "arc") expect(fixtures.circle.seen.proofFailures).toEqual([]);
     expect(outboundCalls(fixtures)).toEqual(destination === "x402" ? { x402Payments: 1, mppSends: 0, mppCredentials: 0 } : { x402Payments: 0, mppSends: 1, mppCredentials: 1 });
     expect(providerPayments(fixtures)).toEqual({ arcPayments: 0, solPayments: 0 });
-    // 接続先は fixture の中の該当だけ（facilitator・上流・送信の RPC）。
-    const expected = new Set<string>([source === "arc" ? HOSTS.circle : HOSTS.svm, destination === "x402" ? HOSTS.x402 : HOSTS.mpp, ...(destination === "mpp" ? [HOSTS.tempoRpc] : [])]);
+    // 接続先は fixture の中の該当だけ（facilitator・上流・送信の RPC。Solana の受信は、返金先の確認で Solana の RPC も）。
+    const expected = new Set<string>([source === "arc" ? HOSTS.circle : HOSTS.svm, destination === "x402" ? HOSTS.x402 : HOSTS.mpp, ...(destination === "mpp" ? [HOSTS.tempoRpc] : []), ...(source === "sol" ? [HOSTS.solRpc] : [])]);
     expect(new Set(fixtures.dialed)).toEqual(expected);
     // 結果の保存と再読取（動的は ownerKey つき）。
     const status = await router.client().status(quote.paymentId, quote.ownerKey);
@@ -673,7 +678,10 @@ describe("MPP Solana の行列（要件 §7）: 受信 MPP Solana（I-1〜I-4）
     // 送信 MPP Solana: 残高 1（getTokenAccountBalance）+ 動的なら quote の宛先 ATA 1（purchase の読み直しは覚えた存在を使う）+ 送る直前の ATA 1 + blockhash 1 + 領収の getTransaction 1。
     const routerRpc = fixtures.solRpc.calls.slice(router.rpcCallsAtStart).map((c) => c.method).sort();
     const expectedRpc: string[] = [];
-    if (source === "solmpp") expectedRpc.push(...(mode === "transaction" ? ["sendTransaction", "getSignatureStatuses"] : ["getTransaction"]));
+    // transaction 型は確定の後に、返金先の確認の getTransaction を 1 回足す（signature 型は verify の読みを使い、足さない）。
+    if (source === "solmpp") expectedRpc.push(...(mode === "transaction" ? ["sendTransaction", "getSignatureStatuses", "getTransaction"] : ["getTransaction"]));
+    // x402 Solana 受信（O-10）も、settle の後に返金先の確認の getTransaction を 1 回。
+    if (source === "sol") expectedRpc.push("getTransaction");
     if (destination === "solmpp") expectedRpc.push("getTokenAccountBalance", ...(kind === "dynamic" ? ["getAccountInfo"] : []), "getAccountInfo", "getLatestBlockhash", "getTransaction");
     // x402 Solana 送信（既存の adapter。本 PR では変えない）は動的の 402 の読み直しごとに宛先 ATA を読む: quote 1 + purchase の読み直し 2 + 送る直前 1 = 4。
     if (destination === "sol") expectedRpc.push("getTokenAccountBalance", ...(kind === "dynamic" ? ["getAccountInfo", "getAccountInfo", "getAccountInfo"] : []), "getAccountInfo", "getLatestBlockhash");
@@ -1121,9 +1129,9 @@ describe("T11: Solana の settle が settlement_pending（署名つき）でも�
     expect(inboundCalls(fixtures).svm).toEqual({ verify: 1, settle: 1, supported: 1 });
     const polls = fixtures.solRpc.calls.filter((c) => c.method === "getSignatureStatuses");
     expect(polls).toHaveLength(2);
-    // 起動時の RPC（受信の ATA 1・送信の静的の宛先 ATA 1）の後は追跡の 2 回だけ。
+    // 起動時の RPC（受信の ATA 1・送信の静的の宛先 ATA 1）の後は追跡の 2 回と、返金先の確認の getTransaction 1 回だけ。
     expect(router.rpcCallsAtStart).toBe(5); // 起動時の ATA の読み（x402 受信 1・tempo-sol 1・MPP Solana 受信 1・base-solmpp/tempo-solmpp 2）
-    expect(fixtures.solRpc.calls.slice(router.rpcCallsAtStart).map((c) => c.method)).toEqual(["getSignatureStatuses", "getSignatureStatuses"]);
+    expect(fixtures.solRpc.calls.slice(router.rpcCallsAtStart).map((c) => c.method)).toEqual(["getSignatureStatuses", "getSignatureStatuses", "getTransaction"]);
     expect(fixtures.dialed.slice(dialedBefore)).toContain(HOSTS.solRpc);
     expect(router.notes.filter((n) => n.includes("svm_settle_followed_up"))).toEqual([`router: facilitator diagnostic svm_settle_followed_up (${kind === "static" ? `routes.${id}` : `dynamic.profiles.${id}`})`]);
     const signature = String((fixtures.svm.seen.lastSettle as { transaction: string }).transaction);
@@ -1226,11 +1234,12 @@ describe("送信: 公開する組（静的 O-1 Base → Arc・O-4 Tempo → Sola
       expect(new Set(methods)).toEqual(new Set(["getTokenAccountBalance", "getLatestBlockhash", "getAccountInfo"]));
       expect(fixtures.solProvider.seen.paid[0]!.transactionBase64).toBeDefined();
     } else {
-      expect(solRpcCallsSince(fixtures, router)).toBe(0);
+      // Solana の受信（O-6）だけ、返金先の確認の getTransaction を 1 回。
+      expect(fixtures.solRpc.calls.slice(router.rpcCallsAtStart).map((c) => c.method)).toEqual(source === "sol" ? ["getTransaction"] : []);
     }
     // 接続先: 受信（Base は legacy の facilitator、Tempo は tempoRpc、Arc は Circle、Solana は svm）と送信（Provider。Solana は RPC も）。
     const sourceHost = source === "base" ? HOSTS.legacy : source === "tempo" ? HOSTS.tempoRpc : source === "arc" ? HOSTS.circle : HOSTS.svm;
-    const expected = new Set<string>([sourceHost, destination === "arc" ? HOSTS.arcProvider : HOSTS.solProvider, ...(destination === "sol" ? [HOSTS.solRpc] : [])]);
+    const expected = new Set<string>([sourceHost, destination === "arc" ? HOSTS.arcProvider : HOSTS.solProvider, ...(destination === "sol" || source === "sol" ? [HOSTS.solRpc] : [])]);
     expect(new Set(fixtures.dialed)).toEqual(expected);
     const status = await router.client().status(quote.paymentId, quote.ownerKey);
     expect(status).toMatchObject({ found: true, projection: { status: "delivered" } });

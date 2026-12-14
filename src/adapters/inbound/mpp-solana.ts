@@ -305,6 +305,7 @@ import { findAssociatedTokenPda } from "@solana-program/token";
 import type { GuardedTransport } from "../../net/guarded-fetch.js";
 import type { CreateOfferRequest, InboundCallContext, InboundRail, SettleResult } from "../../ports/inbound.js";
 import { followSvmSignature, svmSignatureStatusOf as followUpStatusOf } from "./svm-follow-up.js";
+import { readSvmSourceOwner, svmSourceOwnerOf } from "./svm-source-owner.js";
 import { assertAtaAccount, svmFetchJson } from "./x402-svm-startup.js";
 
 /** journal の消費済み署名の読み口（`docs/mpp-solana-design.md` §2.3）。合成が渡し、`startRouter` が store の load の後に bind する。bind の前の `has` は throw。 */
@@ -423,7 +424,16 @@ export function createMppSolanaInbound(options: MppSolanaInboundOptions): MppSol
    * （`signature` 型の payer は送金済み: settle での RPC の失敗や期限の経過を `rejected` = 未払いに写してはいけない。FR-47・SR-M1）。
    * 証拠が無い settle: `transaction` 型は RPC 無しの同じ検査（送出前なので `rejected` は正しい）、`signature` 型は throw（core は `unknown`）。
    */
-  type Evidence = { readonly kind: "transaction" | "signature"; readonly check: Extract<MppSolanaCheck, { ok: true }>; readonly bytes: Uint8Array; readonly keepUntilMs: number };
+  type Evidence = {
+    readonly kind: "transaction" | "signature";
+    readonly check: Extract<MppSolanaCheck, { ok: true }>;
+    readonly bytes: Uint8Array;
+    /** 送金元の token account（署名者の導出 ATA。検査が縛った値）。 */
+    readonly source: string;
+    /** `signature` 型だけ: verify で読んだ取引の記録にある、送金元の token account の持ち主（読めなければ無い）。 */
+    readonly sourceOwner?: string;
+    readonly keepUntilMs: number;
+  };
   const evidence = new Map<string, Evidence>();
   /** 鍵は **offer 全体**（`stableJson`。nonce だけでなく額・externalId・routeBinding も）と wire の hash。同じ nonce で欄を変えた offer には使われない。 */
   function evidenceKeyOf(offer: InboundOffer, credential: PaymentCredential): string | undefined {
@@ -511,7 +521,7 @@ export function createMppSolanaInbound(options: MppSolanaInboundOptions): MppSol
   }
 
   /** verify の共通部分: (1) SDK の HMAC・期限・scope、(2) 型ごとに bytes を得て署名者と ATA を導き、(3) §3.3。 */
-  async function checkCredential(offer: InboundOffer, credential: PaymentCredential, context: InboundCallContext | undefined): Promise<{ readonly ok: true; readonly kind: "transaction" | "signature"; readonly check: Extract<MppSolanaCheck, { ok: true }>; readonly bytes: Uint8Array } | { readonly ok: false }> {
+  async function checkCredential(offer: InboundOffer, credential: PaymentCredential, context: InboundCallContext | undefined): Promise<{ readonly ok: true; readonly kind: "transaction" | "signature"; readonly check: Extract<MppSolanaCheck, { ok: true }>; readonly bytes: Uint8Array; readonly source: string; readonly sourceOwner?: string } | { readonly ok: false }> {
     const current = ready();
     const wire = credential.payload["credential"];
     if (typeof wire !== "string" || wire === "") return { ok: false };
@@ -531,6 +541,7 @@ export function createMppSolanaInbound(options: MppSolanaInboundOptions): MppSol
     if (payload === undefined) return { ok: false };
     const routeId = context?.routeId ?? "-";
     let bytes: Uint8Array;
+    let chainReply: Record<string, unknown> | undefined;
     if (payload.type === "transaction") {
       bytes = payload.bytes;
     } else {
@@ -544,6 +555,7 @@ export function createMppSolanaInbound(options: MppSolanaInboundOptions): MppSol
       const issuedAt = offer.extra.expiresAt - offer.maxTimeoutSeconds;
       if (read.blockTime === null || read.blockTime < issuedAt || read.blockTime > offer.extra.expiresAt) return { ok: false };
       bytes = read.bytes;
+      chainReply = reply;
     }
     const signer = signerOf(bytes);
     if (signer === undefined) return { ok: false };
@@ -556,7 +568,21 @@ export function createMppSolanaInbound(options: MppSolanaInboundOptions): MppSol
     const check = checkMppSolanaTransaction(bytes, current, offer.amount, externalId, signerAta);
     if (!check.ok) return { ok: false };
     if (payload.type === "signature" && check.signature !== payload.signature) return { ok: false };
-    return { ok: true, kind: payload.type, check, bytes };
+    // 返金先の根拠（`docs/refund-design.md` §3.1）: `signature` 型は、今読んだ取引の記録から送金元の token account の持ち主も読んでおく
+    // （読めなくても verify の結果は変えない。settle は RPC を呼び直さない）。
+    const owned = chainReply === undefined ? undefined : svmSourceOwnerOf(chainReply, { signature: check.signature, source: signerAta, mint: current.mint, tokenProgram: current.tokenProgram });
+    return { ok: true, kind: payload.type, check, bytes, source: signerAta, ...(owned?.kind === "owner" ? { sourceOwner: owned.owner } : {}) };
+  }
+
+  /**
+   * 返金先（`docs/refund-design.md` §3.1）。検査は「署名者 1 つ = 転送の authority、送金元 = 署名者の導出 ATA」を縛るが、ATA のアドレスは持ち主を示さない
+   * （持ち主を付け替えた口座では署名者は委任にすぎない）。取引の記録で送金元の持ち主が署名者である時だけ、署名者を返す。settle の結果は変えない。
+   */
+  async function withPayer(result: SettleResult, signer: string, source: string, routeId: string): Promise<SettleResult> {
+    if (result.outcome !== "settled") return result;
+    const current = ready();
+    const owner = await readSvmSourceOwner({ rpc, signature: result.txRef, source, mint: current.mint, tokenProgram: current.tokenProgram, routeId, operation: "mpp_solana_refund_payer_owner", requestTimeoutMs: rpcTimeoutMs, clock, sleep });
+    return owner === signer ? { ...result, payer: signer } : result;
   }
 
   /** `transaction` 型の settle（§3.5）: 消費済み → 送出 1 回 → error なら status 1 回 → 追跡 → 行。 */
@@ -675,7 +701,7 @@ export function createMppSolanaInbound(options: MppSolanaInboundOptions): MppSol
       const checked = await checkCredential(offer, credential, context);
       if (!checked.ok) return { isValid: false };
       const key = evidenceKeyOf(offer, credential);
-      if (key !== undefined) remember(key, offer, { kind: checked.kind, check: checked.check, bytes: checked.bytes });
+      if (key !== undefined) remember(key, offer, { kind: checked.kind, check: checked.check, bytes: checked.bytes, source: checked.source, ...(checked.sourceOwner === undefined ? {} : { sourceOwner: checked.sourceOwner }) });
       // `signature` 型は payer が送出済み（chain で確かめた）= 資金は動いている。`transaction` 型はまだ（Router が settle で送出する）。
       return { isValid: true, fundsMoved: checked.kind === "signature" };
     },
@@ -700,13 +726,15 @@ export function createMppSolanaInbound(options: MppSolanaInboundOptions): MppSol
         // `transaction` 型: RPC 無しの同じ検査（まだ送出していないので `rejected` は未払いの宣言として正しい）。
         const checked = await checkCredential(offer, credential, context);
         if (!checked.ok) return { outcome: "rejected", reason: "source_rejected" };
-        held = { kind: checked.kind, check: checked.check, bytes: checked.bytes };
+        held = { kind: checked.kind, check: checked.check, bytes: checked.bytes, source: checked.source, ...(checked.sourceOwner === undefined ? {} : { sourceOwner: checked.sourceOwner }) };
       }
       if (held.kind === "signature") {
         hooks.beforeSettled?.();
-        return { outcome: "settled", txRef: held.check.signature };
+        // 返金先（`docs/refund-design.md` §3.1）: verify で読んだ取引の記録で、送金元の token account の持ち主が署名者だった時だけ（RPC は呼び直さない）。
+        return { outcome: "settled", txRef: held.check.signature, ...(held.sourceOwner === held.check.signer ? { payer: held.check.signer } : {}) };
       }
-      return settleTransaction(held.bytes, held.check.signature, routeId);
+      // `transaction` 型: Router が送出して確定を見た後、その取引の記録を読む。
+      return withPayer(await settleTransaction(held.bytes, held.check.signature, routeId), held.check.signer, held.source, routeId);
     },
   };
 }

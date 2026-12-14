@@ -214,6 +214,8 @@ describe("npm run sign → Router の MPP Solana 受信 → settled（AC-19）",
     expect(b.rpc.calls.slice(mark)).toEqual([
       { method: "sendTransaction", params: [base64, SEND_OPTIONS] },
       { method: "getSignatureStatuses", params: [[signature], { searchTransactionHistory: true }] },
+      // 確定の後、返金先の確認のために取引の記録を 1 回読む（送金元の token account の持ち主。`docs/refund-design.md` §3.1）。
+      { method: "getTransaction", params: [signature, { commitment: "confirmed", maxSupportedTransactionVersion: 0, encoding: "base64" }] },
     ]);
     expect(b.rpc.state.sent).toEqual([base64]);
     expect(b.core.status(quote.paymentId, "judge")?.source.txRef).toBe(signature);

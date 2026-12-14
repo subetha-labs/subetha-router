@@ -107,6 +107,33 @@ export function routeListBody(config: RouterConfig, canonicalBaseUrl: string, x4
       },
     })),
     ...(handover === undefined ? {} : { handover: handoverListingOf(handover, canonicalBaseUrl) }),
+    // 返金の方針（`docs/refund-requirements.md` FR-R8・FR-R9）。`manual` の配備だけ。無指定・`none` の一覧は byte 単位で今までと同じ。
+    ...(config.refunds?.policy === "manual" ? { refunds: refundPolicyListingOf(config.refunds.contact ?? "") } : {}),
+  };
+}
+
+/**
+ * 返金の方針の案内（固定の文。`manual` の配備の一覧に出す）。見積もりごとの `disclosures` の `refundOnFailure: false` は
+ * 「上流に払ったうえでデータが返らなかった場合」のことで、この方針でも変わらない。
+ */
+export const REFUND_POLICY_TERMS: readonly string[] = Object.freeze([
+  "If the Router paid the upstream and no usable data came back, nothing is refunded.",
+  "If the Router did not pay the upstream after your payment settled, the operator refunds the full amount by hand after checking the chain. This is not automatic and takes time.",
+  "With credential handover, nothing is refunded while a credential issued for your payment can still be used, or after it was used.",
+  "A refund is not a guarantee: a payment that cannot be confirmed on chain is not refunded.",
+  "Refunds go only to the address the payment was taken from.",
+  "Payments in zUSDC and private purchases are not covered.",
+  "The statuses paid_data_unavailable, unknown and awaiting_payment are not proof that nothing was paid.",
+]);
+
+export function refundPolicyListingOf(contact: string): Record<string, unknown> {
+  return {
+    policy: "manual",
+    contact,
+    /** 申告のときに伝えるもの（FR-R8）。 */
+    claimWith: ["paymentId", "inbound transaction", "sender address"],
+    claimWithinDays: 90,
+    terms: REFUND_POLICY_TERMS,
   };
 }
 
@@ -346,5 +373,9 @@ export function projectionBody(projection: Projection): unknown {
     ...(projection.private === undefined ? {} : { private: projection.private }),
     // credential handover の購入だけ（`docs/credential-handover-design.md` §7）。署名の値・注文の値は core の射影に無い。
     ...(projection.handover === undefined ? {} : { handover: projection.handover }),
+    // 返金の行がある購入だけ（`docs/refund-design.md` §9）。宛先・根拠は core の射影に無い。欄を 1 つずつ写す。
+    ...(projection.refund === undefined
+      ? {}
+      : { refund: { state: projection.refund.state, amount: projection.refund.amount, asset: projection.refund.asset, network: projection.refund.network, ...(projection.refund.txRef === undefined ? {} : { txRef: projection.refund.txRef }) } }),
   };
 }

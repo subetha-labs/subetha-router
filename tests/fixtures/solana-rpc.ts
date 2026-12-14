@@ -74,6 +74,11 @@ export interface SolanaRpcState {
   sent: string[];
   /** `getTransaction` が返す transaction（署名 → 内容）。`sendTransaction` の `ok`／`already-processed` が登録し、試験が直接も置ける。 */
   transactions: Map<string, { base64: string; err: unknown; slot: number; blockTime: number | null }>;
+  /**
+   * `getTransaction` の `meta.preTokenBalances` の、送金元の token account の持ち主（返金先の確認の試験用）。
+   * 未設定 = 転送の authority（持ち主が自分で払った形）。アドレス = その持ち主（authority は委任）。`omit` = 行を返さない。`no-owner` = `owner` の欄が無い（古い RPC）。
+   */
+  sourceOwner?: string | "omit" | "no-owner";
   /** 応答を返す前に待つ合図（試験が順序を固定するための barrier）。`undefined` なら待たない。 */
   gate: (() => Promise<void>) | undefined;
   redirectTo: string | undefined;
@@ -143,6 +148,28 @@ export function parsedTransactionOf(base64: string): unknown {
   const readonlyNonSigners = compiled.header.numReadonlyNonSignerAccounts;
   const accountKeys = keys.map((pubkey, index) => ({ pubkey, signer: index < signerCount, writable: index < signerCount ? index < signerCount - readonlySigners : index < keys.length - readonlyNonSigners, source: "transaction" }));
   return { signatures, message: { accountKeys, instructions, recentBlockhash: String(compiled.lifetimeToken) } };
+}
+
+/**
+ * `meta.preTokenBalances`（取引の直前の token account の状態）: `TransferChecked` の送金元の 1 行だけ。持ち主は既定で authority。
+ * 本物の RPC は宛先の行も返すが、Router が読むのは送金元の行だけ。
+ */
+export function preTokenBalancesOf(base64: string, sourceOwner: string | undefined): unknown[] {
+  if (sourceOwner === "omit") return [];
+  try {
+    const parsed = parsedTransactionOf(base64) as { message: { accountKeys: { pubkey: string }[]; instructions: { programId: string; parsed?: unknown }[] } };
+    for (const ix of parsed.message.instructions) {
+      const body = ix.parsed as { type?: string; info?: { source: string; mint: string; authority: string; tokenAmount: { amount: string; decimals: number } } } | undefined;
+      if (typeof body !== "object" || body === null || body.type !== "transferChecked" || body.info === undefined) continue;
+      const accountIndex = parsed.message.accountKeys.findIndex((key) => key.pubkey === body.info!.source);
+      if (accountIndex < 0) return [];
+      const uiTokenAmount = { amount: "1000000", decimals: body.info.tokenAmount.decimals, uiAmount: null, uiAmountString: uiAmountStringOf("1000000", body.info.tokenAmount.decimals) };
+      return [{ accountIndex, mint: body.info.mint, ...(sourceOwner === "no-owner" ? {} : { owner: sourceOwner ?? body.info.authority }), programId: ix.programId, uiTokenAmount }];
+    }
+    return [];
+  } catch {
+    return [];
+  }
 }
 
 export async function startSolanaRpc(accounts: SolanaRpcAccounts): Promise<SolanaRpcFixture> {
@@ -288,7 +315,8 @@ export async function startSolanaRpc(accounts: SolanaRpcAccounts): Promise<Solan
         }
         const transaction = encoding === "base64" ? [base64, "base64"] : parsedTransactionOf(known.base64);
         const err = encoding === "base64" && state.transactionBase64Reply === "err" ? { InstructionError: [2, "Custom"] } : known.err;
-        const result: Record<string, unknown> = { slot: known.slot, blockTime: known.blockTime, version: 0, transaction, meta: { err, fee: 5000, preBalances: [], postBalances: [], innerInstructions: [], logMessages: [], preTokenBalances: [], postTokenBalances: [], rewards: [], computeUnitsConsumed: 1 } };
+        const preTokenBalances = preTokenBalancesOf(known.base64, state.sourceOwner);
+        const result: Record<string, unknown> = { slot: known.slot, blockTime: known.blockTime, version: 0, transaction, meta: { err, fee: 5000, preBalances: [], postBalances: [], innerInstructions: [], logMessages: [], preTokenBalances, postTokenBalances: [], rewards: [], computeUnitsConsumed: 1 } };
         if (encoding === "base64" && state.transactionBase64Reply === "no-slot") delete result["slot"];
         reply(result, id);
         return;

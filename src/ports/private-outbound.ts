@@ -7,7 +7,7 @@
  */
 
 import type { GuardedTransport } from "../net/guarded-fetch.js";
-import type { DestinationOffer, FeeEstimate, UpstreamTarget } from "./outbound.js";
+import type { DestinationOffer, FeeEstimate, RecordAuthorization, UpstreamTarget } from "./outbound.js";
 
 /** 探りの結果。`challenge` は adapter 内の不透明な handle（再照合で得たものを発行に渡す。発行は HTTP の発見をしない）。 */
 export interface PrivateDiscovery {
@@ -43,6 +43,11 @@ export interface IssueCredentialArgs {
   readonly deadlineMs: number;
   /** Tempo だけ: quote が決めた署名時の手数料の上限（cap）。無ければ発行しない。 */
   readonly maxFee?: string;
+  /**
+   * 署名の前の記録（`docs/refund-design.md` §4.2）。x402（EVM）の発行は、署名器へ渡す直前にこれを呼び、`recorded` の時だけ署名する。
+   * credential handover の core が渡す。秘匿購入の発行は渡さない（返金の範囲外）。
+   */
+  readonly recordAuthorization?: RecordAuthorization;
 }
 
 export interface PrivateOutboundRail {

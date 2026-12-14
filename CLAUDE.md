@@ -251,7 +251,9 @@ The steps differ from the static ones in these ways:
    Router refuses with `fee_too_high` if the chain fee rises above the cap before it signs, even after the
    inbound payment settled). Say plainly what `subject.disclosures` says:
    the operator has not verified the destination; **nothing is refunded**, neither when the upstream takes
-   the payment and returns no usable data nor when the Router itself refuses after your funds moved;
+   the payment and returns no usable data nor when the Router itself refuses after your funds moved
+   (this is the testnet text; a deployment whose `GET /v1/routes` carries a `refunds` block follows the
+   terms listed there — manual refund only when the Router did not pay the upstream; `docs/refund-requirements.md`);
    only an `application/json` object up to 256 KiB is delivered (anything else ends as "paid, no data").
    If `fundsMoveOnCredential` is true (paying over MPP), approval must come **before** `npm run sign`, and
    the Router may still refuse after the funds moved (expired quote, upstream changed, feature disabled,

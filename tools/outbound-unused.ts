@@ -2,7 +2,10 @@
  * 上流が 402 で断った支払いの EIP-3009 の `authorization` が、上流で使われていないことを確かめる（運用者の道具。読むだけ）。
  * `docs/outbound-rejected-unused-check.md` U-4。journal にも chain にも書かない。
  *
- *   npm run outbound:unused -- --journal <path> --payment <paymentId> --rpc <https URL> [--allow-loopback]
+ *   npm run outbound:unused -- --journal <path> --payment <paymentId> --rpc <https URL> [--allow-loopback] [--all]
+ *
+ * `--all`（`docs/refund-design.md` §4.2・§7.2）: 署名の前の記録の行（`destination_authorization`・`handover_authorization`）と `dest_failed` の記録の**全部**を、
+ * 1 件 1 行で確かめる。各行は network・asset・from・nonce を持つ（返金の `plan` の `evidence.unused` に貼る）。無指定の時の動きは今までと同じ。
  *
  * 結果（1 行の JSON）: `unused_after_expiry`（時刻が validBefore 以上の確定したブロックで未使用 = 上流は受け取っておらず、今後も受け取れない）、
  * `used_or_canceled`（使われたか取り消された。支払いの有無は Transfer で別に確かめる）、`too_early`、`no_authorization_recorded`、`chain_mismatch`、`rpc_error`。
@@ -70,9 +73,86 @@ export function authorizationStateCalldata(from: string, nonce: string): string 
   return `${AUTHORIZATION_STATE_SELECTOR}${"0".repeat(24)}${from.slice(2).toLowerCase()}${nonce.slice(2).toLowerCase()}`;
 }
 
+/** 署名の前の記録の行（`docs/refund-design.md` §4）。patch そのものが記録。 */
+const AUTHORIZATION_ROWS: ReadonlySet<string> = new Set(["destination_authorization", "handover_authorization"]);
+
+function recordedOf(found: unknown): Recorded | undefined {
+  if (typeof found !== "object" || found === null) return undefined;
+  const { network, asset, from, nonce, validBefore } = found as Record<string, unknown>;
+  if (typeof network !== "string" || !NETWORK.test(network)) return undefined;
+  if (typeof asset !== "string" || !ADDRESS.test(asset) || typeof from !== "string" || !ADDRESS.test(from)) return undefined;
+  if (typeof nonce !== "string" || !NONCE.test(nonce) || typeof validBefore !== "string" || !SECONDS.test(validBefore)) return undefined;
+  return { network, asset, from, nonce, validBefore };
+}
+
+/**
+ * その `paymentId` の署名の記録の全部（`--all`。返金の判定は nonce ごとに確認を求める）: `destination_authorization`・`handover_authorization` の行と、
+ * `dest_failed` の行の `authorization`。同じ組（network・asset・from・nonce）は 1 つにまとめる。形の違う記録が 1 つでもあれば `undefined`（全部を確かめたとは言えない）。
+ */
+export function recordedAuthorizationsOf(journalText: string, paymentId: string): readonly Recorded[] | undefined {
+  const out = new Map<string, Recorded>();
+  for (const line of journalText.split("\n")) {
+    if (line.trim() === "") continue;
+    // 読めない行・行の形でない値は、その支払いの署名の記録かもしれない: 飛ばさずに、全体を「確かめられない」にする（書きかけの最後の 1 行も同じ）。
+    let row: unknown;
+    try {
+      row = JSON.parse(line);
+    } catch {
+      return undefined;
+    }
+    if (typeof row !== "object" || row === null || Array.isArray(row)) return undefined;
+    const { paymentId: id, event, patch } = row as Record<string, unknown>;
+    // 行の形は全部を確かめる（`patch` が object でない行も、読めない行として扱う）。どの支払いの行でも同じ。
+    if (typeof id !== "string" || id === "" || typeof event !== "string" || event === "" || typeof patch !== "object" || patch === null || Array.isArray(patch)) return undefined;
+    if (id !== paymentId) continue;
+    let found: unknown;
+    if (AUTHORIZATION_ROWS.has(event)) found = patch;
+    else if (event === "dest_failed" && "authorization" in patch) found = (patch as Record<string, unknown>)["authorization"];
+    else continue;
+    const recorded = recordedOf(found);
+    if (recorded === undefined) return undefined;
+    const key = [recorded.network, recorded.asset.toLowerCase(), recorded.from.toLowerCase(), recorded.nonce.toLowerCase()].join("|");
+    const known = out.get(key);
+    // 同じ署名の範囲で期限が違う記録があれば、遅い方を残す（短い方の期限で「もう使えない」と言わない）。
+    if (known === undefined || BigInt(recorded.validBefore) > BigInt(known.validBefore)) out.set(key, recorded);
+  }
+  return [...out.values()];
+}
+
+export interface UnusedScopeReport extends UnusedReport {
+  readonly network?: string;
+  readonly asset?: string;
+  readonly from?: string;
+  readonly nonce?: string;
+  /** 返金の `plan` の `evidence.unused` に貼る 1 件（未使用と確かめられた時だけ）。 */
+  readonly evidence?: { readonly network: string; readonly asset: string; readonly from: string; readonly nonce: string; readonly result: "unused_after_expiry"; readonly block: { readonly number: string; readonly hash: string; readonly time: string } };
+}
+
+/** 記録の全部を 1 つずつ確かめる。出力の 1 件は、返金の `plan` の `evidence.unused` に貼る値（network・asset・from・nonce・結果・ブロック）を持つ。 */
+export async function checkAllUnused(journalText: string, paymentId: string, rpc: Rpc): Promise<readonly UnusedScopeReport[]> {
+  const all = recordedAuthorizationsOf(journalText, paymentId);
+  if (all === undefined || all.length === 0) return [{ paymentId, result: "no_authorization_recorded" }];
+  const out: UnusedScopeReport[] = [];
+  for (const recorded of all) {
+    const report = await checkRecorded(paymentId, recorded, rpc);
+    const scope = { network: recorded.network, asset: recorded.asset, from: recorded.from, nonce: recorded.nonce };
+    // 未使用と確かめられた時だけ、`evidence.unused` の 1 件をそのまま貼れる形で添える（ブロックの番号と時刻は 10 進の文字列）。
+    const evidence =
+      report.result === "unused_after_expiry" && report.blockNumber !== undefined && report.blockHash !== undefined && report.blockTimestamp !== undefined
+        ? { evidence: { ...scope, result: "unused_after_expiry" as const, block: { number: String(report.blockNumber), hash: report.blockHash, time: String(report.blockTimestamp) } } }
+        : {};
+    out.push({ ...report, ...scope, ...evidence });
+  }
+  return out;
+}
+
 export async function checkUnused(journalText: string, paymentId: string, rpc: Rpc): Promise<UnusedReport> {
   const recorded = recordedAuthorizationOf(journalText, paymentId);
   if (recorded === undefined) return { paymentId, result: "no_authorization_recorded" };
+  return checkRecorded(paymentId, recorded, rpc);
+}
+
+async function checkRecorded(paymentId: string, recorded: Recorded, rpc: Rpc): Promise<UnusedReport> {
   const base = { paymentId, validBefore: recorded.validBefore };
   try {
     const chainId = await rpc("eth_chainId", []);
@@ -151,9 +231,16 @@ export async function main(argv: readonly string[]): Promise<number> {
     process.stderr.write("rpc must be an https URL\n");
     return 2;
   }
+  const settled = (result: UnusedResult): boolean => result === "unused_after_expiry" || result === "used_or_canceled";
+  if (argv.includes("--all")) {
+    // 署名の記録の全部（1 件 1 行）。全部が確かめられた時だけ 0。
+    const reports = await checkAllUnused(readFileSync(journal, "utf8"), paymentId, rpc);
+    for (const entry of reports) process.stdout.write(`${JSON.stringify(entry)}\n`);
+    return reports.every((entry) => settled(entry.result)) ? 0 : 1;
+  }
   const report = await checkUnused(readFileSync(journal, "utf8"), paymentId, rpc);
   process.stdout.write(`${JSON.stringify(report)}\n`);
-  return report.result === "unused_after_expiry" || report.result === "used_or_canceled" ? 0 : 1;
+  return settled(report.result) ? 0 : 1;
 }
 
 if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {

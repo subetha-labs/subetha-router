@@ -22,6 +22,7 @@ import type { DynamicGate, GateLease } from "./dynamic-gate.js";
 import { fingerprintOf, isTerminal, stableJson, toPublicStatus, type Intent } from "./intent.js";
 import { credentialDigestOf, LedgerDuplicateError, LedgerRecordTooLargeError, type LedgerQuote, type QuoteLedger } from "./quote-ledger.js";
 import { capCoversFee, IntentCollisionError, intentFromCreated, type IntentStore } from "./store.js";
+import { refundSettlePatch } from "./inbound-key.js";
 import { classifyTransportError } from "../net/guarded-fetch.js";
 import { eip3009PayerOf } from "../shared/eip3009.js";
 import type { DiagnosticsSink } from "../shared/diagnostics.js";
@@ -843,7 +844,8 @@ export function createDynamicCore(options: DynamicCoreOptions): DynamicCore {
         // an EVM network only (`docs/witness-facts.md` §2). Other rails and ordinary dynamic purchases keep the row as it was.
         // `subetha-exact` carries the same EIP-3009 authorization (zUSDC), so its `from` is recorded the same way (`docs/private-subetha-exact-design.md` §3.4).
         const payer = isPrivateIntent && (profile.sourceRail === "x402" || profile.sourceRail === "subetha-exact") && profile.source.network.startsWith("eip155:") ? eip3009PayerOf(credential.payload) : undefined;
-        await store.append(paymentId, "source_settled", { txRef, ...(isPrivateIntent && typeof eventId === "string" && eventId !== "" ? { eventId } : {}), ...(payer === undefined ? {} : { payer }) });
+        // 返金の記録の欄（`docs/refund-design.md` §3.2）: 版の印と、受信 adapter が検証できた返金先。秘匿購入の上の `payer` は同じ欄で、あればそちらを書く。
+        await store.append(paymentId, "source_settled", { txRef, ...(isPrivateIntent && typeof eventId === "string" && eventId !== "" ? { eventId } : {}), ...refundSettlePatch(settled), ...(payer === undefined ? {} : { payer }) });
       } catch {
         // 静的と同じ（`orchestrator.ts` の settle）: 記録できなければ `unknown` を返し、別の行を書かず、送信を始めない。
         note?.(`source_settled could not be journaled (paymentId=${paymentId}); answering unknown`);

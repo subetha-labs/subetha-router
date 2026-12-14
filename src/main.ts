@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 
 import { createSubethaInbound } from "./adapters/inbound/subetha.js";
 import { createMppInbound } from "./adapters/inbound/mpp.js";
+import { mppClaimRefOf } from "./adapters/inbound/mpp-claim.js";
 import { CIRCLE_DEFAULT_WIRE_TIMEOUT_SECONDS, createX402Inbound, type X402FacilitatorKind } from "./adapters/inbound/x402.js";
 import { createX402SvmInbound, type SvmInboundPolicy } from "./adapters/inbound/x402-svm.js";
 import { resolveSvmInboundPolicy } from "./adapters/inbound/x402-svm-startup.js";
@@ -66,6 +67,7 @@ import { handoverBindingOf, IntentStore, type HandoverRecipient } from "./core/s
 import { createHandoverX402Rail } from "./adapters/outbound/x402-issue.js";
 import { createRouterCore, type RouterCore, type RouterCoreOptions } from "./core/orchestrator.js";
 import { startHttpServer } from "./http/app.js";
+import { REFUND_OPERATOR_TOKEN_MIN_BYTES, startRefundOperator, type RefundOperatorServer } from "./http/refund-operator.js";
 import { createDrainGate, DRAIN_TIMEOUT_MS } from "./shared/drain.js";
 import { currentDiagnosticScopeFrame, NOOP_DIAGNOSTICS, safeEmit, type DiagnosticsSink } from "./shared/diagnostics.js";
 import type { InboundOffer, InboundRail, SellerProofCapability } from "./ports/inbound.js";
@@ -978,7 +980,7 @@ export function composeHandover(config: RuntimeConfig, deps: HandoverComposeDeps
       throw new SignerNotAuthorizedError();
     }
     const own = handover.profiles.filter((profile) => profile.destination.network === network);
-    const rail = createHandoverX402Rail(capability, { profiles: own, transport, denyHosts: deps.denyHosts, operatorAddresses: deps.operatorAddresses });
+    const rail = createHandoverX402Rail(capability, { profiles: own, transport, denyHosts: deps.denyHosts, operatorAddresses: deps.operatorAddresses, requireAuthorizationRecord: true });
     for (const profile of own) rails[profile.profileId] = rail;
   }
   const recipients: HandoverWiring["recipients"] = {
@@ -1089,6 +1091,8 @@ export interface HandoverCoreWiringDeps {
   /** 買い手に示す base URL（`config.http.x402EntryBaseUrl`、無ければ `config.http.canonicalBaseUrl`。`resource.url` の組み立てにだけ使う）。 */
   readonly canonicalBaseUrl: string;
   readonly journalPath: string;
+  /** 返金の方針が `manual` の配備（開示の文の切り替えだけ）。 */
+  readonly refundsManual?: boolean;
   /** 運用者向けの短い記録（固定の語だけ）。 */
   readonly note?: (message: string) => void;
   readonly diagnostics?: DiagnosticsSink;
@@ -1112,6 +1116,7 @@ export function handoverCoreOptionsOf(wiring: HandoverWiring, deps: HandoverCore
         core = createHandoverCore({
           handover: wiring.config,
           canonicalBaseUrl: deps.canonicalBaseUrl,
+          ...(deps.refundsManual === true ? { refundsManual: true } : {}),
           store,
           budget: storage.budget,
           ledger: storage.ledger,
@@ -1351,6 +1356,8 @@ export function composeRails(
       const testnetDeadlines = evmTestnetDeadlinesOf(pair.network);
       const localOutbound = localPlan.outbound.get(pair.network);
       rails[key] = createX402Outbound({
+        // 上流用の署名は、core が渡す記録（`destination_authorization`）を書けた時だけ作る（`docs/refund-design.md` §4.2）。
+        requireAuthorizationRecord: true,
         ...(testnetDeadlines === undefined ? {} : { paidTimeoutMs: testnetDeadlines.outboundPaidMs }),
         upstreams: upstreamsFor(pair.rail, pair.network),
         capability,
@@ -2154,6 +2161,7 @@ async function startRouterComposed(config: RuntimeConfig, capabilities: RouterCa
           // 買い手に示す `resource.url` の基点: 標準の x402 入口と同じく、公開の入口の origin があればそれ（hosted では canonical は内部の URL。`docs/handover-hosted-enable.md` §3）。
           canonicalBaseUrl: config.http.x402EntryBaseUrl ?? config.http.canonicalBaseUrl,
           journalPath: config.journalPath,
+          ...(config.router.refunds?.policy === "manual" ? { refundsManual: true } : {}),
           note: (message) => process.stderr.write(`${message}\n`),
           ...(capabilities.diagnostics === undefined ? {} : { diagnostics: capabilities.diagnostics }),
           ...(capabilities.handoverHooksForTest === undefined ? {} : { hooksForTest: capabilities.handoverHooksForTest }),
@@ -2167,6 +2175,8 @@ async function startRouterComposed(config: RuntimeConfig, capabilities: RouterCa
     outbound: rails.outbound,
     // 拒否の理由を運用者に伝える（固定文のみ。値は渡さない）。
     note: (message) => process.stderr.write(`${message}\n`),
+    // 断った MPP の credential の取引の参照を残す（`docs/refund-design.md` §5）。
+    claimRefOf: mppClaimRefOf,
     ...(rails.balanceOf === undefined ? {} : { balanceOf: rails.balanceOf }),
     ...(rails.exactPricing === undefined ? {} : { exactPricing: rails.exactPricing }),
     ...(rails.dynamic === undefined ? {} : { dynamic: dynamicCoreOptionsOf(rails.dynamic, capabilities, config) }),
@@ -2225,11 +2235,32 @@ async function startRouterComposed(config: RuntimeConfig, capabilities: RouterCa
     }
   }
 
+  // 返金の運用者の口（`docs/refund-design.md` §7.1）: port の指定があり、方針が `manual` で、token（32 バイト以上）がある時だけ。常に 127.0.0.1 の専用の port。
+  // 条件が欠ければ立てない（理由を固定の語で stderr に書く。token の値は書かない）。listen できなければ起動を止める。
+  let refundServer: RefundOperatorServer | undefined;
+  if (config.http.refundOperatorPort !== undefined) {
+    const token = process.env["ROUTER_REFUND_OPERATOR_TOKEN"] ?? "";
+    if (core.refunds.policy() !== "manual") {
+      process.stderr.write("refund operator listener not started: router.refunds.policy is not \"manual\"\n");
+    } else if (Buffer.byteLength(token, "utf8") < REFUND_OPERATOR_TOKEN_MIN_BYTES) {
+      process.stderr.write("refund operator listener not started: ROUTER_REFUND_OPERATOR_TOKEN is missing or shorter than 32 bytes\n");
+    } else {
+      try {
+        refundServer = await startRefundOperator({ refunds: core.refunds, token, port: config.http.refundOperatorPort });
+      } catch (error) {
+        server.stopListening();
+        factsServer?.stopListening();
+        throw error;
+      }
+    }
+  }
+
   process.stdout.write(
     `${JSON.stringify({
       event: "listening",
       port: server.port,
       ...(factsServer === undefined ? {} : { factsPort: factsServer.port }),
+      ...(refundServer === undefined ? {} : { refundOperatorPort: refundServer.port }),
       host: config.http.host,
       mode: config.adapterMode,
       // どの証拠ラベルで走っているかを起動ログに残す（実決済を主張しない）。
@@ -2254,6 +2285,8 @@ async function startRouterComposed(config: RuntimeConfig, capabilities: RouterCa
       drain.close();
       server.stopListening();
       factsServer?.stopListening();
+      // 返金の運用者の口は、進行中の要求（行の追記）を終えてから journal を閉じるために、ここで閉じ切る。
+      await refundServer?.close();
       if (!(await drain.idle(drainTimeoutMs))) {
         // 診断の書き出しは短い上限つき（best effort。`router drain: timeout` の行と exit code は今のまま）。
         await closeDiagnosticsWithin(capabilities.diagnostics);
