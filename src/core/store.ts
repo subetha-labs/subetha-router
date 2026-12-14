@@ -971,19 +971,13 @@ function inconsistentTempoAuthorizationOf(base: Intent): Intent {
 function reduceHandover(current: Intent, handover: IntentHandover, event: string, patch: Patch, base: Intent): Intent {
   switch (event) {
     case HANDOVER_BUDGET_RESERVED_EVENT: {
-      // 下の食い違いの検査は、形を読む前の生の行にも、2 行目以降の行にも掛ける（形の違う区分が 1 つある行・先に別の予約がある行で、検査を素通りさせない）。
-      if (handover.rail !== "mpp" && rawBudgetLegsLookMpp(patch)) return inconsistentTempoAuthorizationOf(base);
-      const budgetReservation = handover.budgetReservation === undefined ? handoverBudgetLegsOf(patch) : undefined;
-      if (budgetReservation === undefined) return current;
       // x402 と読んだ注文（`rail` 無し）の予算の予約は、受信と上流の元本の高々 2 区分で、どちらも x402 で払える network。
       // ガス代の区分がある（3 区分以上）・MPP でしか払えない network（Tempo）の区分がある行は、上流が MPP の注文の予約:
-      // 注文の欄と食い違うので、この注文を読めない形にする（返金の区分でも開示でも x402 として扱わない。レビュー R-i M2 の 4 回目）。
-      const mppOnlyLeg = budgetReservation.legs.some((leg) => {
-        const known = knownNetworkOf(KNOWN_NETWORKS, leg.network);
-        return known !== undefined && !known.outbound.includes("x402");
-      });
-      if (handover.rail !== "mpp" && (budgetReservation.legs.length > 2 || mppOnlyLeg)) return inconsistentTempoAuthorizationOf(base);
-      return { ...base, handover: { ...handover, budgetReservation } };
+      // 注文の欄と食い違うので、この注文を読めない形にする（返金の区分でも開示でも x402 として扱わない。レビュー R-i M2 の 4・5 回目）。
+      // 形を読む前の生の行にも、2 行目以降の行にも掛ける（形の違う区分が 1 つある行・先に別の予約がある行で、検査を素通りさせない）。
+      if (handover.rail !== "mpp" && rawBudgetLegsLookMpp(patch)) return inconsistentTempoAuthorizationOf(base);
+      const budgetReservation = handover.budgetReservation === undefined ? handoverBudgetLegsOf(patch) : undefined;
+      return budgetReservation === undefined ? current : { ...base, handover: { ...handover, budgetReservation } };
     }
     case HANDOVER_RESERVED_EVENT:
       // 形は `#applyRecord` が先に検査済み。最初の行が勝つ。

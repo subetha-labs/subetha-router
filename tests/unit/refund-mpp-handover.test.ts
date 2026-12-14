@@ -488,9 +488,18 @@ describe("store: 印を付けない注文（今の扱いのまま）", () => {
     expect(journal.records.filter((entry) => entry.event === "refund_signed")).toEqual([]);
   });
 
-  test("対照: 形どおりの x402 の行（方式は exact）は今までどおり読める。予約まで進んで unknown で終わった注文は R で、予定も署名の印も通る", async () => {
+  test.each<[string, unknown[] | undefined]>([
+    ["予算の予約の行なし", undefined],
+    ["予算の予約は 1 区分", [{ network: NET, asset: USDC, amount: TOTAL.x402 }]],
+    ["予算の予約は 2 区分（受信と上流の元本）", [{ network: NET, asset: USDC, amount: TOTAL.x402 }, { network: NET, asset: USDC, amount: "10000" }]],
+  ])("対照: 形どおりの x402 の行（方式は exact、%s）は今までどおり読める。予約まで進んで unknown で終わった注文は R で、予定も署名の印も通る", async (_name, legs) => {
     let { store } = await load();
-    const id = await settled(store, 1, TX, false);
+    const id = "pay-1";
+    await store.append(id, "created", createdPatch(1, false));
+    await store.append(id, "source_credential_bound", { digest: "d".repeat(64), payer: PAYER, validBefore: 1_800_000_100 });
+    await store.append(id, "source_pending", {});
+    if (legs !== undefined) await store.append(id, "handover_budget_reserved", { reservation: { legs } });
+    await store.append(id, "source_settled", { txRef: TX, eventId: "0xnonce-1", rv: 1, payer: PAYER });
     expect(await store.reserveHandoverIssuance(id, DIGESTS[0]!, "inbound-1")).toBe("reserved");
     await store.append(id, "unknown", { outcome: "unknown", reason: "handover_issue_failed" });
     ({ store } = await reload());
