@@ -22,9 +22,9 @@ const CONFIGURED_OPERATOR = "0x00000000000000000000000000000000000000c0";
 const DESTINATION = { scheme: "exact", network: FIXTURE_NETWORK, asset: FIXTURE_ASSET, decimals: 6, tokenDomain: { name: "USDC", version: "2" } };
 const COMMON = { rail: "x402", destination: DESTINATION, par: true, maxUpstreamAmount: "100000", fee: { flat: "0", bps: 0, min: "0" } } as const;
 /** `usdc`: この口に専用の受取先を持つ。 */
-const USDC_PROFILE: HandoverProfile = { ...COMMON, profileId: USDC_ID, pay: "usdc", sourceRail: "x402", source: { network: FIXTURE_NETWORK, asset: FIXTURE_ASSET, decimals: 6, payTo: DEDICATED_PAY_TO } };
+const USDC_PROFILE: HandoverProfile = { ...COMMON, profileId: USDC_ID, entry: "usdc", pay: "usdc", sourceRail: "x402", source: { network: FIXTURE_NETWORK, asset: FIXTURE_ASSET, decimals: 6, payTo: DEDICATED_PAY_TO } };
 /** `zusdc`: 受取先を持たない（注文ごとに決まる）。 */
-const ZUSDC_PROFILE: HandoverProfile = { ...COMMON, profileId: ZUSDC_ID, pay: "zusdc", sourceRail: "subetha-exact", source: { network: FIXTURE_NETWORK, asset: FIXTURE_ASSET, decimals: 6 } };
+const ZUSDC_PROFILE: HandoverProfile = { ...COMMON, profileId: ZUSDC_ID, entry: "zusdc", pay: "zusdc", sourceRail: "subetha-exact", source: { network: FIXTURE_NETWORK, asset: FIXTURE_ASSET, decimals: 6 } };
 const URL_GET = "https://test-server.io/v1/paid-snapshot";
 const TARGET = { url: URL_GET, method: "GET" } as const;
 

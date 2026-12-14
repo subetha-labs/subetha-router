@@ -7,11 +7,13 @@
  * - 停止点（`HandoverHooksForTest.stop`）: `HANDOVER_STOP_AT` の点で合図のファイルを書いて永遠に待つ（親が SIGKILL する）
  *
  * env: `ROUTER_*`（通常の設定）、`SUBETHA_TEST_DIAL_MAP`（JSON `{ "<host>": <port> }`）、`SUBETHA_TEST_CA_PATH`（試験用 CA の PEM）、
- *      `HANDOVER_STOP_AT`・`HANDOVER_STOP_SIGNAL`（任意）。
+ *      `HANDOVER_STOP_AT`・`HANDOVER_STOP_SIGNAL`（任意）、`SUBETHA_TEST_TEMPO_RPC_URL`・`SUBETHA_TEST_TEMPO_SIGN_LOG`（任意。上流が MPP のプロファイルの試験）。
  */
-import { readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 
-import { generatePrivateKey } from "viem/accounts";
+import { createClient, http } from "viem";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import { tempoModerato } from "viem/tempo/chains";
 
 import { reportStartupFailure, startRouter, type DynamicTransportHooks, type RouterCapabilities } from "../../src/main.js";
 import { createRealEvmCapability } from "../../tools/real-evm-capability.js";
@@ -52,8 +54,37 @@ async function stop(point: string, paymentId?: string): Promise<void> {
 }
 
 const evm = createRealEvmCapability(generatePrivateKey());
+/**
+ * 上流が MPP の受け渡しの試験（`SUBETHA_TEST_TEMPO_RPC_URL` があるときだけ）: Tempo の能力は起動ごとの乱数鍵（資金なし）と、合成の RPC を指す素の http の client。
+ * RPC の URL は `dependencyUrls` で申告する（上流の宛先にできない）。Router の送出は無い（rail は用意と署名だけ）。
+ */
+const tempoRpcUrl = process.env["SUBETHA_TEST_TEMPO_RPC_URL"] ?? "";
+const tempoKey = tempoRpcUrl === "" ? undefined : privateKeyToAccount(generatePrivateKey());
+/** 元の鍵の `signTransaction` の呼び出しを 1 行ずつ残す（試験が、子をまたいで署名の回数を数える）。値は書かない。 */
+const tempoSignLog = process.env["SUBETHA_TEST_TEMPO_SIGN_LOG"] ?? "";
+/**
+ * rail に渡す account: 元の鍵を包み、鍵の呼び出しの前後に停止点を置く（`tempo_before_key`: 署名の前の記録の後・鍵の前、`tempo_after_key`: 署名の後・結果を返す前）。
+ * 署名の対象には手を加えない。
+ */
+const tempoAccount =
+  tempoKey === undefined
+    ? undefined
+    : ({
+        ...tempoKey,
+        signTransaction: (async (transaction: never, options?: never) => {
+          await stop("tempo_before_key");
+          if (tempoSignLog !== "") appendFileSync(tempoSignLog, "signTransaction\n");
+          const raw = await tempoKey.signTransaction(transaction, options);
+          await stop("tempo_after_key");
+          return raw;
+        }) as typeof tempoKey.signTransaction,
+      } as typeof tempoKey);
+const tempoClient = tempoRpcUrl === "" ? undefined : createClient({ chain: tempoModerato, transport: http(tempoRpcUrl, { retryCount: 0 }) });
 const capabilities: RouterCapabilities = {
   evmSigning: evm.capability("eip155:84532"),
+  ...(tempoAccount === undefined || tempoClient === undefined
+    ? {}
+    : { mppTempo: { chainId: 42_431, account: tempoAccount as never, getClient: () => tempoClient as never, mode: "pull" as const, kind: "real-key" as const }, dependencyUrls: [tempoRpcUrl] }),
   fixtureFacilitators: true,
   knownNetworksForTest: TEST_NETWORKS,
   dynamicTransportHooksForTest: hooks,
@@ -61,5 +92,5 @@ const capabilities: RouterCapabilities = {
   handoverHooksForTest: { stop },
 };
 // Router の送信鍵のアドレス（公開情報。試験が領収の payer と上流用の署名の署名者を照合する）。
-process.stdout.write(`${JSON.stringify({ event: "operator", address: evm.address })}\n`);
+process.stdout.write(`${JSON.stringify({ event: "operator", address: evm.address, ...(tempoAccount === undefined ? {} : { tempoAddress: tempoAccount.address }) })}\n`);
 startRouter(capabilities).catch(reportStartupFailure);

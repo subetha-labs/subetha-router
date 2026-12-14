@@ -1835,6 +1835,7 @@ Router は journal を `flock(2)` で排他する。**同一ホストで 2 つ�
    - `authorization_recorded`: `npm run outbound:unused -- --journal <journal> --payment <paymentId> --rpc <https URL> --all`。**全部**が `unused_after_expiry` になるまで待つ
      （`too_early` は期限の前）。`used_or_canceled` は `Transfer` を確かめ、上流が受け取っていれば返さない。出力の `evidence` を控える。
    - `legacy_row`・`outbound_unrecorded_rail`・`private_issuance_reserved`: Router の送信用のアドレスの取引を、署名を作りえた時刻から期限の上限までの窓で確かめる。確かめられなければ返さない。
+   - `mpp_handover_reserved`: **返さない**。上流が MPP（Tempo）の入口で、Router が署名を作りえた注文。根拠を付けても予定は拒否される（確かめる手順がまだ無い）。
    - `no_payer_recorded`・`payer_disagrees`・`claim_only`: 引き落とされた口座の持ち主をチェーンで確かめる。
 3. 予定: 確認の出力を `evidence` に入れた JSON を作り、`npm run refunds -- plan --port <port> --request <file>`。拒否は理由の語が返る（行は書かれない）。
    予定が書かれると、その受信の支払いは保留に入り、Router は以後その支払いで上流に払わず、署名も発行しない。

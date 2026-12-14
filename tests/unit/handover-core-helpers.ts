@@ -9,7 +9,9 @@ import { readFileSync, readdirSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import path from "node:path";
 
-import { DEFAULT_DYNAMIC_LIMITS, type HandoverConfig, type HandoverLimits, type HandoverProfile } from "../../src/config.js";
+import { DEFAULT_DYNAMIC_LIMITS, type HandoverConfig, type HandoverLimits, type HandoverProfile, type HandoverTempoConfig } from "../../src/config.js";
+import type { HandoverInbound } from "../../src/core/handover-types.js";
+import type { HandoverTempoRail } from "../../src/ports/handover-outbound.js";
 import { Budget } from "../../src/core/budget.js";
 import { DynamicGate } from "../../src/core/dynamic-gate.js";
 import { createHandoverCore, handoverLedgerKeyOf, handoverOrderDigestOf, type HandoverCore, type HandoverCoreDeps, type HandoverHooksForTest, type HandoverPresented } from "../../src/core/handover.js";
@@ -62,6 +64,7 @@ export const BEARER_CANARY = "bearer-canary-eyJ4NDAyVmVyc2lvbiI6Mn0";
 
 export const USDC_PROFILE: HandoverProfile = {
   profileId: USDC_PROFILE_ID,
+  entry: "usdc",
   pay: "usdc",
   sourceRail: "x402",
   source: { network: SRC_NETWORK, asset: USDC, decimals: 6, payTo: HANDOVER_PAY_TO },
@@ -74,6 +77,7 @@ export const USDC_PROFILE: HandoverProfile = {
 
 export const ZUSDC_PROFILE: HandoverProfile = {
   profileId: ZUSDC_PROFILE_ID,
+  entry: "zusdc",
   pay: "zusdc",
   sourceRail: "subetha-exact",
   source: { network: SRC_NETWORK, asset: ZUSDC, decimals: 6 },
@@ -295,6 +299,14 @@ export interface HarnessOptions extends ConfigOverrides {
   readonly reconcileVault?: boolean;
   readonly randomBytes?: (size: number) => Uint8Array;
   readonly gateMaxKeys?: number;
+  /** 上流が MPP の試験用（`handover-mpp-*.test.ts`）。省けば今と同じ。 */
+  readonly outboundMpp?: HandoverTempoRail;
+  /** 足す受信 rail（`profileId` → rail）。 */
+  readonly extraInbound?: Readonly<Record<string, HandoverInbound>>;
+  /** 足す予算のバケット。 */
+  readonly extraBuckets?: readonly { readonly network: string; readonly asset: string; readonly maxTotal: string; readonly maxPerPurchase: string }[];
+  readonly tempo?: HandoverTempoConfig;
+  readonly maxStoredBytes?: number;
 }
 
 export interface Harness {
@@ -335,7 +347,13 @@ export async function openHarness(workDir: string, options: HarnessOptions = {})
   const clock = options.clock ?? new FakeClock();
   const journalPath = path.join(workDir, "journal.ndjson");
   const ledgerDir = path.join(workDir, "handover-ledger");
-  const config = handoverConfig(path.join(workDir, "vault"), options);
+  const baseConfig = handoverConfig(path.join(workDir, "vault"), options);
+  const config: HandoverConfig = {
+    ...baseConfig,
+    ...(options.extraBuckets === undefined ? {} : { budget: { ...baseConfig.budget, buckets: [...baseConfig.budget.buckets, ...options.extraBuckets] } }),
+    ...(options.tempo === undefined ? {} : { tempo: options.tempo }),
+    ...(options.maxStoredBytes === undefined ? {} : { maxStoredBytes: options.maxStoredBytes }),
+  };
   const journal = await openJournal({ journalPath });
   const store = await IntentStore.load(journal);
   const ledger = await QuoteLedger.open({ dir: ledgerDir, now: clock.now, retentionDays: config.limits.ledgerRetentionDays, isPromoted: (quoteId) => store.byQuoteId(quoteId) !== undefined });
@@ -359,8 +377,9 @@ export async function openHarness(workDir: string, options: HarnessOptions = {})
     ledger,
     vault,
     gate,
-    inbound: { [USDC_PROFILE_ID]: { rail: x402, maxTimeoutSeconds: X402_MAX_TIMEOUT_SECONDS }, [ZUSDC_PROFILE_ID]: { rail: exact } },
+    inbound: { [USDC_PROFILE_ID]: { rail: x402, maxTimeoutSeconds: X402_MAX_TIMEOUT_SECONDS }, [ZUSDC_PROFILE_ID]: { rail: exact }, ...options.extraInbound },
     outbound,
+    ...(options.outboundMpp === undefined ? {} : { outboundMpp: options.outboundMpp }),
     now: clock.now,
     nextPaymentId: () => `ho-pay-${randomBytes(4).toString("hex")}-${(seq += 1)}`,
     note: (message) => notes.push(message),

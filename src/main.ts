@@ -21,7 +21,9 @@ import { createX402SvmInbound, type SvmInboundPolicy } from "./adapters/inbound/
 import { resolveSvmInboundPolicy } from "./adapters/inbound/x402-svm-startup.js";
 import { ConsumedSignaturesHolder, createMppSolanaInbound, type MppSolanaInbound, type MppSolanaInboundOptions } from "./adapters/inbound/mpp-solana.js";
 import { createMppOutbound } from "./adapters/outbound/mpp.js";
-import { assertDynamicMppCapability } from "./adapters/outbound/mpp-dynamic.js";
+import { assertDynamicMppCapability, chainFor, chainIdOf, plainHttpTransportOf } from "./adapters/outbound/mpp-dynamic.js";
+import { createHandoverTempoRail } from "./adapters/outbound/handover-tempo.js";
+import type { HandoverTempoRail } from "./ports/handover-outbound.js";
 import { createPrivateMppRail } from "./adapters/outbound/private-mpp.js";
 import { createPrivateX402Rail } from "./adapters/outbound/private-x402.js";
 import type { PrivateOutboundRail } from "./ports/private-outbound.js";
@@ -47,7 +49,9 @@ import {
   routeBindingOf,
   type DynamicProfile,
   type HandoverConfig,
+  type HandoverMppProfile,
   type HandoverProfile,
+  type HandoverX402Profile,
   type KnownNetwork,
   type RouteConfig,
   type RouterConfig,
@@ -890,6 +894,10 @@ export interface HandoverWiring {
   readonly denyHosts: readonly string[];
   /** `profileId` → 送信 rail（`discover`・`issueCredential`・`checkReceipt` だけ。有料の要求は送らない）。 */
   readonly rails: Readonly<Record<string, PrivateOutboundRail>>;
+  /** 上流が MPP のプロファイルの送信 rail（Tempo。`rail: "mpp"` のプロファイルがあるときだけ。用意と署名だけで、Tempo へは何も送らない）。 */
+  readonly tempoRail?: HandoverTempoRail;
+  /** 起動時の確認（上流が MPP のプロファイルがあるときだけ: 能力の client と RPC ホストの申告）。受付の前に 1 回呼ぶ。違えば `ConfigError`。 */
+  readonly verify?: () => Promise<void>;
   /** この口の門（`handover.limits` から。動的の門とは別の実体）。`transport` の宛先アドレスの枠はこの門が数える。 */
   readonly gate: DynamicGate;
   /** 上流の読み取りの守られた transport（動的と同じ方針: loopback 不可・DNS の期限・ヘッダの上限・門の `admit`。動的とは別の実体）。 */
@@ -916,6 +924,8 @@ export interface HandoverWiring {
 export interface HandoverComposeDeps {
   /** network → EVM の署名能力（`outboundCapabilitiesOf`）。 */
   readonly evmByNetwork: ReadonlyMap<string, EvmSigningCapability>;
+  /** Tempo の能力（上流が MPP のプロファイルがあるときだけ使う。無ければ、そのプロファイルのある設定は起動しない）。 */
+  readonly mppTempo?: MppTempoCapability;
   /** 設定の運用者アドレス（`operatorAddressesOf`）。 */
   readonly operatorAddresses: readonly string[];
   /** 拒否ホスト（facilitator・自分の canonical・RPC・能力の依存先）。 */
@@ -944,6 +954,66 @@ function configuredRecipients(router: RouterConfig): HandoverRecipient[] {
 }
 
 /**
+ * 合成できない受け渡しのプロファイルを起動時に断る。上流が MPP（`rail: "mpp"`）のプロファイルは合成できる（`docs/handover-mpp-upstream-tasks.md` M-T8）。
+ * x402 のプロファイルは、入口の名前が `pay` と同じものだけ（core は x402 の注文を `pay === entry` で引く）。
+ */
+export function assertHandoverProfilesSupported(handover: HandoverConfig | undefined): void {
+  for (const profile of handover?.profiles ?? []) {
+    if (profile.rail === "mpp") continue;
+    if (profile.entry !== profile.pay) throw new ConfigError(`handover.profiles.${profile.profileId}: entry other than pay is not supported yet`);
+  }
+}
+
+/**
+ * 上流が MPP の受け渡しの Tempo の能力（`docs/handover-mpp-upstream-design.md` §8）: 実鍵（`real-key`）の local account で、プロファイルの chain のもの。
+ * 無い・署名しない fixture は `signer_not_authorized`（偽の署名者で代替しない）。chain や account の種類が違えば `ConfigError`。
+ */
+export function handoverTempoCapabilityOf(capability: MppTempoCapability | undefined, profiles: readonly HandoverMppProfile[]): MppTempoCapability {
+  if (capability === undefined || capability.kind !== "real-key") throw new SignerNotAuthorizedError();
+  // rail の署名口が受けるのは、viem の秘密鍵の local account だけ（`src/adapters/outbound/handover-tempo.ts` の `sign`）。違えば、受信が成立した後に署名で止まるので、起動時に断る。
+  const account = capability.account as { readonly type?: unknown; readonly source?: unknown; readonly signTransaction?: unknown };
+  if (account.type !== "local" || account.source !== "privateKey" || typeof account.signTransaction !== "function") {
+    throw new ConfigError("handover: the Tempo capability must hold a local private-key account that can sign transactions");
+  }
+  for (const profile of profiles) {
+    if (capability.chainId !== chainIdOf(profile.destination.network)) throw new ConfigError(`handover.profiles.${profile.profileId}: the Tempo capability is for another chain`);
+  }
+  return capability;
+}
+
+/**
+ * 上流が MPP の受け渡しの rail に渡す運用者の集合: 設定の運用者アドレスに、**この口の全てのプロファイル**の専用の受取先を足す。
+ * rail は自分のプロファイルの受取先しか知らない（zUSDC のプロファイルには受取先が無い）ので、別のプロファイルの受取先に払う challenge が通らないようにここで足す。純粋関数。
+ */
+export function handoverTempoOperatorAddressesOf(profiles: readonly HandoverProfile[], operatorAddresses: readonly string[]): readonly string[] {
+  return [...new Set([...operatorAddresses, ...profiles.flatMap((profile) => (profile.source.payTo === undefined ? [] : [profile.source.payTo]))])];
+}
+
+/**
+ * 上流が MPP の受け渡しの、起動時の確認（client を読むので非同期）: 能力の client が、プロファイルの chain の viem の素の `http` transport であること
+ * （rail は RPC を守られた transport の上で組み直す）、その RPC のホストが拒否ホストに入っていること（上流の宛先にできない。`dependencyUrls` で申告する）。
+ */
+export async function assertHandoverTempoClient(capability: MppTempoCapability, profiles: readonly HandoverMppProfile[], denyHosts: readonly string[]): Promise<void> {
+  for (const profile of profiles) {
+    const chainId = chainIdOf(profile.destination.network);
+    const client = await capability.getClient({ chainId });
+    const plain = plainHttpTransportOf(client);
+    if (plain === undefined || chainFor(client, chainId) === undefined) {
+      throw new ConfigError(`handover.profiles.${profile.profileId}: the Tempo capability client must use viem's plain http transport on the profile's chain`);
+    }
+    let host: string | undefined;
+    try {
+      host = new URL(plain.url).hostname.toLowerCase().replace(/\.$/, "");
+    } catch {
+      host = undefined;
+    }
+    if (host === undefined || host === "" || !denyHosts.includes(host)) {
+      throw new ConfigError("the Tempo capability's RPC host must be declared in RouterCapabilities.dependencyUrls (handover deny hosts)");
+    }
+  }
+}
+
+/**
  * この口（credential handover）の合成（設計 §9、タスク T-7）。`router.handover` が無ければ `undefined`（何も作らない）。あれば:
  * 門 → 守られた transport → 2 つの受信 adapter → 送信 rail（宛先の network ごとに署名能力。無ければ `signer_not_authorized`）を作り、
  * 受取先の検査のうち設定だけで決まる分（送信鍵のアドレス）をここで確かめる。journal に依る分は `assertRecipients`・`open`。
@@ -951,6 +1021,7 @@ function configuredRecipients(router: RouterConfig): HandoverRecipient[] {
 export function composeHandover(config: RuntimeConfig, deps: HandoverComposeDeps): HandoverWiring | undefined {
   const handover = config.router.handover;
   if (handover === undefined) return undefined;
+  assertHandoverProfilesSupported(handover);
   const gate = new DynamicGate({ limits: handover.limits });
   const transport = deps.guardedTransport(gate);
   if (transport.allowLoopback || !transport.boundsDns) {
@@ -972,21 +1043,43 @@ export function composeHandover(config: RuntimeConfig, deps: HandoverComposeDeps
     inbound[profile.profileId] = adapter;
     coreInbound[profile.profileId] = { rail: adapter };
   }
-  // 送信 rail は宛先の network ごとに 1 つ（能力は network に結び付く）。偽の署名者で代替しない。
+  // 送信 rail は宛先の network ごとに 1 つ（能力は network に結び付く）。偽の署名者で代替しない。上流が x402 のプロファイルだけ。
   const rails: Record<string, PrivateOutboundRail> = {};
-  for (const network of new Set(handover.profiles.map((profile) => profile.destination.network))) {
+  const x402Profiles = handover.profiles.filter((profile): profile is HandoverX402Profile => profile.rail === "x402");
+  for (const network of new Set(x402Profiles.map((profile) => profile.destination.network))) {
     const capability = deps.evmByNetwork.get(network);
     if (capability === undefined) {
       throw new SignerNotAuthorizedError();
     }
-    const own = handover.profiles.filter((profile) => profile.destination.network === network);
+    const own = x402Profiles.filter((profile) => profile.destination.network === network);
     const rail = createHandoverX402Rail(capability, { profiles: own, transport, denyHosts: deps.denyHosts, operatorAddresses: deps.operatorAddresses, requireAuthorizationRecord: true });
     for (const profile of own) rails[profile.profileId] = rail;
+  }
+  // 上流が MPP のプロファイルがあるときだけ: Tempo の能力（実鍵だけ）と、同じ守られた transport の上の rail（設計 §8）。無ければ何も作らない。
+  const mppProfiles = handover.profiles.filter((profile): profile is HandoverMppProfile => profile.rail === "mpp");
+  let tempoRail: HandoverTempoRail | undefined;
+  let tempoSigner: { readonly network: string; readonly address: string } | undefined;
+  let verify: (() => Promise<void>) | undefined;
+  if (mppProfiles.length > 0) {
+    if (handover.tempo === undefined) throw new ConfigError('handover.tempo is required when a profile has rail "mpp"');
+    const capability = handoverTempoCapabilityOf(deps.mppTempo, mppProfiles);
+    tempoRail = createHandoverTempoRail(capability, {
+      profiles: Object.fromEntries(mppProfiles.map((profile) => [profile.profileId, profile])),
+      tempo: handover.tempo,
+      transport,
+      denyHosts: deps.denyHosts,
+      operatorAddresses: handoverTempoOperatorAddressesOf(handover.profiles, deps.operatorAddresses),
+    });
+    tempoSigner = { network: mppProfiles[0]!.destination.network, address: capability.account.address };
+    verify = () => assertHandoverTempoClient(capability, mppProfiles, deps.denyHosts);
   }
   const recipients: HandoverWiring["recipients"] = {
     current: handover.profiles.flatMap((profile) => (profile.source.payTo === undefined ? [] : [{ network: profile.source.network, asset: profile.source.asset, payTo: profile.source.payTo }])),
     others: configuredRecipients(config.router),
-    signers: [...deps.evmByNetwork.values()].map((capability) => ({ network: capability.network, address: capability.signer.address })),
+    signers: [
+      ...[...deps.evmByNetwork.values()].map((capability) => ({ network: capability.network, address: capability.signer.address })),
+      ...(tempoSigner === undefined ? [] : [tempoSigner]),
+    ],
   };
   // 設定と能力だけで決まる分は合成の時に（journal を開く前に起動を止める）。
   const early = checkHandoverRecipients({ ...recipients, registered: [], journal: [] });
@@ -1011,6 +1104,8 @@ export function composeHandover(config: RuntimeConfig, deps: HandoverComposeDeps
     coreInbound,
     denyHosts: deps.denyHosts,
     rails,
+    ...(tempoRail === undefined ? {} : { tempoRail }),
+    ...(verify === undefined ? {} : { verify }),
     gate,
     transport,
     recipients,
@@ -1124,6 +1219,7 @@ export function handoverCoreOptionsOf(wiring: HandoverWiring, deps: HandoverCore
           gate: wiring.gate,
           inbound: wiring.coreInbound,
           outbound: handoverOutboundOf(wiring),
+          ...(wiring.tempoRail === undefined ? {} : { outboundMpp: wiring.tempoRail }),
           now,
           nextPaymentId,
           denyHosts: wiring.denyHosts,
@@ -1252,6 +1348,7 @@ export function composeRails(
   })();
   /** この口（credential handover）の設定とプロファイル（無ければ空: 以下の配線は何も足さない）。 */
   const handoverConfig = config.router.handover;
+  assertHandoverProfilesSupported(handoverConfig);
   const handoverProfiles = handoverConfig?.profiles ?? [];
   const handoverZusdc = handoverProfiles.find((profile) => profile.sourceRail === "subetha-exact");
   /**
@@ -2004,6 +2101,7 @@ export function composeRails(
   const exactAdapter = subethaExactAdapter;
   const handoverWiring = composeHandover(config, {
     evmByNetwork,
+    ...(capabilities.mppTempo === undefined ? {} : { mppTempo: capabilities.mppTempo }),
     operatorAddresses,
     denyHosts: handoverConfig === undefined ? [] : denyHostsOf([], dependencyUrls()),
     guardedTransport: gatedTransportOf,
@@ -2144,6 +2242,7 @@ async function startRouterComposed(config: RuntimeConfig, capabilities: RouterCa
   await rails.startup?.();
   // 動的プロファイルの MPP 能力の起動時の確認（client が素の http transport で、プロファイルの chain のものか）。
   await rails.dynamic?.verify();
+  await rails.handover?.verify?.();
 
   mkdirSync(path.dirname(path.resolve(config.journalPath)), { recursive: true });
   if (config.adapterMode === "real" && config.real !== undefined) {

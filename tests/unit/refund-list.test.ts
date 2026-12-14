@@ -73,6 +73,8 @@ describe("区分の表（§8。上から順）", () => {
     ["読めない intent", [sibling({ kind: "unreadable" })], true, "unreadable"],
     ["受信のレールを設定から引けない", [(({ sourceRail: _rail, ...rest }) => rest)(sibling())], true, "source_rail_unknown"],
     ["発行済みなのに署名の行が無い", [sibling({ kind: "handover", status: "credential_issued", facts: facts({ handoverReserved: true }) })], true, "unreadable"],
+    ["上流が MPP の署名を返す形で、発行の予約まで進んだ（予約の後の失敗）", [sibling({ kind: "handover", status: "unknown", destinationOutcome: "unknown", destinationRecorded: false, facts: facts({ handoverReserved: true }), mppHandoverReserved: true })], true, "mpp_handover_reserved"],
+    ["上流が MPP の署名を返す形の発行済み", [sibling({ kind: "handover", status: "credential_issued", destinationOutcome: "unknown", destinationRecorded: false, facts: facts({ handoverReserved: true }), mppHandoverReserved: true })], true, "mpp_handover_reserved"],
   ] as const)("U: %s", (_name, siblings, hasKey, note) => {
     const got = classOf([...siblings], false, hasKey);
     expect(got.class).toBe("U");

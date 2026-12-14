@@ -6,8 +6,10 @@
 import { pricingMatches, type ExactPriceRecord } from "../shared/exact-pricing.js";
 import type { InboundOffer } from "../ports/inbound.js";
 import { networkFamilyOf } from "../config.js";
+import { KNOWN_NETWORKS, knownNetworkOf } from "../shared/networks.js";
 import type { MessageReservation, SentAuthorization } from "../ports/outbound.js";
 import type { DestinationOffer } from "../ports/outbound.js";
+import { HANDOVER_TEMPO_MAX_CHALLENGE_ID_BYTES, type HandoverTempoAuthorizationRecord } from "../ports/handover-outbound.js";
 import { createHash, randomUUID } from "node:crypto";
 import { HANDOVER_BUDGET_RESERVED_EVENT } from "./budget.js";
 import {
@@ -357,6 +359,8 @@ export function handoverBindingOf(profileId: string, url: string, orderDigest: s
 const HANDOVER_GEN = /^[0-9a-f]{32}$/;
 const HANDOVER_FINGERPRINT = /^sha256:[0-9a-f]{64}$/;
 const HANDOVER_HEADER_NAME = /^[A-Za-z0-9-]{1,64}$/;
+/** 入口の名前（設定の `entry` と同じ形: 小文字の英数字と `-`、32 字まで）。 */
+const HANDOVER_ENTRY = /^[a-z0-9][a-z0-9-]{0,31}$/;
 /** `created` 行の `handover` 欄の鍵（ちょうどこれだけ。知らない鍵のある欄は読まない: 注文の値・署名の値の置き場にさせない）。 */
 const HANDOVER_KEYS = ["acceptBy", "gen", "issueBy", "method", "orderDigest", "pay", "pricing", "profileId", "termsFingerprint", "upstreamOffer", "url"] as const;
 
@@ -375,9 +379,20 @@ export function handoverFieldsOf(patch: Patch): { readonly handover?: IntentHand
   if (!isPlainRecord(raw)) return invalid;
   // この口の行は動的・秘匿の欄を持たない（持てば動的の検査と予算の再生に数えられる）。
   if (patch["dynamic"] !== undefined || patch["upstream"] !== undefined || patch["private"] !== undefined) return invalid;
-  const keys = Object.keys(raw).sort();
+  // 鍵の集合: 今の行（x402）は `HANDOVER_KEYS` ちょうど。足せるのは `entry`（入口の名前）と `rail`（上流が MPP の注文だけ、値は `"mpp"`）の 2 つだけ。
+  const hasEntry = Object.hasOwn(raw, "entry");
+  const hasRail = Object.hasOwn(raw, "rail");
+  const keys = Object.keys(raw)
+    .filter((key) => key !== "entry" && key !== "rail")
+    .sort();
   if (keys.length !== HANDOVER_KEYS.length || !HANDOVER_KEYS.every((key, index) => keys[index] === key)) return invalid;
+  if (Object.keys(raw).length !== HANDOVER_KEYS.length + (hasEntry ? 1 : 0) + (hasRail ? 1 : 0)) return invalid;
   const { orderDigest, pay, profileId, url, method, gen, upstreamOffer, pricing, acceptBy, issueBy, termsFingerprint } = raw;
+  const rawEntry = raw["entry"];
+  // `rail` の無い行は x402（今の行）。`rail: "mpp"` の行は `entry` が必須。
+  if (hasRail && raw["rail"] !== "mpp") return invalid;
+  const mpp = hasRail;
+  if (hasEntry ? typeof rawEntry !== "string" || !HANDOVER_ENTRY.test(rawEntry) : mpp) return invalid;
   if (
     typeof orderDigest !== "string" ||
     !HEX64.test(orderDigest) ||
@@ -401,9 +416,25 @@ export function handoverFieldsOf(patch: Patch): { readonly handover?: IntentHand
     return invalid;
   }
   const amounts = ["upstreamAmount", "converted", "fee", "total"] as const;
-  if (Object.keys(pricing).length !== amounts.length || !amounts.every((key) => typeof pricing[key] === "string" && AMOUNT.test(pricing[key]))) return invalid;
-  const price = { upstreamAmount: pricing["upstreamAmount"] as string, converted: pricing["converted"] as string, fee: pricing["fee"] as string, total: pricing["total"] as string };
+  // 価格の鍵: x402 は 4 つちょうど（今の行）。MPP は 4 つ + `maxFee`・`estimate`（どちらも必須。手数料はガス代の上限以上）。
+  if (Object.keys(pricing).length !== amounts.length + (mpp ? 2 : 0) || !amounts.every((key) => typeof pricing[key] === "string" && AMOUNT.test(pricing[key]))) return invalid;
+  const cap = mpp ? capFieldsOf(pricing) : undefined;
+  if (mpp && cap === undefined) return invalid;
+  // MPP の行: 見積もりの鍵はちょうど 4 つ、上流の offer は Tempo の `tempo/charge`。
+  if (mpp && (!isPlainRecord(pricing["estimate"]) || Object.keys(pricing["estimate"]).length !== 4 || upstreamOffer["scheme"] !== "tempo/charge")) return invalid;
+  // `rail` が無い行を x402 と読むのは、上流の offer が x402 の `exact` の時だけ（設定も x402 のプロファイルに `exact` を要る）。
+  // 方式が無い・別の方式（Tempo など）の行を x402 として読むと、返金の区分で「上流が MPP で予約まで進んだ」の規則を外れる
+  // （`docs/handover-mpp-upstream-design.md` §7、レビュー R-i M2）。
+  if (!mpp && upstreamOffer["scheme"] !== "exact") return invalid;
+  const price = {
+    upstreamAmount: pricing["upstreamAmount"] as string,
+    converted: pricing["converted"] as string,
+    fee: pricing["fee"] as string,
+    total: pricing["total"] as string,
+    ...(cap === undefined ? {} : { maxFee: cap.maxFee, estimate: cap.estimate }),
+  };
   if (BigInt(price.converted) + BigInt(price.fee) !== BigInt(price.total)) return invalid;
+  if (cap !== undefined && BigInt(price.fee) < BigInt(cap.maxFee)) return invalid;
   if (upstreamOffer["amount"] !== price.upstreamAmount) return invalid;
   const source = isPlainRecord(patch["source"]) ? patch["source"] : {};
   const offer = isPlainRecord(source["offer"]) ? source["offer"] : undefined;
@@ -411,6 +442,18 @@ export function handoverFieldsOf(patch: Patch): { readonly handover?: IntentHand
   if (offer === undefined || offer["amount"] !== price.total) return invalid;
   const destination = isPlainRecord(patch["destination"]) ? patch["destination"] : {};
   if (stableJson(destination["selectedOffer"]) !== stableJson(upstreamOffer)) return invalid;
+  if (!mpp) {
+    // `rail` の無い行を x402 と読むには、宛先が x402 で払える所だと行から言えることを要る（方式の語 `exact` だけでは足りない:
+    // MPP の行の `rail` を落として方式を書き換えた行が、x402 として読まれないように。レビュー R-i M2 の 3 回目）。
+    // - 上流の offer に network と asset がある。行の宛先（`destination.network`・`asset`）と同じ
+    // - その network が、MPP でしか払えない所（Tempo）でない。表に無い network は、x402 でないとは言えないので通す（今までの行を読めるように）
+    const offerNetwork = upstreamOffer["network"];
+    const offerAsset = upstreamOffer["asset"];
+    if (typeof offerNetwork !== "string" || offerNetwork === "" || typeof offerAsset !== "string" || offerAsset === "") return invalid;
+    if (destination["network"] !== offerNetwork || typeof destination["asset"] !== "string" || !sameAddress(offerNetwork, destination["asset"], offerAsset)) return invalid;
+    const known = knownNetworkOf(KNOWN_NETWORKS, offerNetwork);
+    if (known !== undefined && !known.outbound.includes("x402")) return invalid;
+  }
   // 受信 offer の束縛（`handover|…`）。束縛を持たない offer はここでは判定しない（束縛そのものは受信 adapter が検証する）。あれば、この注文のものでなければ不可。
   const extra = isPlainRecord(offer["extra"]) ? offer["extra"] : {};
   const binding = extra["routeBinding"];
@@ -419,6 +462,9 @@ export function handoverFieldsOf(patch: Patch): { readonly handover?: IntentHand
     handover: {
       orderDigest,
       pay,
+      // 欄の無い行（今の行）は、記録にも欄を足さない。入口の名前は `handoverEntryOf`（無ければ `pay`）で読む。
+      ...(hasEntry ? { entry: rawEntry as string } : {}),
+      ...(mpp ? { rail: "mpp" as const } : {}),
       profileId,
       url,
       method: "GET",
@@ -441,7 +487,11 @@ export interface HandoverCreatedInput {
   readonly destination: { readonly quoted: string; readonly asset: string; readonly network: string };
   readonly quoteFingerprint: string;
   readonly approvalDeadlineMs: number;
-  readonly handover: Pick<IntentHandover, "orderDigest" | "pay" | "profileId" | "url" | "gen" | "upstreamOffer" | "pricing" | "acceptBy" | "issueBy" | "termsFingerprint">;
+  /** `entry` を省けば `pay` と同じ。`rail: "mpp"` の注文は `entry` と `pricing.maxFee`・`pricing.estimate` が要る（無ければ、書いた行は復元で `handoverInvalid`）。 */
+  readonly handover: Pick<IntentHandover, "orderDigest" | "pay" | "profileId" | "url" | "gen" | "upstreamOffer" | "pricing" | "acceptBy" | "issueBy" | "termsFingerprint"> & {
+    readonly entry?: string;
+    readonly rail?: "mpp";
+  };
 }
 
 /**
@@ -450,6 +500,8 @@ export interface HandoverCreatedInput {
  */
 export function handoverCreatedPatch(input: HandoverCreatedInput): Patch {
   const h = input.handover;
+  const mpp = h.rail === "mpp";
+  const estimate = h.pricing.estimate;
   return {
     quoteId: input.quoteId,
     routeId: h.profileId,
@@ -468,12 +520,22 @@ export function handoverCreatedPatch(input: HandoverCreatedInput): Patch {
     handover: {
       orderDigest: h.orderDigest,
       pay: h.pay,
+      // x402 で入口が `pay` と同じ注文は、今と 1 バイトも同じ行（`entry`・`rail` を書かない）。
+      ...(mpp || (h.entry !== undefined && h.entry !== h.pay) ? { entry: h.entry ?? h.pay } : {}),
+      ...(mpp ? { rail: "mpp" } : {}),
       profileId: h.profileId,
       url: h.url,
       method: "GET",
       gen: h.gen,
       upstreamOffer: h.upstreamOffer,
-      pricing: { upstreamAmount: h.pricing.upstreamAmount, converted: h.pricing.converted, fee: h.pricing.fee, total: h.pricing.total },
+      pricing: {
+        upstreamAmount: h.pricing.upstreamAmount,
+        converted: h.pricing.converted,
+        fee: h.pricing.fee,
+        total: h.pricing.total,
+        ...(mpp && h.pricing.maxFee !== undefined ? { maxFee: h.pricing.maxFee } : {}),
+        ...(mpp && estimate !== undefined ? { estimate: { gas: estimate.gas, maxFeePerGas: estimate.maxFeePerGas, bound: estimate.bound, atMs: estimate.atMs } } : {}),
+      },
       acceptBy: h.acceptBy,
       issueBy: h.issueBy,
       termsFingerprint: h.termsFingerprint,
@@ -490,6 +552,98 @@ function handoverIssuanceOf(patch: Patch): NonNullable<IntentHandover["issuance"
   return { headerName, headerSha256, expiresAtMs, storedBytes };
 }
 
+const TEMPO_ADDRESS = /^0x[0-9a-fA-F]{40}$/;
+const TEMPO_HEX32 = /^0x[0-9a-f]{64}$/;
+/** `transferWithMemo(address,uint256,bytes32)` の calldata: selector `0x95777d59` + 32 バイトの語が 3 つ。 */
+const TEMPO_TRANSFER_DATA = /^0x95777d59([0-9a-f]{64})([0-9a-f]{64})([0-9a-f]{64})$/;
+/** 署名の前の直列化（最大の欄で 214 バイト。余裕を見て 512 バイトまで）。 */
+const TEMPO_UNSIGNED = /^0x(?:[0-9a-f]{2}){1,512}$/;
+const TEMPO_NONCE_KEY = /^0x(?:0|[1-9a-f][0-9a-f]{0,63})$/;
+const TEMPO_ABSENT = ["validAfter", "accessList", "keyAuthorization", "authorizationList", "feePayerSignature"] as const;
+const TEMPO_AUTHORIZATION_KEYS = [
+  "absent",
+  "amount",
+  "chainId",
+  "challengeExpiresAtMs",
+  "challengeId",
+  "data",
+  "feeToken",
+  "from",
+  "gas",
+  "maxFeePerGas",
+  "maxPriorityFeePerGas",
+  "memo",
+  "network",
+  "nonce",
+  "nonceKey",
+  "recipient",
+  "rv",
+  "signPayload",
+  "to",
+  "unsigned",
+  "validBefore",
+  "value",
+] as const;
+
+/**
+ * 署名の前の記録（行 `handover_tempo_authorization` の `authorization`。`docs/handover-mpp-upstream-design.md` §5.4）を**厳密に**読む。
+ * 鍵はちょうど一覧のもの、値は形どおり、`recipient`・`amount`・`memo` は `data` の写し。形が違えば `undefined`（書く時も再生も同じ検査）。
+ * 欄と `unsigned`・`signPayload` の対応（直列化と hash）は、ここでは確かめない（rail の署名口と独立の検査が確かめる。store は直列化を持たない）。
+ */
+export function handoverTempoAuthorizationOf(value: unknown): HandoverTempoAuthorizationRecord | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  const keys = Object.keys(value).sort();
+  if (keys.length !== TEMPO_AUTHORIZATION_KEYS.length || !TEMPO_AUTHORIZATION_KEYS.every((key, index) => keys[index] === key)) return undefined;
+  const { rv, network, chainId, from, to, data, feeToken, gas, maxFeePerGas, maxPriorityFeePerGas, nonce, nonceKey, validBefore, absent, unsigned, signPayload, challengeId, challengeExpiresAtMs, recipient, amount, memo } = value;
+  if (rv !== 1 || !positiveInt(chainId) || network !== `eip155:${String(chainId)}`) return undefined;
+  if (typeof from !== "string" || !TEMPO_ADDRESS.test(from) || typeof to !== "string" || !TEMPO_ADDRESS.test(to) || typeof feeToken !== "string" || !TEMPO_ADDRESS.test(feeToken)) return undefined;
+  if (value["value"] !== "0" || nonce !== "0" || typeof nonceKey !== "string" || !TEMPO_NONCE_KEY.test(nonceKey)) return undefined;
+  if (typeof gas !== "string" || !AMOUNT.test(gas) || typeof maxFeePerGas !== "string" || !AMOUNT.test(maxFeePerGas) || typeof maxPriorityFeePerGas !== "string" || !AMOUNT.test(maxPriorityFeePerGas)) return undefined;
+  if (!positiveInt(validBefore) || !positiveInt(challengeExpiresAtMs)) return undefined;
+  if (!Array.isArray(absent) || absent.length !== TEMPO_ABSENT.length || !TEMPO_ABSENT.every((name, index) => absent[index] === name)) return undefined;
+  if (typeof unsigned !== "string" || !TEMPO_UNSIGNED.test(unsigned) || typeof signPayload !== "string" || !TEMPO_HEX32.test(signPayload)) return undefined;
+  if (typeof challengeId !== "string" || challengeId === "" || Buffer.byteLength(challengeId, "utf8") > HANDOVER_TEMPO_MAX_CHALLENGE_ID_BYTES) return undefined;
+  if (typeof recipient !== "string" || !TEMPO_ADDRESS.test(recipient) || typeof amount !== "string" || !AMOUNT.test(amount) || typeof memo !== "string" || !TEMPO_HEX32.test(memo)) return undefined;
+  // `recipient`・`amount`・`memo` は calldata の 3 つの語の写し。
+  const words = typeof data === "string" ? TEMPO_TRANSFER_DATA.exec(data) : null;
+  if (typeof data !== "string" || words === null) return undefined;
+  if (words[1] !== `${"0".repeat(24)}${recipient.slice(2).toLowerCase()}` || BigInt(`0x${words[2]!}`) !== BigInt(amount) || `0x${words[3]!}` !== memo) return undefined;
+  return {
+    rv: 1,
+    network,
+    chainId,
+    from,
+    to,
+    data,
+    value: "0",
+    feeToken,
+    gas,
+    maxFeePerGas,
+    maxPriorityFeePerGas,
+    nonce: "0",
+    nonceKey,
+    validBefore,
+    absent: [...TEMPO_ABSENT],
+    unsigned,
+    signPayload,
+    challengeId,
+    challengeExpiresAtMs,
+    recipient,
+    amount,
+    memo,
+  };
+}
+
+/** 行 `handover_tempo_authorization` の全体: `{orderDigest, inboundIdentity, authorization}` ちょうど。 */
+function handoverTempoAuthorizationRowOf(patch: Patch): { orderDigest: string; inboundIdentity: string; authorization: HandoverTempoAuthorizationRecord } | undefined {
+  const keys = Object.keys(patch).sort();
+  if (keys.length !== 3 || keys[0] !== "authorization" || keys[1] !== "inboundIdentity" || keys[2] !== "orderDigest") return undefined;
+  const { orderDigest, inboundIdentity } = patch;
+  const authorization = handoverTempoAuthorizationOf(patch["authorization"]);
+  if (typeof orderDigest !== "string" || !HEX64.test(orderDigest) || typeof inboundIdentity !== "string" || inboundIdentity === "" || authorization === undefined) return undefined;
+  return { orderDigest, inboundIdentity, authorization };
+}
+
 /** 予算の予約の区分（形が違えば `undefined`。数えるのは `Budget.loadHandover` で、ここは記録の写しだけ）。 */
 function handoverBudgetLegsOf(patch: Patch): NonNullable<IntentHandover["budgetReservation"]> | undefined {
   const reservation = patch["reservation"];
@@ -501,6 +655,22 @@ function handoverBudgetLegsOf(patch: Patch): NonNullable<IntentHandover["budgetR
     out.push({ network: leg["network"], asset: leg["asset"], amount: leg["amount"] });
   }
   return { legs: out };
+}
+
+/**
+ * 予算の予約の生の行が、上流が MPP の注文のものに見えるか: 区分が 3 つ以上（ガス代の区分）か、MPP でしか払えない network（Tempo）の区分がある。
+ * 形の検査（`handoverBudgetLegsOf`）より前に、読める所だけを見る（額の形が違う区分があっても network は見る）。
+ */
+function rawBudgetLegsLookMpp(patch: Patch): boolean {
+  const reservation = patch["reservation"];
+  const legs = isPlainRecord(reservation) ? reservation["legs"] : undefined;
+  if (!Array.isArray(legs)) return false;
+  if (legs.length > 2) return true;
+  return legs.some((leg: unknown) => {
+    const network = isPlainRecord(leg) ? leg["network"] : undefined;
+    const known = typeof network === "string" ? knownNetworkOf(KNOWN_NETWORKS, network) : undefined;
+    return known !== undefined && !known.outbound.includes("x402");
+  });
 }
 
 /** `pricing.maxFee`・`pricing.estimate` を形どおりに読む。片方でも形が違えば `undefined`（両方無いのも `undefined`）。 */
@@ -776,8 +946,22 @@ function reduce(current: Intent, event: string, patch: Patch, at: string): Inten
       };
     }
     default:
+      // `handover` 欄が読めなかった注文（`handoverInvalid`）への署名の前の記録の行も、受けられない行として扱う。
+      if (event === HANDOVER_TEMPO_AUTHORIZATION_EVENT && current.handover === undefined && current.handoverInvalid === true) return inconsistentTempoAuthorizationOf(base);
       return current.handover !== undefined ? reduceHandover(current, current.handover, event, patch, base) : reducePrivate(current, event, patch, base);
   }
+}
+
+/**
+ * 受けられない `handover_tempo_authorization` の行があった、この口の注文（形が違う・2 行目・予約の前・注文より前・終端の後・x402 の注文）。
+ * その行は「署名があるかもしれない」ことの記録なので、fail closed にする（レビュー R-e 1）:
+ * - 注文は読めない形にする（`handoverInvalid`: 実行しない。発行の記録も読めなくなる）
+ * - 状態は、再生の後の照合（`#resolveInterrupted` の頭）が耐久の `unknown` の行を書いて閉じる
+ *   （「未発行」「送っていない」の終端のままにしない。後ろの行が状態を書き換えても、照合は再生が済んでから見る）
+ */
+function inconsistentTempoAuthorizationOf(base: Intent): Intent {
+  const { handover: _unreadable, ...rest } = base;
+  return { ...rest, handoverInvalid: true };
 }
 
 /**
@@ -787,6 +971,11 @@ function reduce(current: Intent, event: string, patch: Patch, at: string): Inten
 function reduceHandover(current: Intent, handover: IntentHandover, event: string, patch: Patch, base: Intent): Intent {
   switch (event) {
     case HANDOVER_BUDGET_RESERVED_EVENT: {
+      // x402 と読んだ注文（`rail` 無し）の予算の予約は、受信と上流の元本の高々 2 区分で、どちらも x402 で払える network。
+      // ガス代の区分がある（3 区分以上）・MPP でしか払えない network（Tempo）の区分がある行は、上流が MPP の注文の予約:
+      // 注文の欄と食い違うので、この注文を読めない形にする（返金の区分でも開示でも x402 として扱わない。レビュー R-i M2 の 4・5 回目）。
+      // 形を読む前の生の行にも、2 行目以降の行にも掛ける（形の違う区分が 1 つある行・先に別の予約がある行で、検査を素通りさせない）。
+      if (handover.rail !== "mpp" && rawBudgetLegsLookMpp(patch)) return inconsistentTempoAuthorizationOf(base);
       const budgetReservation = handover.budgetReservation === undefined ? handoverBudgetLegsOf(patch) : undefined;
       return budgetReservation === undefined ? current : { ...base, handover: { ...handover, budgetReservation } };
     }
@@ -794,10 +983,30 @@ function reduceHandover(current: Intent, handover: IntentHandover, event: string
       // 形は `#applyRecord` が先に検査済み。最初の行が勝つ。
       if (handover.reservation !== undefined) return current;
       return { ...base, handover: { ...handover, reservation: { orderDigest: asString(patch["orderDigest"]), inboundIdentity: asString(patch["inboundIdentity"]) } } };
+    case HANDOVER_TEMPO_AUTHORIZATION_EVENT: {
+      // 署名の前の記録（上流が MPP の注文だけ）。受けるのは、予約の後・発行の前の `source_settled` の注文への、形どおりの最初の 1 行で、
+      // 行の注文・受信支払いの識別子が予約のものと同じとき。それ以外（形が違う・2 行目・予約の前・x402 の注文）は、この注文を読めない形にする
+      // （`handoverInvalid`: 実行しない。署名があるかもしれないので、再起動の照合は `unknown`）。
+      const row = handoverTempoAuthorizationRowOf(patch);
+      const reservation = handover.reservation;
+      const accepted =
+        row !== undefined &&
+        handover.rail === "mpp" &&
+        current.status === "source_settled" &&
+        reservation !== undefined &&
+        handover.tempoAuthorization === undefined &&
+        handover.issuance === undefined &&
+        row.orderDigest === reservation.orderDigest &&
+        row.inboundIdentity === reservation.inboundIdentity;
+      if (!accepted) return inconsistentTempoAuthorizationOf(base);
+      return { ...base, handover: { ...handover, tempoAuthorization: row.authorization } };
+    }
     case HANDOVER_ISSUED_EVENT: {
       // 予約の後・`source_settled` のままの注文にだけ効く（終端を発行済みに書き換えない）。
       const issuance = handoverIssuanceOf(patch);
       if (issuance === undefined || current.status !== "source_settled" || handover.reservation === undefined || handover.issuance !== undefined) return current;
+      // 上流が MPP: 署名の前の記録の行が先に無い発行は成り立たない（鍵は記録の後にだけ呼ぶ）。読めない記録と同じ扱い（終端は `unknown`）。
+      if (handover.rail === "mpp" && handover.tempoAuthorization === undefined) return inconsistentTempoAuthorizationOf(base);
       // Router は上流へ払っていない。署名が使われたかは分からない（要件 FR-H16）ので、送信レグは `unknown`。
       return { ...base, status: "credential_issued", destination: { ...current.destination, outcome: "unknown" }, handover: { ...handover, issuance } };
     }
@@ -899,6 +1108,8 @@ export const DESTINATION_AUTHORIZATION_EVENT = "destination_authorization";
 export const HANDOVER_AUTHORIZATION_EVENT = "handover_authorization";
 export const HANDOVER_RESERVED_EVENT = "handover_issuance_reserved";
 export const HANDOVER_ISSUED_EVENT = "handover_issued";
+/** 上流が MPP の注文の、署名の前の記録（`docs/handover-mpp-upstream-design.md` §5.4）。 */
+export const HANDOVER_TEMPO_AUTHORIZATION_EVENT = "handover_tempo_authorization";
 export const HANDOVER_EXPIRED_EVENT = "handover_credential_expired";
 export const HANDOVER_RECIPIENT_EVENT = "handover_recipient_registered";
 /**
@@ -949,6 +1160,8 @@ export interface HandoverIntentState {
   readonly settled: boolean;
   /** `handover_issuance_reserved` の行がある。 */
   readonly reservedIssuance: boolean;
+  /** `handover_tempo_authorization` の行がある（上流が MPP の注文の、署名の前の記録。形の違う行も数える）。行が無ければ欄も無い（今の一覧は変えない）。 */
+  readonly tempoAuthorized?: true;
   /** `handover_issued` の行がある（状態は `credential_issued`）。 */
   readonly issued: boolean;
   /** `handover_credential_expired` の行がある。 */
@@ -1007,7 +1220,7 @@ export interface RefundEnv {
   readonly nextRefundId?: () => string;
 }
 
-export type RefundStepResult = { readonly ok: true; readonly refund: RefundRecord } | { readonly ok: false; readonly code: "not_found" | "wrong_state" | "payer_unverified" | "unavailable" };
+export type RefundStepResult = { readonly ok: true; readonly refund: RefundRecord } | { readonly ok: false; readonly code: "not_found" | "wrong_state" | "payer_unverified" | "mpp_handover_reserved" | "unavailable" };
 
 /** 購入の受取先（受信の `network`・`asset`・発行した offer の `payTo`）。 */
 function recipientOfIntent(intent: Intent): RefundRecipient {
@@ -1048,6 +1261,8 @@ export class IntentStore {
   readonly #issuedOrders = new Set<string>();
   /** 発行予約の行のある購入（再起動の帰結と一覧のため）。 */
   readonly #handoverReserved = new Set<string>();
+  /** 行 `handover_tempo_authorization` のある購入（形が違う行も数える）。 */
+  readonly #handoverTempoAuthorized = new Set<string>();
   /** この口の購入（`handover` 欄のある `created`）→ 行の時刻（ms。読めなければ NaN）。 */
   readonly #handoverCreatedAt = new Map<string, number>();
   /** `source_settled` に至ったこの口の購入。 */
@@ -1126,6 +1341,16 @@ export class IntentStore {
    * クラッシュと区別できないため「未送出」を証明しない。自動再送も自動再 settle もしない。
    */
   async #resolveInterrupted(): Promise<void> {
+    // 署名の前の記録（`handover_tempo_authorization`）の行がある、この口の注文は、「発行済み」か `unknown` でだけ終わる
+    // （`docs/handover-mpp-upstream-design.md` §5.4、レビュー R-e 1）。行があるのに発行の記録が読めない注文は、状態が何であっても
+    // （`paid_undelivered` などの「送っていない」終端・支払いの前の状態を含む）耐久の `unknown` の行を書く: 署名があるかもしれない。再署名はしない。
+    for (const paymentId of this.#handoverTempoAuthorized) {
+      const intent = this.#intents.get(paymentId);
+      if (intent === undefined || (intent.handover === undefined && intent.handoverInvalid !== true)) continue;
+      if (intent.status === "unknown" || (intent.status === "credential_issued" && intent.handover?.issuance !== undefined)) continue;
+      const reason = intent.status === "source_settled" ? "interrupted_after_reservation" : "handover_authorization_inconsistent";
+      await this.append(paymentId, "unknown", { outcome: "unknown", reason });
+    }
     const pending = [...this.#intents.values()].filter((intent) => isInterrupted(intent.status));
     for (const intent of pending) {
       const privateReason = PRIVATE_INTERRUPTED_REASONS[intent.status];
@@ -1134,8 +1359,10 @@ export class IntentStore {
         await this.append(intent.paymentId, "unknown", { outcome: "unknown", reason: privateReason });
         continue;
       }
-      if (intent.status === "source_settled" && this.#handoverReserved.has(intent.paymentId) && (intent.handover !== undefined || intent.handoverInvalid === true)) {
+      const afterReservation = this.#handoverReserved.has(intent.paymentId) || this.#handoverTempoAuthorized.has(intent.paymentId);
+      if (intent.status === "source_settled" && afterReservation && (intent.handover !== undefined || intent.handoverInvalid === true)) {
         // この口: 発行の予約の後・発行の記録の前（設計 §8）。署名したかは不明。予約は消費済みで、再署名しない。
+        // 署名の前の記録（上流が MPP）の行があってもなくても同じ帰結（`docs/handover-mpp-upstream-design.md` §5.4）。
         await this.append(intent.paymentId, "unknown", { outcome: "unknown", reason: "interrupted_after_reservation" });
         continue;
       }
@@ -1251,6 +1478,10 @@ export class IntentStore {
       this.#patchFacts(paymentId, { handoverReserved: true });
       // 欄の反映は下の reduce で（intent が無ければ集合だけ）。
     }
+    if (event === HANDOVER_TEMPO_AUTHORIZATION_EVENT) {
+      // 形に依らず数える: この行がある購入は、署名があるかもしれない（再起動の照合は `unknown`）。欄の反映と形の検査は下の reduce。
+      this.#handoverTempoAuthorized.add(paymentId);
+    }
     if (event === HANDOVER_ISSUED_EVENT && handoverIssuanceOf(patch) === undefined) {
       // sha256 と期限の読めない発行の記録は、取り直しの照合も期限の削除もできない。起動を止める。
       throw new Error("journal: malformed handover_issued row");
@@ -1262,7 +1493,10 @@ export class IntentStore {
         throw new Error("journal: malformed tls mode in a private created row");
       }
       this.#assertFreshIdentity(paymentId, asString(patch["quoteId"]));
-      const intent = intentFromCreated(paymentId, at, patch);
+      const restored = intentFromCreated(paymentId, at, patch);
+      // 注文より前に署名の前の記録の行があった（journal の順が壊れている）: この口の注文なら、開いた注文にしない。
+      const orphaned = this.#handoverTempoAuthorized.has(paymentId) && (restored.handover !== undefined || restored.handoverInvalid === true);
+      const intent = orphaned ? inconsistentTempoAuthorizationOf(restored) : restored;
       this.#intents.set(paymentId, intent);
       this.#quoteToPayment.set(intent.quoteId, paymentId);
       this.#requestToQuote.set(requestKey(intent.principalId, intent.requestId), intent.quoteId);
@@ -1459,6 +1693,10 @@ export class IntentStore {
         // （§6.2b が `evidence.payer` と同じに扱う）: 記録した返金先が 1 つに決まればそれが優先、決まらなければこの根拠で通す。
         const claimFrom = current.paymentId === claimPaymentIdOf(current.inboundKey) ? current.evidence.inbound.from : undefined;
         const operatorPayer = current.evidence.payer ?? (claimFrom === undefined ? undefined : { from: claimFrom, basis: "inbound.from" });
+        // 上流が MPP の署名を返す形で、発行の予約まで進んだ購入が結び付いている予定には署名させない（予定の時と同じ規則。
+        // 一貫した journal では、予定と予約の順序の検査でこの組は出来ない: 回復のための念押し）。保留は残る。取り消しはできる。
+        // 予約・署名の前の記録の行があるのに注文の欄が読めない購入も同じ（方式が分からない = MPP かもしれない）。
+        if (members.some((paymentId) => this.#mppHandoverReserved(paymentId) || this.#handoverReservationUnreadable(paymentId))) return { ok: false, code: "mpp_handover_reserved" };
         if (members.length > 0 && !refundDestinationSupported(current.network, current.to, members.map((paymentId) => this.#intents.get(paymentId)?.source.payer), operatorPayer)) {
           return { ok: false, code: "payer_unverified" };
         }
@@ -1482,6 +1720,23 @@ export class IntentStore {
     return inboundKey !== undefined && this.#refundHolds.has(inboundKey);
   }
 
+  /**
+   * 上流が MPP の署名を返す形が、発行の予約まで進んだか（`docs/handover-mpp-upstream-design.md` §7）。厳しい側に倒す:
+   * 予約の行・intent の欄・署名の前の記録の行のどれか 1 つで足りる。署名の前の記録の行は MPP だけが書くので、
+   * その行があれば、注文の欄が読めなくても（`rail` が分からなくても）印を付ける。
+   */
+  #mppHandoverReserved(paymentId: string): boolean {
+    if (this.#handoverTempoAuthorized.has(paymentId)) return true;
+    const handover = this.#intents.get(paymentId)?.handover;
+    if (handover?.rail !== "mpp") return false;
+    return this.factsOf(paymentId).handoverReserved || this.#handoverReserved.has(paymentId) || handover.reservation !== undefined || handover.tempoAuthorization !== undefined || handover.issuance !== undefined;
+  }
+
+  /** 発行の予約・署名の前の記録の行があるのに、注文の欄が無い（読めない）: 上流の方式を言えない。 */
+  #handoverReservationUnreadable(paymentId: string): boolean {
+    return this.#intents.get(paymentId)?.handover === undefined && (this.#handoverReserved.has(paymentId) || this.#handoverTempoAuthorized.has(paymentId));
+  }
+
   /** 判定に渡す兄弟の 1 件（§6.2）。どの種類にも読めない intent は `unreadable`。 */
   #siblingOf(paymentId: string, env: RefundEnv): RefundSibling {
     const intent = this.#intents.get(paymentId);
@@ -1489,7 +1744,9 @@ export class IntentStore {
     if (intent === undefined) {
       return { paymentId, kind: "unreadable", status: "unknown", destinationOutcome: "unknown", source: { network: "", asset: "", amount: "", payTo: "" }, destinationRecorded: false, facts };
     }
-    const invalid = intent.privateInvalid === true || intent.handoverInvalid === true || intent.dynamicInvalid === true;
+    // 発行の予約・署名の前の記録の行があるのに、注文の欄が無い: どの種類とも言えない（静的・動的として読まない）。
+    const orphanedHandover = this.#handoverReservationUnreadable(paymentId);
+    const invalid = intent.privateInvalid === true || intent.handoverInvalid === true || intent.dynamicInvalid === true || orphanedHandover;
     const marks = [intent.private !== undefined, intent.handover !== undefined].filter(Boolean).length;
     const kind: RefundSibling["kind"] =
       invalid || marks > 1 ? "unreadable" : intent.private !== undefined ? "private" : intent.handover !== undefined ? "handover" : intent.dynamic !== undefined ? "dynamic" : "static";
@@ -1501,6 +1758,7 @@ export class IntentStore {
     }
     const selected: unknown = intent.destination?.selectedOffer;
     const scheme = selected !== null && typeof selected === "object" ? (selected as Record<string, unknown>)["scheme"] : undefined;
+    const mppHandoverReserved = this.#mppHandoverReserved(paymentId);
     return {
       paymentId,
       kind,
@@ -1510,6 +1768,7 @@ export class IntentStore {
       source: { network: intent.source.network, asset: intent.source.asset, amount: intent.source.amount, payTo: recipientOfIntent(intent).payTo, ...(intent.source.payer === undefined ? {} : { payer: intent.source.payer }) },
       // 署名の前の記録が効くのは、x402 の `exact` を EVM に送る送信だけ（§4.2）。
       destinationRecorded: scheme === "exact" && networkFamilyOf(intent.destination?.network ?? "") === "evm",
+      ...(mppHandoverReserved ? { mppHandoverReserved: true } : {}),
       facts,
     };
   }
@@ -1801,7 +2060,34 @@ export class IntentStore {
       if (handoverIssuanceOf(patch) === undefined || intent === undefined || intent.status !== "source_settled" || intent.handover?.reservation === undefined || intent.handover.issuance !== undefined) {
         return "unavailable";
       }
+      // 上流が MPP の注文は、署名の前の記録が書けている場合だけ発行にできる。
+      if (intent.handover.rail === "mpp" && intent.handover.tempoAuthorization === undefined) return "unavailable";
       await this.#appendLocked(paymentId, HANDOVER_ISSUED_EVENT, patch);
+      return "recorded";
+    });
+  }
+
+  /**
+   * 署名の前の記録（`docs/handover-mpp-upstream-design.md` §5.4。rail の署名口の `beforeSign` だけが呼ぶ）。fsync まで待つ。
+   * - `recorded`: 行が耐久に書けた
+   * - `unavailable`: 前提を満たさない（上流が MPP の、予約済み・未発行・`source_settled` の注文でない、既に 1 行ある、形が違う）。**1 バイトも書いていない**
+   * - `held`: この受信の支払いが返金の保留に入っている（取り消されていない予定か、送金済み）。**1 バイトも書いていない**
+   * - reject: journal への追記が失敗・成否不明
+   * どの失敗でも、呼び出し側（`beforeSign`）は投げる（鍵は呼ばれない）。
+   */
+  recordHandoverTempoAuthorization(paymentId: string, record: HandoverTempoAuthorizationRecord): Promise<"recorded" | "unavailable" | "held"> {
+    return this.#locked(async () => {
+      const authorization = handoverTempoAuthorizationOf(record);
+      const intent = this.#intents.get(paymentId);
+      const handover = intent?.handover;
+      const reservation = handover?.reservation;
+      if (authorization === undefined || intent === undefined || handover === undefined || intent.status !== "source_settled" || handover.rail !== "mpp" || reservation === undefined) return "unavailable";
+      // 1 購入に 1 行まで（形の違う行が既にある購入も含む）。発行の後には書かない。
+      if (handover.tempoAuthorization !== undefined || handover.issuance !== undefined || this.#handoverTempoAuthorized.has(paymentId)) return "unavailable";
+      // 返金の保留（`docs/refund-design.md` §6.3、`docs/handover-mpp-upstream-design.md` §7）: 予約の後・鍵の前のこの境界でも見る。
+      // 保留中なら行を書かない（呼び出し側は投げるので、鍵は呼ばれない）。返金の予定の追記と同じ queue の中。
+      if (this.#heldPayment(paymentId)) return "held";
+      await this.#appendLocked(paymentId, HANDOVER_TEMPO_AUTHORIZATION_EVENT, { orderDigest: reservation.orderDigest, inboundIdentity: reservation.inboundIdentity, authorization });
       return "recorded";
     });
   }
@@ -1882,6 +2168,7 @@ export class IntentStore {
         bound: intent.boundCredential !== undefined,
         settled: this.#handoverSettled.has(paymentId),
         reservedIssuance: this.#handoverReserved.has(paymentId),
+        ...(this.#handoverTempoAuthorized.has(paymentId) ? { tempoAuthorized: true as const } : {}),
         issued: issuance !== undefined,
         expiredRow: handover?.expired === true,
         ...(issuance === undefined ? {} : { expiresAtMs: issuance.expiresAtMs, headerSha256: issuance.headerSha256, storedBytes: issuance.storedBytes }),

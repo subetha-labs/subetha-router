@@ -77,7 +77,7 @@ describe("受け入れ", () => {
   test("usdc だけ（dynamic・private 無しの単独）", () => {
     const config = parsed(withHandover([usdcProfile()]));
     expect(config.profiles).toEqual([
-      { profileId: "ho-usdc", pay: "usdc", sourceRail: "x402", source: { network: NETWORK, asset: USDC, decimals: 6, payTo: HANDOVER_RECEIVER }, rail: "x402", destination: destination(), par: true, maxUpstreamAmount: "10000", fee: { flat: "1000", bps: 0, min: "1000" } },
+      { profileId: "ho-usdc", entry: "usdc", pay: "usdc", sourceRail: "x402", source: { network: NETWORK, asset: USDC, decimals: 6, payTo: HANDOVER_RECEIVER }, rail: "x402", destination: destination(), par: true, maxUpstreamAmount: "10000", fee: { flat: "1000", bps: 0, min: "1000" } },
     ]);
     expect(config).toMatchObject({ acceptSeconds: 120, issueGraceMs: 60_000, minCredentialLifetimeMs: 40_000, vaultDir: "runtime/handover-vault", maxStoredCredentials: 64, maxStoredBytes: 1_048_576 });
     expect(config.budget).toEqual({ maxPurchases: 20, buckets: [{ network: NETWORK, asset: USDC, maxTotal: "1000000", maxPerPurchase: "20000" }] });
@@ -169,7 +169,9 @@ describe("拒否: プロファイル", () => {
     ["usdc に受取先が無い", [usdcProfile({ source: { network: NETWORK, asset: USDC, decimals: 6 } })], /handover\.profiles\[0\]\.source\.payTo must be a non-empty string/],
     ["usdc の受取先の形", [usdcProfile({ source: { network: NETWORK, asset: USDC, decimals: 6, payTo: "0x1234" } })], /handover\.profiles\[0\]\.source\.payTo must be a well-formed address/],
     ["zusdc に受取先がある", [zusdcProfile({ source: { network: NETWORK, asset: ZUSDC, decimals: 6, payTo: HANDOVER_RECEIVER } })], /source\.payTo must be absent when pay is "zusdc"/],
-    ["rail が mpp", [usdcProfile({ rail: "mpp" })], /handover\.profiles\[0\]\.rail must be "x402" when present/],
+    // M-T1: `rail: "mpp"` は設定で書ける（検査は `handover-mpp-config.test.ts`）。entry を省いた mpp と、知らない rail は拒む。
+    ["rail が mpp で entry が無い", [usdcProfile({ rail: "mpp" })], /handover\.profiles\[0\]\.entry is required when rail is "mpp"/],
+    ["rail が知らない値", [usdcProfile({ rail: "solana" })], /handover\.profiles\[0\]\.rail must be "x402" or "mpp" when present/],
     ["destination が MPP の形（Tempo）", [usdcProfile({ destination: { scheme: "tempo/charge", network: "eip155:42431", asset: PATHUSD, decimals: 6, feeAsset: PATHUSD, maxFee: "5000" } })], /destination\.feeAsset is not allowed \(a handover profile pays x402, not mpp\)/],
     ["destination の scheme が exact でない", [usdcProfile({ destination: { ...destination(), scheme: "tempo/charge" } })], /destination\.scheme must be "exact"/],
     ["destination が SVM", [usdcProfile({ destination: { scheme: "exact", network: "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1", asset: "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU", decimals: 6 } })], /destination\.network must be an EVM network/],
@@ -307,13 +309,34 @@ describe("指紋（handoverAuthoritativeTermsOf）", () => {
     return config.profiles.map((profile) => fingerprintOf(handoverAuthoritativeTermsOf(profile, config)));
   };
   const baseline = fingerprints(withHandover());
+  test("entry を省いた x402 のプロファイルは今と同じ（entry = pay、今の入口で引け、指紋も同じ。tempo の欄は無い）", () => {
+    const config = parsed(withHandover());
+    expect(config.profiles.map((profile) => profile.entry)).toEqual(["usdc", "zusdc"]);
+    expect(handoverProfileOf(config, "usdc")?.profileId).toBe("ho-usdc");
+    expect(handoverProfileOf(config, "zusdc")?.profileId).toBe("ho-zusdc");
+    expect(Object.hasOwn(config, "tempo")).toBe(false);
+    // 明示の entry = pay と、省いたものは同じ解析結果・同じ指紋。
+    const explicit = parsed(withHandover([usdcProfile({ entry: "usdc" }), zusdcProfile({ entry: "zusdc" })]));
+    expect(explicit).toEqual(config);
+    expect(fingerprints(withHandover([usdcProfile({ entry: "usdc" }), zusdcProfile({ entry: "zusdc" })]))).toEqual(baseline);
+    // 別の entry を付けても x402 の指紋は変わらない（指紋に entry は入らない）。今の入口（pay）では引けなくなる。
+    const renamed = withHandover([usdcProfile({ entry: "usdc-x402" }), zusdcProfile()]);
+    expect(fingerprints(renamed)).toEqual(baseline);
+    expect(handoverProfileOf(parsed(renamed), "usdc")).toBeUndefined();
+  });
+  test("x402 の指紋は基点の値のまま（M-T0 で控えた絶対値。entry を足した後も 1 バイトも変わらない）", () => {
+    expect(fingerprints(withHandover())).toEqual(["sha256:ab50c6fd037e4833f5765d8f9655df815c27426b61d4c3bb2d672cb924557c42", "sha256:f294aa5870e00c7280f912a39746c43c41587793c2d07042a3bf19e11b57049f"]);
+  });
   test("プロファイルの全体 + 3 つの期限（鍵の順は固定）", () => {
     const config = parsed(withHandover());
     const terms = handoverAuthoritativeTermsOf(config.profiles[0]!, config) as Record<string, unknown>;
     expect(Object.keys(terms)).toEqual(["handover", "profileId", "pay", "sourceRail", "source", "rail", "destination", "par", "maxUpstreamAmount", "fee", "acceptSeconds", "issueGraceMs", "minCredentialLifetimeMs"]);
-    expect(terms).toEqual({ handover: true, ...config.profiles[0], acceptSeconds: 120, issueGraceMs: 60_000, minCredentialLifetimeMs: 40_000 });
+    // `entry` はプロファイルにあるが、x402 の指紋には入れない（M-T1。今の指紋を変えない）。
+    const { entry: _usdcEntry, ...usdcWithoutEntry } = config.profiles[0]!;
+    expect(terms).toEqual({ handover: true, ...usdcWithoutEntry, acceptSeconds: 120, issueGraceMs: 60_000, minCredentialLifetimeMs: 40_000 });
     const zusdc = handoverAuthoritativeTermsOf(config.profiles[1]!, config) as { source: Record<string, unknown> };
-    expect(JSON.parse(JSON.stringify(zusdc))).toEqual({ handover: true, ...config.profiles[1], acceptSeconds: 120, issueGraceMs: 60_000, minCredentialLifetimeMs: 40_000 });
+    const { entry: _zusdcEntry, ...zusdcWithoutEntry } = config.profiles[1]!;
+    expect(JSON.parse(JSON.stringify(zusdc))).toEqual({ handover: true, ...zusdcWithoutEntry, acceptSeconds: 120, issueGraceMs: 60_000, minCredentialLifetimeMs: 40_000 });
     expect(baseline[0]).not.toBe(baseline[1]);
     expect(fingerprints(withHandover())).toEqual(baseline);
   });

@@ -108,7 +108,10 @@ export function routeListBody(config: RouterConfig, canonicalBaseUrl: string, x4
     })),
     ...(handover === undefined ? {} : { handover: handoverListingOf(handover, canonicalBaseUrl) }),
     // 返金の方針（`docs/refund-requirements.md` FR-R8・FR-R9）。`manual` の配備だけ。無指定・`none` の一覧は byte 単位で今までと同じ。
-    ...(config.refunds?.policy === "manual" ? { refunds: refundPolicyListingOf(config.refunds.contact ?? "") } : {}),
+    // 上流が MPP の入口がある配備だけ、その入口が対象外であることを 1 文足す（無い配備の文は今までと同じ）。
+    ...(config.refunds?.policy === "manual"
+      ? { refunds: refundPolicyListingOf(config.refunds.contact ?? "", handover?.profiles.some((profile) => profile.upstreamRail === "mpp") === true) }
+      : {}),
   };
 }
 
@@ -126,14 +129,20 @@ export const REFUND_POLICY_TERMS: readonly string[] = Object.freeze([
   "The statuses paid_data_unavailable, unknown and awaiting_payment are not proof that nothing was paid.",
 ]);
 
-export function refundPolicyListingOf(contact: string): Record<string, unknown> {
+/**
+ * 上流が MPP の入口（署名を返す形）がある配備だけ、上の文に足す 1 文（`docs/handover-mpp-upstream-design.md` §7、要件 FR-M15）。
+ * その入口では手作業の返金を約束しない（入口の開示の `no_refund_mpp` と同じ向き）。
+ */
+export const REFUND_POLICY_MPP_HANDOVER_TERM = "Credential handover entries whose upstream is MPP are not covered: nothing is refunded there, whether or not the credential was used.";
+
+export function refundPolicyListingOf(contact: string, mppHandover = false): Record<string, unknown> {
   return {
     policy: "manual",
     contact,
     /** 申告のときに伝えるもの（FR-R8）。 */
     claimWith: ["paymentId", "inbound transaction", "sender address"],
     claimWithinDays: 90,
-    terms: REFUND_POLICY_TERMS,
+    terms: mppHandover ? [...REFUND_POLICY_TERMS, REFUND_POLICY_MPP_HANDOVER_TERM] : REFUND_POLICY_TERMS,
   };
 }
 

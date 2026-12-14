@@ -11,6 +11,7 @@ import { afterEach, describe, expect, test } from "vitest";
 import {
   HANDOVER_CREDENTIAL_ALLOWANCE_BYTES,
   HANDOVER_MAX_HEADER_VALUE_BYTES,
+  HANDOVER_MAX_STORED_VALUE_BYTES,
   HandoverVaultError,
   createHandoverVault,
   type CreateHandoverVaultOptions,
@@ -573,5 +574,205 @@ describe("値を漏らさない", () => {
     attempt(() => v.recount([]));
     expect(seen.length).toBeGreaterThan(30);
     for (const text of seen) expect(text).not.toContain(CANARY);
+  });
+});
+
+describe("購入ごとの値の上限（`docs/handover-mpp-upstream-design.md` §6、M-T6）", () => {
+  const MPP_MAX = 6144;
+  const allowanceOf = (maxValueBytes: number): number => 2 * maxValueBytes + 64 + 256;
+  const mppCred = (bytes: number, expiresAtMs = 2_000_000): { headerName: string; headerValue: string; expiresAtMs: number } => ({ headerName: "Authorization", headerValue: `Payment ${"A".repeat(bytes - 8)}`, expiresAtMs });
+
+  test("固定の最大は 8192。既定の上限と枠は今のまま", () => {
+    expect(HANDOVER_MAX_STORED_VALUE_BYTES).toBe(8192);
+    expect(HANDOVER_MAX_HEADER_VALUE_BYTES).toBe(3072);
+    expect(ALLOWANCE).toBe(allowanceOf(3072));
+  });
+
+  test("per-purchase limit: 上限を省いた予約（x402）は今と同じ 3072 で落ちる。MPP の上限の予約は上限いっぱいまで書ける", () => {
+    const { v } = vault({ maxStoredBytes: 10 * allowanceOf(8192) });
+    v.reserve("x402");
+    expect(codeOf(() => v.put("x402", cred("a".repeat(3073))))).toBe("invalid_credential");
+    expect(v.put("x402", cred("a".repeat(3072))).storedBytes).toBeGreaterThan(3072);
+    v.reserve("mpp", MPP_MAX);
+    expect(codeOf(() => v.put("mpp", mppCred(MPP_MAX + 1)))).toBe("invalid_credential");
+    const stored = v.put("mpp", mppCred(MPP_MAX));
+    expect(v.get("mpp", stored.headerSha256)).toEqual({ ok: true, credential: mppCred(MPP_MAX) });
+    // 予約の無い購入は既定の上限（今と同じ順: 値の検査が先）。
+    expect(codeOf(() => v.put("none", cred("a".repeat(3073))))).toBe("invalid_credential");
+    expect(codeOf(() => v.put("none", cred("a".repeat(3072))))).toBe("not_reserved");
+    // 固定の最大を超える値は、どの上限の予約でも形として拒否。
+    v.reserve("big", 8192);
+    expect(codeOf(() => v.put("big", mppCred(8193)))).toBe("invalid_credential");
+    expect(v.put("big", mppCred(8192)).storedBytes).toBeGreaterThan(8192);
+  });
+
+  test("resize unclean: 消せない一時ファイルが残る間は、小さい上限で取り直しても枠を縮めない（ディスクの大きさ ≤ 数えた大きさ）", () => {
+    let armed: readonly VaultFsOp[] = [];
+    const { v, dir } = vault({ maxStoredBytes: 10 * allowanceOf(8192), fsHooksForTest: { before: (op) => { if (armed.includes(op)) throw new Error("injected"); } } });
+    v.reserve("p", 8192);
+    armed = ["fsync", "unlink"];
+    expect(codeOf(() => v.put("p", mppCred(8192)))).toBe("write_failed");
+    // 一時ファイル（8192 バイト超）が残っている。小さい上限で取り直しても、枠は前のまま。
+    expect(readdirSync(dir)).toHaveLength(1);
+    expect(v.reserve("p", 1)).toBe(true);
+    expect(v.snapshot().bytes).toBe(allowanceOf(8192));
+    // 上限そのものは新しい値（1 バイトを超える値は書けない）。
+    expect(codeOf(() => v.put("p", mppCred(100)))).toBe("invalid_credential");
+    // 片付けができるようになれば、取り直しで枠が縮む。
+    armed = [];
+    expect(v.reserve("p", 3072)).toBe(true);
+    expect(readdirSync(dir)).toEqual([]);
+    expect(v.reserve("p", 1024)).toBe(true);
+    expect(v.snapshot().bytes).toBe(allowanceOf(1024));
+    expect(v.release("p")).toBe(true);
+    expect(v.snapshot()).toEqual({ count: 0, bytes: 0, reconciled: true });
+  });
+
+  test("resize unclean: 書きかけの .json が残る間は、次の put は新しいファイルを作らない（1 購入のファイルは高々 1 つ）", () => {
+    let armed: readonly VaultFsOp[] = [];
+    const { v, dir } = vault({ maxStoredBytes: 10 * allowanceOf(8192), fsHooksForTest: { before: (op) => { if (armed.includes(op)) throw new Error("injected"); } } });
+    const quotes = (bytes: number): { headerName: string; headerValue: string; expiresAtMs: number } => ({ headerName: "Authorization", headerValue: '"'.repeat(bytes), expiresAtMs: 2_000_000 });
+    v.reserve("p", 8192);
+    // rename の後の dirsync と、後始末の unlink が失敗: 大きい .json が残る（dirty）。
+    armed = ["dirsync", "unlink"];
+    expect(codeOf(() => v.put("p", quotes(8192)))).toBe("write_failed");
+    expect(readdirSync(dir)).toEqual(["p.json"]);
+    // 小さい上限で取り直す（取り直しは一時ファイルの記録だけを片付ける。.json は書きかけのまま）。
+    // 片付けられないまま書こうとする: 新しい一時ファイルは作らない。
+    armed = [];
+    expect(v.reserve("p", 3072)).toBe(true);
+    expect(readdirSync(dir)).toEqual(["p.json"]);
+    expect(v.snapshot().bytes).toBe(allowanceOf(8192));
+    armed = ["fsync", "unlink"];
+    expect(codeOf(() => v.put("p", quotes(3072)))).toBe("write_failed");
+    expect(readdirSync(dir)).toEqual(["p.json"]);
+    // 片付けられるようになれば書ける。枠は実際の大きさになる。
+    armed = [];
+    const stored = v.put("p", quotes(3072));
+    expect(readdirSync(dir)).toEqual(["p.json"]);
+    expect(v.snapshot()).toEqual({ count: 1, bytes: stored.storedBytes, reconciled: true });
+  });
+
+  test("resize unclean: 返却待ち（release が消せなかった）の予約も、取り直しで枠を縮めない", () => {
+    let armed: readonly VaultFsOp[] = [];
+    const { v } = vault({ maxStoredBytes: 10 * allowanceOf(8192), fsHooksForTest: { before: (op) => { if (armed.includes(op)) throw new Error("injected"); } } });
+    v.reserve("p", 8192);
+    armed = ["fsync", "unlink"];
+    expect(codeOf(() => v.put("p", mppCred(8192)))).toBe("write_failed");
+    expect(v.release("p")).toBe(false);
+    expect(v.reserve("p", 1)).toBe(true);
+    expect(v.snapshot().bytes).toBe(allowanceOf(8192));
+    armed = [];
+    expect(v.release("p")).toBe(true);
+    expect(v.snapshot()).toEqual({ count: 0, bytes: 0, reconciled: true });
+  });
+
+  test("recount order: 数え直しの後も、保管済みの購入への大きすぎる値は今と同じ invalid_credential（already_stored より先）", () => {
+    const { v } = vault();
+    v.reserve("p");
+    v.put("p", cred());
+    expect(codeOf(() => v.put("p", cred("a".repeat(3073))))).toBe("invalid_credential");
+    v.recount(["p"]);
+    expect(codeOf(() => v.put("p", cred("a".repeat(3073))))).toBe("invalid_credential");
+    expect(codeOf(() => v.put("p", cred("a".repeat(3072))))).toBe("already_stored");
+  });
+
+  test("枠は購入ごとの上限から求める。全体の件数とバイト数の上限は今のまま", () => {
+    const { v } = vault({ maxStoredCredentials: 3, maxStoredBytes: allowanceOf(MPP_MAX) + ALLOWANCE });
+    expect(v.reserve("mpp", MPP_MAX)).toBe(true);
+    expect(v.snapshot()).toMatchObject({ count: 1, bytes: allowanceOf(MPP_MAX) });
+    expect(v.reserve("x402")).toBe(true);
+    expect(v.snapshot()).toMatchObject({ count: 2, bytes: allowanceOf(MPP_MAX) + ALLOWANCE });
+    // バイト数の上限に達した: どちらの上限でも、もう取れない。
+    expect(v.reserve("more")).toBe(false);
+    expect(v.reserve("more", MPP_MAX)).toBe(false);
+    // 書いたら、枠は実際の大きさになる。
+    const stored = v.put("mpp", mppCred(1400));
+    expect(v.snapshot().bytes).toBe(stored.storedBytes + ALLOWANCE);
+    expect(v.release("x402")).toBe(true);
+    expect(v.snapshot()).toMatchObject({ count: 1, bytes: stored.storedBytes });
+  });
+
+  test("上限の範囲の外は invalid_limits（枠は取らない）", () => {
+    const { v } = vault();
+    for (const bad of [0, -1, 8193, 1.5, Number.NaN, Number.POSITIVE_INFINITY, "6144" as never]) {
+      expect(codeOf(() => v.reserve("p1", bad))).toBe("invalid_limits");
+    }
+    expect(v.snapshot()).toMatchObject({ count: 0, bytes: 0 });
+    // 範囲の両端は取れる。
+    expect(v.reserve("p1", 1)).toBe(true);
+    expect(v.reserve("p2", 8192)).toBe(true);
+    expect(v.snapshot()).toMatchObject({ count: 2, bytes: allowanceOf(1) + allowanceOf(8192) });
+  });
+
+  test("保管前の予約を別の上限で取り直すと、枠を取り直す。入らなければ元の予約のまま。保管済みには効かない", () => {
+    const { v } = vault({ maxStoredBytes: allowanceOf(MPP_MAX) });
+    expect(v.reserve("p1")).toBe(true);
+    expect(v.snapshot().bytes).toBe(ALLOWANCE);
+    expect(v.reserve("p1", MPP_MAX)).toBe(true);
+    expect(v.snapshot()).toMatchObject({ count: 1, bytes: allowanceOf(MPP_MAX) });
+    // 全体の上限を超える取り直しは false。元の予約（6144）は残る。
+    expect(v.reserve("p1", 8192)).toBe(false);
+    expect(v.snapshot()).toMatchObject({ count: 1, bytes: allowanceOf(MPP_MAX) });
+    expect(v.put("p1", mppCred(MPP_MAX)).storedBytes).toBeGreaterThan(MPP_MAX);
+    // 小さく取り直すと、その上限で落ちる。
+    const { v: w } = vault();
+    w.reserve("p2", MPP_MAX);
+    w.reserve("p2");
+    expect(w.snapshot().bytes).toBe(ALLOWANCE);
+    expect(codeOf(() => w.put("p2", mppCred(3073)))).toBe("invalid_credential");
+    const stored = w.put("p2", mppCred(3000));
+    // 保管済みには効かない（枠は実際の大きさのまま）。
+    expect(w.reserve("p2", 8192)).toBe(true);
+    expect(w.snapshot().bytes).toBe(stored.storedBytes);
+  });
+
+  test("再起動の後・上限を下げた後も、発行済みの値は読める（読み出しと起動時の検査は設定に依らない固定の最大）", () => {
+    const root = path.join(tempRoot(), "vault");
+    const { v } = vault({ dir: root, maxStoredBytes: 4 * allowanceOf(8192) });
+    v.reserve("mpp", MPP_MAX);
+    const stored = v.put("mpp", mppCred(MPP_MAX, 9_000_000));
+    v.reserve("max", 8192);
+    const storedMax = v.put("max", mppCred(8192, 9_000_000));
+    // 再起動: 新しい vault は、どの購入がどの上限だったかを知らない（MPP のプロファイルを設定から外した場合も同じ）。
+    const { v: restarted } = vault({ dir: root, maxStoredBytes: 4 * allowanceOf(8192) }, false);
+    expect(restarted.recount(["mpp", "max"])).toEqual({ count: 2, bytes: stored.storedBytes + storedMax.storedBytes });
+    expect(restarted.get("mpp", stored.headerSha256)).toEqual({ ok: true, credential: mppCred(MPP_MAX, 9_000_000) });
+    expect(restarted.get("max", storedMax.headerSha256)).toEqual({ ok: true, credential: mppCred(8192, 9_000_000) });
+    // 期限は読めていて、期限が来れば削除の対象になる。
+    const { v: later } = vault({ dir: root, maxStoredBytes: 4 * allowanceOf(8192), now: () => 9_000_000 }, false);
+    later.recount(["mpp", "max"]);
+    expect(later.dueIds().sort()).toEqual(["max", "mpp"]);
+    // 起動時に数え直す枠は、ファイルの実際の大きさ（全体の上限が小さくても読める）。
+    const { v: small } = vault({ dir: root, maxStoredBytes: ALLOWANCE }, false);
+    small.recount(["mpp"]);
+    expect(small.get("mpp", stored.headerSha256).ok).toBe(true);
+    expect(small.reserve("new")).toBe(false);
+  });
+
+  test("固定の最大を超えるファイル・書いた形でないファイルは corrupt", () => {
+    const root = path.join(tempRoot(), "vault");
+    const { v } = vault({ dir: root, maxStoredBytes: 4 * allowanceOf(8192) });
+    v.reserve("p1", 8192);
+    const stored = v.put("p1", mppCred(8192));
+    const file = path.join(root, "p1.json");
+    const good = readFileSync(file, "utf8");
+    const corrupt = { ok: false, reason: "corrupt" };
+    writeFileSync(file, `${good}${" ".repeat(allowanceOf(8192))}`);
+    expect(v.get("p1", stored.headerSha256)).toEqual(corrupt);
+    // 余白を足しただけ（固定の最大の内）でも、書いた形でないので読まない。
+    writeFileSync(file, `${good} `);
+    expect(v.get("p1", stored.headerSha256)).toEqual(corrupt);
+    writeFileSync(file, ` ${good}`);
+    expect(v.get("p1", stored.headerSha256)).toEqual(corrupt);
+    // 鍵の順が違う。
+    const parsed = JSON.parse(good) as { headerName: string; headerValue: string; expiresAtMs: number };
+    writeFileSync(file, JSON.stringify({ expiresAtMs: parsed.expiresAtMs, headerName: parsed.headerName, headerValue: parsed.headerValue }));
+    expect(v.get("p1", stored.headerSha256)).toEqual(corrupt);
+    // 値が固定の最大を超える。
+    writeFileSync(file, JSON.stringify({ ...parsed, headerValue: "a".repeat(8193) }));
+    expect(v.get("p1", sha("a".repeat(8193)))).toEqual(corrupt);
+    writeFileSync(file, good);
+    expect(v.get("p1", stored.headerSha256).ok).toBe(true);
   });
 });

@@ -23,6 +23,12 @@ export interface RefundSibling {
   readonly source: { readonly network: string; readonly asset: string; readonly amount: string; readonly payTo: string; readonly payer?: string };
   /** 送信が x402（EVM）で、署名の前の記録（§4）が効く種類か。Solana・MPP の送信は `false`。 */
   readonly destinationRecorded: boolean;
+  /**
+   * 署名を返す形で、上流が MPP（Tempo）の注文が、発行の予約か署名の前の記録まで進んだ（`docs/handover-mpp-upstream-design.md` §7、要件 FR-M15）。
+   * この印のある兄弟が 1 件でもあれば、どの根拠を付けても返金の予定を通さず、一覧でも R にしない:
+   * 署名した取引は誰でも送出でき、「使われなかった」を確かめる手順がまだ無い（FR-M15b）。
+   */
+  readonly mppHandoverReserved?: boolean;
   readonly facts: PurchaseFacts;
 }
 
@@ -108,6 +114,7 @@ export type RefundRefusal =
   | "delivered"
   | "authorization_unconfirmed"
   | "outbound_unconfirmed"
+  | "mpp_handover_reserved"
   | "sibling_unreadable"
   | "claim_not_recorded"
   | "claim_unknown_recipient"
@@ -248,6 +255,9 @@ function authorizationConfirmed(evidence: RefundEvidence, fact: AuthorizationFac
 
 /** 兄弟 1 件について、上流用の署名が残っていないと言えるか（§6.2 の 9）。 */
 function siblingOutboundClear(sibling: RefundSibling, evidence: RefundEvidence): RefundRefusal | undefined {
+  // 上流が MPP の署名を返す形で、発行の予約まで進んだ: 根拠の欄（`unused`・`outbound`・`legacy`）を見る前に断る。
+  // 根拠で外せる道を作らない（要件 FR-M15。運用者の判断だけで R にする道も無い）。
+  if (sibling.mppHandoverReserved === true) return "mpp_handover_reserved";
   const confirmedOutbound = (evidence.outbound ?? []).some((entry) => entry.paymentId === sibling.paymentId);
   const authorizations = sibling.facts.authorizations;
   // 署名の行が 1 つでもあれば、種類に依らず、その全ての nonce に確認が要る。
@@ -372,6 +382,7 @@ export type RefundClassNote =
   | "legacy_row"
   | "authorization_recorded"
   | "outbound_unrecorded_rail"
+  | "mpp_handover_reserved"
   | "unreadable"
   | "claim_only"
   | "inbound_confirmation_required"
@@ -390,6 +401,9 @@ export interface RefundClassification {
  */
 export function classifyRefundCandidate(siblings: readonly RefundSibling[], inProgress: readonly RefundRecipient[], hasInboundKey: boolean): RefundClassification {
   if (siblings.length === 0) return { class: "U", notes: ["claim_only", "inbound_confirmation_required"] };
+  // 上流が MPP の署名を返す形で、発行の予約まで進んだ兄弟が 1 件でもあれば、**他のどの区分より先に** U（要件 FR-M15 の「常に U」。
+  // zUSDC・進行中・受取先が使用中・提供済みの兄弟と組でも同じ）。`decideRefund` は、この組をどの根拠でも通さない。
+  if (siblings.some((sibling) => sibling.mppHandoverReserved === true)) return { class: "U", notes: ["mpp_handover_reserved"] };
   if (siblings.some((sibling) => sibling.kind === "private" || (sibling.sourceRail !== undefined && !IN_SCOPE_RAILS.has(sibling.sourceRail)))) return { class: "out_of_scope", notes: ["zusdc_or_private"] };
   if (siblings.some((sibling) => !isTerminal(sibling.status))) return { class: "in_progress", notes: ["not_terminal"] };
   const busy = siblings.some((sibling) => inProgress.some((other) => sameRecipient(other, { network: sibling.source.network, asset: sibling.source.asset, payTo: sibling.source.payTo })));

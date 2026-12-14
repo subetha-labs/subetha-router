@@ -9,6 +9,8 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
+import { MPP_FIXTURE_CURRENCY, startMppUpstream, type MppUpstream } from "./dynamic/mpp-upstream.js";
+import { startTempoRpc, type TempoRpc } from "./dynamic/tempo-rpc.js";
 import { startVerifyingFacilitator, type VerifyingFacilitator } from "./dynamic/verifying-facilitator.js";
 import { FIXTURE_ASSET, FIXTURE_NETWORK, FIXTURE_PAY_TO, FIXTURE_TX, standardAccept, startX402Upstream, type X402Upstream } from "./dynamic/x402-upstream.js";
 import { runToExit, startListening, type Listening, type RunResult } from "./loopback.js";
@@ -27,9 +29,17 @@ export const DYNAMIC_PAY_TO = "0x00000000000000000000000000000000000000A2";
 export const CANONICAL_BASE_URL = "http://127.0.0.1:8500";
 export const ALICE = { id: "alice", token: "tok-alice-synthetic" };
 export const BOB = { id: "bob", token: "tok-bob-synthetic" };
-export const HOSTS = { provider: "provider.test", facilitator: "facilitator.other.test", staticUpstream: "static.provider.test" } as const;
+export const HOSTS = { provider: "provider.test", facilitator: "facilitator.other.test", staticUpstream: "static.provider.test", mppProvider: "mpp.provider.test" } as const;
 export const USDC_PROFILE = "ho-usdc";
 export const ZUSDC_PROFILE = "ho-zusdc";
+/** 上流が MPP の入口（`mpp: true` のときだけ置く）。 */
+export const USDC_MPP_PROFILE = "ho-usdc-mpp";
+export const ZUSDC_MPP_PROFILE = "ho-zusdc-mpp";
+export const USDC_MPP_ENTRY = "usdc-mpp";
+export const ZUSDC_MPP_ENTRY = "zusdc-mpp";
+export const TEMPO_NETWORK = "eip155:42431";
+/** ガス代の上限（設定の `destination.maxFee`。fixture の見積もりに余裕を掛けた cap が入り、zUSDC の 1 件の上限（上流の額の上限 + 手数料の最大 ≤ 20000）にも収まる大きさ）。 */
+export const MPP_MAX_FEE = "8000";
 export const STATIC_ROUTE = "r-static-usdc";
 export const EXACT_ROUTE = "md-zusdc-exact";
 export const DYNAMIC_PROFILE = "dyn-usdc";
@@ -55,6 +65,19 @@ export interface HandoverHarnessOptions {
   readonly coordinatorArgs?: readonly string[];
   /** Router を起動しない（試験が `startRouter` を呼ぶ）。 */
   readonly skipRouter?: boolean;
+  /**
+   * 上流が MPP の入口（`usdc-mpp`・`zusdc-mpp`）も置く（`docs/handover-mpp-upstream-design.md`）: 実 `mppx/server` の上流の fixture（`mpp.provider.test`）と
+   * 合成の Tempo の RPC（`other.test`）を立て、Router の子に Tempo の能力（乱数鍵）を渡す。既定は置かない（今の構成と同じ）。
+   */
+  readonly mpp?: boolean;
+}
+
+/** 上流が MPP の fixture（`mpp: true` のときだけ）。 */
+export interface HandoverMppFixtures {
+  readonly rpc: TempoRpc;
+  readonly upstream: MppUpstream;
+  /** 上流の URL の origin（`https://mpp.provider.test`）。 */
+  readonly origin: string;
 }
 
 export interface JournalRow {
@@ -77,6 +100,10 @@ export interface HandoverHarness {
   router: Listening;
   /** Router の送信鍵のアドレス（今の子のもの）。 */
   signer: string;
+  /** Router の Tempo の送信鍵のアドレス（今の子のもの。`mpp: true` のときだけ）。 */
+  tempoSigner: string;
+  /** 上流が MPP の fixture（`mpp: true` のときだけ）。 */
+  readonly mpp: HandoverMppFixtures | undefined;
   /** 設定の文書（試験が書き換えて `startRouter({ document })` に渡せる）。 */
   readonly document: Record<string, unknown>;
   startRouter(options?: { stopAt?: string; document?: Record<string, unknown> }): Promise<void>;
@@ -87,6 +114,8 @@ export interface HandoverHarness {
   stopAll(): Promise<void>;
   journal(): JournalRow[];
   coordinatorCalls(): Promise<{ byRoute: Record<string, number>; byOrder: Record<string, Record<string, number>> }>;
+  /** Router の子（これまでの全て）が、Tempo の元の鍵の `signTransaction` を呼んだ回数。 */
+  tempoSignCount(): number;
   /** これまでの全ての Router の子の stdout・stderr。 */
   logs(): string;
   /** 外への呼び出しの数（facilitator の verify・settle、Coordinator の全呼び出し、上流の読み取りと支払い）。 */
@@ -107,11 +136,22 @@ function documentOf(options: HandoverHarnessOptions, vaultDir: string): Record<s
   const entries = options.entries === true;
   const destination = { scheme: "exact", network: NETWORK, asset: USDC, decimals: 6, tokenDomain: { name: "USDC", version: "2" } };
   const fee = { flat: "1000", bps: 0, min: "1000" };
-  const profiles = pays.map((pay) =>
+  const x402Profiles = pays.map((pay) =>
     pay === "usdc"
       ? { id: USDC_PROFILE, pay, sourceRail: "x402", source: { network: NETWORK, asset: USDC, decimals: 6, payTo: HANDOVER_PAY_TO }, destination, maxUpstreamAmount: "10000", fee }
       : { id: ZUSDC_PROFILE, pay, sourceRail: "subetha-exact", source: { network: NETWORK, asset: ZUSDC, decimals: 6 }, destination, maxUpstreamAmount: "10000", fee },
   );
+  // 上流が MPP の入口: 同じ `pay` の x402 の入口と並べて置く（USDC の受取先は同じ専用のアドレス）。
+  const mppDestination = { scheme: "tempo/charge", network: TEMPO_NETWORK, asset: MPP_FIXTURE_CURRENCY, decimals: 6, feeAsset: MPP_FIXTURE_CURRENCY, maxFee: MPP_MAX_FEE };
+  const mppProfiles =
+    options.mpp === true
+      ? pays.map((pay) =>
+          pay === "usdc"
+            ? { id: USDC_MPP_PROFILE, entry: USDC_MPP_ENTRY, pay, sourceRail: "x402", rail: "mpp", source: { network: NETWORK, asset: USDC, decimals: 6, payTo: HANDOVER_PAY_TO }, destination: mppDestination, maxUpstreamAmount: "10000", fee }
+            : { id: ZUSDC_MPP_PROFILE, entry: ZUSDC_MPP_ENTRY, pay, sourceRail: "subetha-exact", rail: "mpp", source: { network: NETWORK, asset: ZUSDC, decimals: 6 }, destination: mppDestination, maxUpstreamAmount: "10000", fee },
+        )
+      : [];
+  const profiles = [...x402Profiles, ...mppProfiles];
   const wide = { quotesPerMinuteGlobal: 1000, quotesPerMinutePerSource: 1000, purchasesPerMinuteGlobal: 1000, purchasesPerMinutePerSource: 1000, perHostPerMinute: 1000, perAddressPerMinute: 1000, perAddressConcurrent: 64, perHostConcurrent: 64, concurrentGlobal: 64, concurrentPerSource: 64 };
   // 静的 route は 1 本は要る（`router.routes` は空にできない）: x402 の USDC の静的 route を常に置く。`entries` で `subetha-exact` の静的 route と動的プロファイルを足す。
   const routes: Record<string, unknown> = {
@@ -143,7 +183,15 @@ function documentOf(options: HandoverHarnessOptions, vaultDir: string): Record<s
         : {
             handover: {
               profiles,
-              budget: { maxPurchases: 200, buckets: [{ network: NETWORK, asset: USDC, maxTotal: "10000000", maxPerPurchase: "20000" }, { network: NETWORK, asset: ZUSDC, maxTotal: "10000000", maxPerPurchase: "20000" }] },
+              budget: {
+                maxPurchases: 200,
+                buckets: [
+                  { network: NETWORK, asset: USDC, maxTotal: "10000000", maxPerPurchase: "20000" },
+                  { network: NETWORK, asset: ZUSDC, maxTotal: "10000000", maxPerPurchase: "20000" },
+                  ...(options.mpp === true ? [{ network: TEMPO_NETWORK, asset: MPP_FIXTURE_CURRENCY, maxTotal: "10000000", maxPerPurchase: "100000" }] : []),
+                ],
+              },
+              ...(options.mpp === true ? { tempo: {} } : {}),
               limits: { ...wide, maxUnsettledPromotionsPerDay: 100 },
               acceptSeconds: options.acceptSeconds ?? 120,
               issueGraceMs: options.issueGraceMs ?? 60_000,
@@ -178,6 +226,7 @@ export async function startHandoverHarness(options: HandoverHarnessOptions): Pro
   const journalPath = path.join(dir, "journal.ndjson");
   const vaultDir = path.join(dir, "vault");
   const signalPath = path.join(dir, "stop.signal");
+  const tempoSignLog = path.join(dir, "tempo-sign.log");
   const configPath = path.join(dir, "router.config.json");
   const caPath = path.join(dir, "ca.pem");
   const tokenFile = path.join(dir, "provider.token");
@@ -196,6 +245,14 @@ export async function startHandoverHarness(options: HandoverHarnessOptions): Pro
     ? await startListening("tests/fixtures/subetha-exact-facilitator.ts", [...(options.coordinatorArgs ?? []), "--provider-id", COORDINATOR_PROVIDER, "--bearer", COORDINATOR_BEARER, "--chain-id", String(CHAIN_ID), "--asset", ZUSDC, "--ttl-seconds", "600"])
     : undefined;
 
+  // 上流が MPP の fixture: 合成の Tempo の RPC（ブロックの時刻は実時間）と、実 `mppx/server` の上流。
+  let mpp: HandoverMppFixtures | undefined;
+  if (options.mpp === true) {
+    const rpc = await startTempoRpc({ tls: options.tls });
+    rpc.blockTimestamp = () => Math.floor(Date.now() / 1000);
+    const upstream = await startMppUpstream(options.tls, rpc.plainUrl, HOSTS.mppProvider);
+    mpp = { rpc, upstream, origin: `https://${HOSTS.mppProvider}` };
+  }
   const env: Record<string, string> = {
     ROUTER_CONFIG_PATH: configPath,
     ROUTER_JOURNAL_PATH: journalPath,
@@ -213,8 +270,14 @@ export async function startHandoverHarness(options: HandoverHarnessOptions): Pro
           ROUTER_SUBETHA_EXACT_TOKEN_FILE: tokenFile,
         }),
     SUBETHA_TEST_CA_PATH: caPath,
-    SUBETHA_TEST_DIAL_MAP: JSON.stringify({ [HOSTS.provider]: provider.port, [HOSTS.staticUpstream]: provider.port, [HOSTS.facilitator]: facilitator.port }),
+    SUBETHA_TEST_DIAL_MAP: JSON.stringify({
+      [HOSTS.provider]: provider.port,
+      [HOSTS.staticUpstream]: provider.port,
+      [HOSTS.facilitator]: facilitator.port,
+      ...(mpp === undefined ? {} : { [HOSTS.mppProvider]: mpp.upstream.port, [new URL(mpp.rpc.url).hostname]: mpp.rpc.port }),
+    }),
     HANDOVER_STOP_SIGNAL: signalPath,
+    ...(mpp === undefined ? {} : { SUBETHA_TEST_TEMPO_RPC_URL: mpp.rpc.url, SUBETHA_TEST_TEMPO_SIGN_LOG: tempoSignLog }),
   };
   const past: string[] = [];
   const childEnv = (stopAt: string | undefined): Record<string, string> => ({ ...env, ...(stopAt === undefined ? {} : { HANDOVER_STOP_AT: stopAt }) });
@@ -233,6 +296,8 @@ export async function startHandoverHarness(options: HandoverHarnessOptions): Pro
     coordinator,
     router: undefined as unknown as Listening,
     signer: "",
+    tempoSigner: "",
+    mpp,
     document,
     async startRouter(start = {}) {
       if (harness.router !== undefined) {
@@ -241,8 +306,9 @@ export async function startHandoverHarness(options: HandoverHarnessOptions): Pro
       }
       writeFileSync(configPath, JSON.stringify(start.document ?? document, null, 2));
       harness.router = await startListening("tests/fixtures/router-handover-process.ts", [], childEnv(start.stopAt), { listenTimeoutMs: 30_000 });
-      const operator = harness.router.stdout().split("\n").filter((line) => line.startsWith("{")).map((line) => JSON.parse(line) as { event?: string; address?: string }).find((line) => line.event === "operator");
+      const operator = harness.router.stdout().split("\n").filter((line) => line.startsWith("{")).map((line) => JSON.parse(line) as { event?: string; address?: string; tempoAddress?: string }).find((line) => line.event === "operator");
       harness.signer = operator?.address ?? "";
+      harness.tempoSigner = operator?.tempoAddress ?? "";
     },
     async runRouterToExit(failing) {
       if (harness.router !== undefined) {
@@ -268,7 +334,7 @@ export async function startHandoverHarness(options: HandoverHarnessOptions): Pro
     },
     async stopAll() {
       await harness.stopRouter();
-      await Promise.all([provider.close(), facilitator.close(), coordinator?.stop()]);
+      await Promise.all([provider.close(), facilitator.close(), coordinator?.stop(), mpp?.upstream.close(), mpp?.rpc.close()]);
     },
     journal: () =>
       (existsSync(journalPath) ? readFileSync(journalPath, "utf8") : "")
@@ -277,6 +343,7 @@ export async function startHandoverHarness(options: HandoverHarnessOptions): Pro
         .map((line) => JSON.parse(line) as JournalRow),
     coordinatorCalls: async () =>
       coordinator === undefined ? { byRoute: {}, byOrder: {} } : ((await (await fetch(`${coordinator.baseUrl}/_fixture/calls`)).json()) as { byRoute: Record<string, number>; byOrder: Record<string, Record<string, number>> }),
+    tempoSignCount: () => (existsSync(tempoSignLog) ? readFileSync(tempoSignLog, "utf8").split("\n").filter((line) => line !== "").length : 0),
     logs: () => [...past, ...(harness.router === undefined ? [] : [harness.router.stdout(), harness.router.stderr()])].join("\n"),
     async externalCalls() {
       const calls = await harness.coordinatorCalls();
@@ -293,7 +360,7 @@ export async function startHandoverHarness(options: HandoverHarnessOptions): Pro
     try {
       await harness.startRouter(options.stopAt === undefined ? {} : { stopAt: options.stopAt });
     } catch (error) {
-      await Promise.all([provider.close(), facilitator.close(), coordinator?.stop()]);
+      await Promise.all([provider.close(), facilitator.close(), coordinator?.stop(), mpp?.upstream.close(), mpp?.rpc.close()]);
       throw error;
     }
   }

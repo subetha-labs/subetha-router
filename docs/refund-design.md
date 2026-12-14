@@ -142,7 +142,15 @@ MPP の credential は、Router が断った時点で買い手の資金が動い
    - **静的・動的で、送信が x402（EVM）、`destination_pending` に進んだ**: `destination_authorization` と `dest_failed.authorization` の行が 1 つも無ければ通る（§4.3）。1 つでもあれば、**そのすべての** nonce について `evidence.unused` に確認（nonce、結果 `unused_after_expiry` か「取り消しだけで送金なし」、確定したブロックの番号と hash）が要る。
    - **静的・動的で、送信が Solana・MPP、`destination_pending` に進んだ**: `evidence.outbound` に運用者の確認（送信用の鍵の取引の調査）が**必ず**要る。署名の行が無いことでは通らない。
    - **署名を返す形で、発行の予約の行が無い**: 通る。
-   - **署名を返す形で、発行の予約の行がある**: `handover_authorization` の行が無ければ通る。あれば、すべての nonce の確認が要る（`credential_issued` を含む。`validBefore` を過ぎたことは確認のブロックの時刻で示す）。
+   - **署名を返す形（上流が x402）で、発行の予約の行がある**: `handover_authorization` の行が無ければ通る。あれば、すべての nonce の確認が要る（`credential_issued` を含む。`validBefore` を過ぎたことは確認のブロックの時刻で示す）。
+   - **署名を返す形で上流が MPP（Tempo）、発行の予約まで進んだ**: **どの根拠を付けても拒否**（`mpp_handover_reserved`。一覧では常に U で、注記も同じ語）。
+     署名した取引は誰でも送出でき、「使われなかった」を確かめる手順がまだ無い（`docs/handover-mpp-upstream-requirements.md` FR-M15・FR-M15b）。
+     予約の行・注文の欄・署名の前の記録の行（`handover_tempo_authorization`）のどれか 1 つがあれば当てはまる。予約の前に止まった注文は、上の「発行の予約の行が無い」と同じ。
+     保留は、x402 と同じ 4 か所に加えて、この口の署名の前の記録の追記でも見る（保留中は行を書かず、鍵を呼ばない。§6.3）。
+     既に書いてある予定にこの形の購入が結び付いた場合（一貫した journal では起きない）、署名の印（`refund_signed`）も同じ語で断る。保留は残り、取り消しはできる。
+     `rail` の欄が無い行を x402 と読むのは、上流の offer の方式が `exact` の時だけ。方式が無い・別の方式の行は読めない注文（下の「どれにも当てはまらない兄弟」）。
+     発行の予約・署名の前の記録の行があるのに注文の欄が無い（読めない）購入も、読めない注文として扱い、署名の印も断る（方式を言えない = MPP かもしれない）。
+     記録が読めない注文への応答の開示は、方針が `manual` の配備でも手作業の返金を約束しない（`no_refund` の集合）。
    - **`handover_issuance_duplicate`**: 同じ受信の支払いを使った別の発行が兄弟に入る。その兄弟が上の条件を満たす時だけ通る。
    - **秘匿購入の兄弟**: 発行の予約の行（`private_issuance_reserved`）が無ければ通る。あれば、`evidence.outbound` に運用者の確認が**必ず**要る（秘匿購入には署名の記録が無いので、行が無いことでは通らない）。
    - **どれにも当てはまらない兄弟**（読めない形の intent など）: 拒否。
@@ -171,6 +179,7 @@ store に `#refundHolds`（`inboundKey` の集合。取り消されていない 
 | 静的・動的 | `destination_pending` を追記する store の中（`deliver` の検査のあとに予定が書かれた場合のため。同じ queue） | 追記を拒否 → 同じ終端 |
 | 署名を返す形 | 発行の予約 `#reserveHandoverLocked`（`src/core/store.ts:1237-1244`。`#consumedInbound` の検査と同じ場所） | 予約しない → `unknown` ではなく未発行の終端（`paid_undelivered`、`not_sent`、`refund_hold`） |
 | 秘匿購入 | 発行の予約 `#reservePrivateLocked`（`src/core/store.ts:1208-1220`） | 予約しない（今の `collision` と同じ扱い） |
+| 署名を返す形（上流が MPP） | 上の発行の予約に加えて、署名の前の記録 `recordHandoverTempoAuthorization`（行 `handover_tempo_authorization` の追記。同じ queue） | 行を書かない（`held`）→ 署名口が止まり、鍵は呼ばれない。予約は消費済みなので終端は `unknown`（`handover_issue_failed`） |
 
 - 予定を書く前から進行中の購入は §6.2 の 7 が拒否する。予定を書いたあとに settle した購入は、`source_settled` で `inboundKey` が決まり、上の点で止まる。
 - 再起動の回復（`#resolveInterrupted`）は送信を再開しないので、保留を破らない。
@@ -196,6 +205,7 @@ store に `#refundHolds`（`inboundKey` の集合。取り消されていない 
 
 | 条件（上から順に見る） | 区分 |
 |---|---|
+| 兄弟に、署名を返す形で上流が MPP（Tempo）、発行の予約まで進んだ購入がある（**他のどの行より先**。zUSDC・進行中・提供済みの兄弟と組でも） | U（`mpp_handover_reserved`。返さない: 予定はどの根拠でも拒否） |
 | zUSDC の受信、秘匿購入 | 範囲外（一覧には出すが候補にしない） |
 | 終端でない。または同じ受取先に進行中の購入がある（journal 上。プロセスの中の実行中は、止まった Router の journal からは見えないので、`plan` の時に運用者の口が確かめる） | 進行中 |
 | 兄弟に `delivered`・`delivered_private`・`outcome: paid` がある | N |

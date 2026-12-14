@@ -6,6 +6,7 @@ import type { ExactPriceRecord } from "../shared/exact-pricing.js";
 import { createHash } from "node:crypto";
 
 import type { DestinationOffer } from "../ports/outbound.js";
+import type { HandoverTempoAuthorizationRecord } from "../ports/handover-outbound.js";
 import type { InboundOffer } from "../ports/inbound.js";
 
 export type InternalStatus =
@@ -256,6 +257,13 @@ export interface IntentHandover {
   /** `sha256("handover-order-v1" ‖ principalId ‖ order)`（小文字 hex 64 字）。注文の値そのものは持たない。 */
   readonly orderDigest: string;
   readonly pay: "usdc" | "zusdc";
+  /**
+   * 入口の名前（設定の `entry`）。行に欄が無ければ、ここにも無い（= `pay` と同じ。今の x402 の記録は 1 欄も変えない）。上流が MPP の注文は必須
+   * （`docs/handover-mpp-upstream-design.md` §2・§3）。読むときは `handoverEntryOf`。
+   */
+  readonly entry?: string;
+  /** 上流の方式。欄が無い = x402（今の行）。 */
+  readonly rail?: "mpp";
   readonly profileId: string;
   /** 上流の URL（検査済み）。 */
   readonly url: string;
@@ -264,8 +272,15 @@ export interface IntentHandover {
   readonly gen: string;
   /** 注文に結び付けた上流の offer（読み直しで完全一致を確かめる相手）。 */
   readonly upstreamOffer: DestinationOffer;
-  /** 上流額・換算後・手数料・受信額（base units の 10 進文字列）。 */
-  readonly pricing: { readonly upstreamAmount: string; readonly converted: string; readonly fee: string; readonly total: string };
+  /** 上流額・換算後・手数料・受信額（base units の 10 進文字列）。上流が MPP の注文だけ、ガス代の上限（`maxFee`）と見積もりの証跡（`estimate`）を持つ。 */
+  readonly pricing: {
+    readonly upstreamAmount: string;
+    readonly converted: string;
+    readonly fee: string;
+    readonly total: string;
+    readonly maxFee?: string;
+    readonly estimate?: { readonly gas: string; readonly maxFeePerGas: string; readonly bound: string; readonly atMs: number };
+  };
   /** Router が credential を受ける上限（ms）。 */
   readonly acceptBy: number;
   /** 上流用の署名を作ってよい上限（ms）。 */
@@ -276,10 +291,17 @@ export interface IntentHandover {
   readonly budgetReservation?: { readonly legs: readonly { readonly network: string; readonly asset: string; readonly amount: string }[] };
   /** 行 `handover_issuance_reserved`（状態は `source_settled` のまま）。 */
   readonly reservation?: { readonly orderDigest: string; readonly inboundIdentity: string };
+  /** 行 `handover_tempo_authorization`（上流が MPP の注文だけ。署名の前の記録。署名・credential は無い）。 */
+  readonly tempoAuthorization?: HandoverTempoAuthorizationRecord;
   /** 行 `handover_issued`（署名の値は無い）。 */
   readonly issuance?: { readonly headerName: string; readonly headerSha256: string; readonly expiresAtMs: number; readonly storedBytes: number };
   /** 行 `handover_credential_expired`（保管を削除した。状態は変えない）。 */
   readonly expired?: true;
+}
+
+/** 注文の入口の名前: 記録に `entry` があればそれ、無ければ `pay`（今の行）。 */
+export function handoverEntryOf(handover: Pick<IntentHandover, "entry" | "pay">): string {
+  return handover.entry ?? handover.pay;
 }
 
 /** この口の射影の欄（設計 §7・§8）。署名の値・注文の値・その digest を含まない。 */
@@ -297,6 +319,8 @@ export interface HandoverProjection {
   readonly expiresAt?: number;
   readonly headerName?: string;
   readonly headerSha256?: string;
+  /** 上流が MPP の注文だけ。欄が無い = x402（x402 の射影は 1 欄も変えない）。 */
+  readonly upstreamRail?: "mpp";
 }
 
 /**
@@ -316,6 +340,7 @@ export function handoverProjectionOf(intent: Intent, now?: number): HandoverProj
     issuanceReserved: handover.reservation !== undefined,
     artifact: issuance === undefined ? "none" : expired ? "expired" : "stored",
     ...(issuance === undefined ? {} : { expiresAt: issuance.expiresAtMs, headerName: issuance.headerName, headerSha256: issuance.headerSha256 }),
+    ...(handover.rail === "mpp" ? { upstreamRail: "mpp" as const } : {}),
   };
 }
 

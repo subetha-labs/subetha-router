@@ -47,10 +47,16 @@ export interface TempoRpc {
   readonly quote: { gas: bigint; baseFeePerGas: bigint; priority: bigint };
   /** `eth_fillTransaction` を持つか（既定 true）。 */
   fillTransaction: boolean;
+  /** 最新ブロックの時刻（秒）。既定は `undefined`（今までどおり 1）。関数なら読むたびに呼ぶ。 */
+  blockTimestamp: number | (() => number) | undefined;
+  /** 真なら `eth_getBlockByNumber` が失敗する（既定 false）。 */
+  failBlock: boolean;
   /** `eth_maxPriorityFeePerGas` を持つか（既定 true）。 */
   priorityFee: boolean;
   /** `eth_fillTransaction` で受けた transaction（RPC の形のまま、順に）。 */
   readonly filled: Record<string, unknown>[];
+  /** `eth_estimateGas` で受けた transaction（RPC の形のまま、順に）。 */
+  readonly estimated: Record<string, unknown>[];
   /** 受けた RPC の method（順に）。 */
   readonly methods: string[];
   /** 送金の RPC で受けた raw transaction。 */
@@ -102,13 +108,16 @@ export async function startTempoRpc(options: { chainId?: number; tls?: TlsMateri
   const sentRaw: Hex[] = [];
   const balances = new Map<string, bigint>();
 
-  const state: { lastSender: string | undefined; failSend: boolean; fillTransaction: boolean; priorityFee: boolean } = {
+  const state: { lastSender: string | undefined; failSend: boolean; fillTransaction: boolean; priorityFee: boolean; blockTimestamp: number | (() => number) | undefined; failBlock: boolean } = {
+    blockTimestamp: undefined,
+    failBlock: false,
     lastSender: undefined,
     failSend: false,
     fillTransaction: true,
     priorityFee: true,
   };
   const filled: Record<string, unknown>[] = [];
+  const estimated: Record<string, unknown>[] = [];
   const httpState: { requests: number; status: number | undefined; delayMs: number } = { requests: 0, status: undefined, delayMs: 0 };
   const quote = { gas: 0xd412n, baseFeePerGas: 0x23c34600n, priority: 1n };
 
@@ -168,6 +177,7 @@ export async function startTempoRpc(options: { chainId?: number; tls?: TlsMateri
       case "eth_getTransactionCount":
         return "0x0";
       case "eth_estimateGas":
+        estimated.push((params[0] ?? {}) as Record<string, unknown>);
         return `0x${quote.gas.toString(16)}`;
       case "eth_maxPriorityFeePerGas":
         if (!state.priorityFee) throw Object.assign(new Error("method not found"), { code: -32601 });
@@ -193,8 +203,11 @@ export async function startTempoRpc(options: { chainId?: number; tls?: TlsMateri
       }
       case "eth_gasPrice":
         return "0x23c34601";
-      case "eth_getBlockByNumber":
-        return { number: "0x1", baseFeePerGas: `0x${quote.baseFeePerGas.toString(16)}`, timestamp: "0x1", gasLimit: "0x1c9c380", transactions: [] };
+      case "eth_getBlockByNumber": {
+        if (state.failBlock) throw Object.assign(new Error("block unavailable"), { code: -32000 });
+        const timestamp = typeof state.blockTimestamp === "function" ? state.blockTimestamp() : (state.blockTimestamp ?? 1);
+        return { number: "0x1", baseFeePerGas: `0x${quote.baseFeePerGas.toString(16)}`, timestamp: `0x${timestamp.toString(16)}`, gasLimit: "0x1c9c380", transactions: [] };
+      }
       case "eth_call": {
         // `balanceOf(address)` だけに答える。
         const to = String((params[0] as { to?: string } | undefined)?.to ?? "").toLowerCase();
@@ -280,6 +293,18 @@ export async function startTempoRpc(options: { chainId?: number; tls?: TlsMateri
     set fillTransaction(value: boolean) {
       state.fillTransaction = value;
     },
+    get blockTimestamp(): number | (() => number) | undefined {
+      return state.blockTimestamp;
+    },
+    set blockTimestamp(value: number | (() => number) | undefined) {
+      state.blockTimestamp = value;
+    },
+    get failBlock(): boolean {
+      return state.failBlock;
+    },
+    set failBlock(value: boolean) {
+      state.failBlock = value;
+    },
     get priorityFee(): boolean {
       return state.priorityFee;
     },
@@ -287,6 +312,7 @@ export async function startTempoRpc(options: { chainId?: number; tls?: TlsMateri
       state.priorityFee = value;
     },
     filled,
+    estimated,
     register,
     close: async () => {
       for (const each of new Set([server, plain])) {
