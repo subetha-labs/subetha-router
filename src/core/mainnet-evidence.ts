@@ -1,0 +1,684 @@
+/**
+ * 受信の証拠の候補の確かめと、載り直しの探索（設計 `docs/mainnet-public-i1-design.md` §2.3・§2.4、タスク P-T5a）。
+ *
+ * - 読み取りの口（`EvidenceReader`。P-T3）の結果だけを入力にする core。時計・journal・鍵には触れない（期限は呼ぶ側の `deadlineAt` を、そのまま読み手に渡す）。
+ * - **公開する操作は目的ごとに 1 つ**。どれも (読み手, 注文の照らす値, 期限) を受け、読み取りを全て自分で行う:
+ *   - `confirmSettlement`: 最初の hash の観測 →（無関係なら・求められれば）探索 → 判断 → **受け入れ候補の新しい観測（書く直前の確かめ直し）**。
+ *     確かめ直しを通った時だけ `ConfirmedSettlement` を返す（`source_settled`・`source_realiased` の中身はこれからだけ作る）。
+ *   - `verifyFinalized`: 確定の anchor での確かめ（設計 §2.4 の決着。深さを掛けない）。結果の `FinalizedSettlement` は発行の道の証拠の代わりにならない
+ *     （別の型・別の登録で、`source_settled` の中身は作れない）。
+ *   - 分類・判断・比べは module の中だけ。分類だけは試験と診断のため `pureEvidenceClassification` として出すが、その結果を受ける公開の関数は無く、何も登録しない。
+ * - **証拠は注文に縛る**: 照らす値（`SettlementExpectation`）は束縛の行から `settlementExpectationOf` だけが作り（配備・注文・network・資産・払った者・受取先・
+ *   額・nonce・`authKey`・確認の数）、確かめた証拠は作った時の照らす値を凍らせて持つ。行の中身を作る関数は証拠と注文（`OrderRef`）だけを受け、
+ *   証拠の照らす値と注文が全て同じでなければ `RangeError`（別の注文の証拠からは行を作らない）。払った者・nonce・確認の数は証拠から読む。
+ * - **読めない ≠ 無い ≠ 崩れた**: 読み手の「まだ」（`not_yet`。理由を問わない）は必ず d で、c（無関係）・a（食い違い）・X にはならない。X を作るのは読み手の
+ *   `assumption_broken` だけで、見た時点で他の観測を待たずに停止を返す。
+ * - **手がかりは手がかり**: 探索の結果は、`observeTransaction` で観測し直して分類したものだけが数える。
+ * - **不完全な探索は発行に進まない**: 読み手が不完全と答えた探索・範囲が足りない・手がかりの形や位置が食い違う・候補が上限を越えた探索は、どれも
+ *   `search_incomplete`（理由は `shortfalls`。読み手の理由が先、core の理由が後）。探索の候補が確かめ直しに進むのは、完全で、受け入れ候補がちょうど 1 つの時だけ。
+ *
+ * 進め方の時間（`pollMs` ごとの観測、`budgetMs − searchReserveMs` の後の探索、確かめ直しの再試行）と、行を書く道・述語の 4 か所・鍵の直前は P-T5b・P-T6。
+ *
+ * **RPC の呼び出しの上限**（`confirmSettlement` の 1 回）: 読み手の操作は、最初の hash の観測 1 回 + 探索 1 回 + 候補の観測 `MAX_SEARCH_CANDIDATES` 回まで +
+ * 確かめ直し 1 回、の高々 `MAX_SEARCH_CANDIDATES + 3` 回（`verifyFinalized` は 1 回）。各操作の RPC の数は読み手が縛る（観測は anchor・実装 3 回（壊れた値の
+ * 読み直しで各 1 回増える）・receipt・祖先の確かめ（`maxAncestryBlocks` か履歴の contract の段の数まで）・block の log・状態・anchor の読み直し。探索は `latest`・
+ * `⌈(logWindowBlocks + 1) / logChunkBlocks⌉` 回の `eth_getLogs`・anchor の読み直し）。全ての操作は同じ `deadlineAt` で縛られ、繰り返しは候補の数（上限つき）だけ。
+ *
+ * **人の手を借りた置き換えの列**（見届けが取り込みの外れを見た後。行を書くのは P-T5c）:
+ * 1. 記録した取り込みが正規でなくなった → `source_displaced { lost: 今の取り込み }`（この間、述語は `displaced` で発行を止める）。
+ * 2. `confirmSettlement`（最初の hash は今の取り込みの取引、`search: "now"`）が `confirmed` を返した → `source_realiased { inclusion, previous }`
+ *    （`realiasedPayloadOf`）。**元の載り方への復帰**（同じ取引が、同じ block の同じ log の位置に戻った）も同じ行で、`inclusion` が `previous` と同じ値になる。
+ *    別の block に載り直した同じ取引は、新しい位置の `inclusion`。
+ * 3. 結果ごとの扱い:
+ *    - `halt`（X）→ 格上げではなく **`deployment_halted`**（`haltPayloadOf`）と、注文の `unknown`（`source_evidence_assumption`）。
+ *    - `pending`（読めない）→ 何も書かず、読み続ける。読めないこと（探索の不完全・まだ決まらない候補を含む）だけでは、格上げの条件にならない。
+ *    - 格上げ（`source_reconcile_escalated`、`escalationPayloadOf`）は設計 §2.4 の決着の条件が揃った時だけ: 確定の anchor `F` の時刻が `validBefore` 以上で、
+ *      `F` に固定した `authorizationState` が真と読めた（この読み取りと条件の確かめは P-T5c）うえで、探索の範囲に見つからない（`search_not_found`）・
+ *      証拠が食い違う（`evidence_conflict`・`search_candidates_conflict`）・その状態で探索が完結しない（`search_incomplete`・`search_candidate_pending`）。
+ *      符号は `ESCALATION_REASON_CODES`（reducer と同じ 1 つの定数）。外れたままなので、述語は止まったまま。
+ * 4. 運用者が取引の hash を示す → その hash を `confirmSettlement` の最初の hash として渡す（手がかりとしてだけ使い、観測し、b になり、確かめ直しを通った時だけ）
+ *    → `source_realiased`、その後に `verifyFinalized` が `finalized` を返したら `source_reconciled: finalized`（`reconciledPayloadOf`。格上げはこれで解ける）。
+ *    `source_settled` の無い注文は `source_reconciled: paid_finalized`（発行の道には入らない）。示された hash が通らなければ、何も書かない（格上げのまま）。
+ * 5. **古すぎる取り込み**（運用者の示した取り込みが、`latest` の anchor から読み手が祖先を確かめられる範囲（`maxAncestryBlocks`・履歴の contract の段）より古い）:
+ *    `confirmSettlement` は `latest` の anchor だけで観測するので `pending`（`ancestry_unreachable`）のままで、`source_realiased` は書けない。祖先の確かめの続き
+ *    （`resumeFrom`）は確定の anchor だけで、`verifyFinalized` はそれで `finalized` を返せる。ただし **今の reducer はその後の行を受けない**: 外れたままの
+ *    `source_settled` のある注文に `source_reconciled: finalized` は `reconcile_condition`（外れている・今の取り込みと違う）で断られ、`paid_finalized` も
+ *    `source_settled` があるので断られる。よってこの注文は格上げのまま止まる（発行はしない向き）。解く道（確定の証拠からの載り直しの行、または外れた注文の
+ *    確定の決着を reducer が受けること）は P-T5c が決め、reducer の規則を変える。
+ *
+ * **確かめた証拠の新しさの約束**: `ConfirmedSettlement` は、確かめ直しの直後のその 1 回の行の書き込みのためだけの値。作った後に chain が載り直しても
+ * （例: 確かめた後の reorg で支払いが消え、新しい確かめは `search_not_found` を返す）、古い値はそのまま行の中身を作れてしまう。よって P-T5b は値を
+ * 保存・持ち越し・遅らせて使わず、注文ごとに確かめと書き込みを直列にする（間に別の確かめ・書き込みを入れない）。書いた後の外れは見届け（`source_displaced`）が
+ * 拾い、鍵の直前の最後の守り（P-T6 の述語）が、書かれた行だけから発行を止める。`FinalizedSettlement` も同じく、その 1 回の決着の行のためだけ。
+ */
+import type {
+  AnchorKind,
+  AuthorizationBinding,
+  AuthorizationUse,
+  DecodedTransfer,
+  EvidenceNotYetReason,
+  EvidenceReader,
+  ImplementationBreak,
+  ReceiptLogs,
+  SearchIncompleteReason,
+  SearchResult,
+  TransactionObservationResult,
+  VerifiedAncestor,
+} from "../ports/evidence.js";
+import {
+  DEPLOYMENT_ROW_ID,
+  ESCALATION_REASON_CODES,
+  EVIDENCE_RECORD_VERSION,
+  authKeyOf,
+  boundAuthorizationOf,
+  type BoundAuthorization,
+  type DeploymentHaltCause,
+  type EscalationReasonCode,
+  type MarkedInclusion,
+} from "./mainnet-records.js";
+
+const HASH32 = /^0x[0-9a-f]{64}$/;
+const ADDRESS = /^0x[0-9a-f]{40}$/;
+const DEPLOYMENT_ID = /^[0-9a-f]{32}$/;
+
+/**
+ * 1 回の探索で観測し直す候補の取引の数の上限（重複を除いた取引の hash の数）。越えた探索は観測せずに不完全（`too_many_candidates`）。
+ * `source_settled` の `evidence.observed` は「最初の hash + 候補 − 取り込み」なので、高々この数で、reducer の上限（`MAX_OBSERVED_ALIASES`）の内に収まる
+ * （上限を越える探索は「不完全」）。この関係（`MAX_SEARCH_CANDIDATES + 1 ≤ MAX_OBSERVED_ALIASES`）は試験が確かめる。
+ */
+export const MAX_SEARCH_CANDIDATES = 16;
+
+// ───────────────────────── 照らす値（注文に縛る）
+
+/** 証拠を縛る注文（束縛の行のある注文）。`bound` は store の注文の束縛（`source_credential_bound` の足した欄）。 */
+export interface OrderRef {
+  /** journal の配備の識別子（16 バイトの小文字の hex）。 */
+  readonly deploymentId: string;
+  readonly paymentId: string;
+  readonly bound: BoundAuthorization;
+}
+
+/** 束縛の行から作る、chain で照らす値（全て正準の形）。`settlementExpectationOf` だけが作る。 */
+export interface SettlementExpectation {
+  readonly deploymentId: string;
+  readonly paymentId: string;
+  /** CAIP-2 の network（束縛の行の値）。読み手の network と同じであることは起動時の検査が確かめる。 */
+  readonly network: string;
+  /** 資産の contract（小文字）。読み手の proxy と同じであることは起動時の検査が確かめる。 */
+  readonly asset: string;
+  /** 払った者。 */
+  readonly from: string;
+  /** 受取先（束縛の行の `to`）。 */
+  readonly payTo: string;
+  /** 額（10 進の文字列）。 */
+  readonly value: string;
+  /** 32 バイトの小文字の hex。 */
+  readonly nonce: string;
+  /** authorization の持ち主の索引の鍵（`authKeyOf`）。 */
+  readonly authKey: string;
+  /** 確認の数（取り込みの block を 1 と数える）。`source_settled` の `evidence.confirmations` に書く値。 */
+  readonly confirmations: number;
+  /** 載り直しの探索の範囲（`[頭 − logWindowBlocks, 頭]`）。 */
+  readonly logWindowBlocks: number;
+}
+
+const EXPECTATIONS = new WeakSet<SettlementExpectation>();
+
+/** 注文と設定の値から照らす値を作り、凍らせる（呼ぶ側の誤りは `RangeError`）。 */
+export function settlementExpectationOf(order: OrderRef, settings: { readonly confirmations: number; readonly logWindowBlocks: number }): SettlementExpectation {
+  const { deploymentId, paymentId } = order;
+  if (typeof deploymentId !== "string" || !DEPLOYMENT_ID.test(deploymentId)) throw new RangeError("deploymentId must be 16 lowercase hex bytes");
+  if (typeof paymentId !== "string" || paymentId === "" || paymentId === DEPLOYMENT_ROW_ID) throw new RangeError("paymentId must name an order");
+  const bound = boundAuthorizationOf(order.bound as unknown as Readonly<Record<string, unknown>>);
+  if (bound === undefined) throw new RangeError("bound authorization must be in canonical form");
+  const { confirmations, logWindowBlocks } = settings;
+  if (!Number.isSafeInteger(confirmations) || confirmations < 1 || !Number.isSafeInteger(logWindowBlocks) || logWindowBlocks < 1) throw new RangeError("confirmations and logWindowBlocks must be positive integers");
+  const expectation: SettlementExpectation = Object.freeze({
+    deploymentId,
+    paymentId,
+    network: bound.network,
+    asset: bound.asset,
+    from: bound.from,
+    payTo: bound.to,
+    value: bound.value,
+    nonce: bound.nonce,
+    authKey: authKeyOf(bound),
+    confirmations,
+    logWindowBlocks,
+  });
+  EXPECTATIONS.add(expectation);
+  return expectation;
+}
+
+function assertExpectation(expectation: SettlementExpectation): void {
+  if (!EXPECTATIONS.has(expectation)) throw new RangeError("expectation must come from settlementExpectationOf");
+}
+
+/**
+ * 証拠の照らす値が、この注文のものであること（違えば `RangeError`）。`authKey` は network・資産・払った者・nonce から作る値なので、
+ * その 4 つを比べることで同じになる（別に比べない）。
+ */
+function assertSameOrder(expectation: SettlementExpectation, order: OrderRef): void {
+  const bound = order.bound;
+  const same =
+    expectation.deploymentId === order.deploymentId &&
+    expectation.paymentId === order.paymentId &&
+    expectation.network === bound.network &&
+    expectation.asset === bound.asset &&
+    expectation.from === bound.from &&
+    expectation.payTo === bound.to &&
+    expectation.value === bound.value &&
+    expectation.nonce === bound.nonce;
+  if (!same) throw new RangeError("evidence belongs to another order");
+}
+
+/**
+ * 読み手が、照らす値の network と資産を読む読み手であること（読む前に。違えば `RangeError`: 配線の誤りで、「まだ」「無い」「停止」のどれでもない）。
+ * `identity` は 1 度だけ読んで手元の値で比べる。形の崩れた identity（無い・文字列でない・小文字のアドレスでない）も同じく断る（照らす値は正準の形なので、
+ * 形の崩れた値は下の比べで必ず違う。形だけを別に確かめはしない）。
+ */
+function assertReaderServes(reader: EvidenceReader, expectation: SettlementExpectation): void {
+  const identity: unknown = reader.identity;
+  if (typeof identity !== "object" || identity === null) throw new RangeError("evidence reader has no identity");
+  const { network, asset } = identity as Record<string, unknown>;
+  if (network !== expectation.network) throw new RangeError("evidence reader serves another network");
+  if (asset !== expectation.asset) throw new RangeError("evidence reader serves another asset");
+}
+
+const bindingOf = (expectation: Pick<SettlementExpectation, "from" | "nonce">): AuthorizationBinding => Object.freeze({ from: expectation.from, nonce: expectation.nonce });
+
+// ───────────────────────── 分類（設計 §2.3 の表。上から順。module の中だけ）
+
+/** 分類 a（食い違い）の中身。 */
+export type EvidenceConflict =
+  /** receipt の log の形が崩れている。 */
+  | "logs_malformed"
+  /** 取り消しの log がある。 */
+  | "canceled"
+  /** 一致する `AuthorizationUsed` が 2 つ以上。 */
+  | "multiple_uses"
+  /** receipt が失敗なのに一致する log がある。 */
+  | "reverted_with_event"
+  /** `authorizationState` が偽なのに一致する log がある。 */
+  | "state_unused_with_event"
+  /** 一致する `AuthorizationUsed` の直後の `Transfer` が `from → payTo`・`value` でない（無い・別の event を含む）。 */
+  | "transfer_mismatch";
+
+/** 分類 d（まだ）の理由: 読み手の「まだ」の理由のまま、深さが足りない、観測の形が照らす値と合わない。 */
+export type EvidencePendingReason = EvidenceNotYetReason | "depth_insufficient" | "observation_malformed";
+
+interface AcceptedCandidate {
+  readonly transaction: string;
+  readonly inclusion: { readonly number: bigint; readonly hash: string; readonly transactionIndex: number };
+  readonly anchor: { readonly number: bigint; readonly hash: string };
+  readonly use: AuthorizationUse;
+  readonly transfer: DecodedTransfer;
+  /** receipt の proxy の log の全体（確かめ直しで、同じ中身であることを比べる）。 */
+  readonly logs: Extract<ReceiptLogs, { wellFormed: true }>;
+}
+
+/** 1 つの観測の分類（試験と診断のための形。公開の関数はこれを受けない）。 */
+export type EvidenceClassification =
+  | { readonly class: "X"; readonly transaction: string; readonly break: ImplementationBreak }
+  | { readonly class: "a"; readonly transaction: string; readonly conflict: EvidenceConflict }
+  | { readonly class: "b"; readonly transaction: string; readonly accepted: AcceptedCandidate }
+  | { readonly class: "c"; readonly transaction: string }
+  | { readonly class: "d"; readonly transaction: string; readonly reason: EvidencePendingReason };
+
+type ClassifyExpectation = Pick<SettlementExpectation, "from" | "nonce" | "payTo" | "value" | "confirmations">;
+
+function transferMatches(transfer: DecodedTransfer, expectation: ClassifyExpectation): boolean {
+  return transfer.from === expectation.from && transfer.to === expectation.payTo && transfer.value === BigInt(expectation.value);
+}
+
+/**
+ * 1 つの候補の取引の観測を分類する（**分類の唯一の場所**）。`transaction` は観測を求めた取引の hash（正準の形）、`anchor` は求めた anchor の種類。
+ *
+ * | 読み手の結果 | 分類 |
+ * |---|---|
+ * | `assumption_broken` | X |
+ * | `not_yet`（理由を問わない） | d（同じ理由） |
+ * | 観測: 求めた取引でない・求めた種類の anchor でない・block か anchor の hash が正準でない・束縛の答えが無い・一致する log が束縛のものでない | d（`observation_malformed`） |
+ * | 観測: receipt の log の形が崩れている／取り消しがある／一致する use が 2 つ以上／一致する use があり、receipt が失敗・状態が偽・直後の Transfer が違う | a |
+ * | 観測: 一致する event（use・取り消し）が 1 つも無い（receipt の成否を問わない） | c |
+ * | 観測（`latest`）: 一致する use がちょうど 1 つで上の全てを満たすが、深さ（`anchor − b + 1`）が `confirmations` に足りない | d（`depth_insufficient`） |
+ * | 観測: 残り（確定の anchor では深さを掛けない。設計 §2.4） | b |
+ */
+function classifyObservation(transaction: string, result: TransactionObservationResult, expectation: ClassifyExpectation, anchor: AnchorKind): EvidenceClassification {
+  if (result.kind === "assumption_broken") return Object.freeze({ class: "X", transaction, break: result.break });
+  if (result.kind === "not_yet") return Object.freeze({ class: "d", transaction, reason: result.reason });
+  const pending = (reason: EvidencePendingReason): EvidenceClassification => Object.freeze({ class: "d", transaction, reason });
+  const conflict = (kind: EvidenceConflict): EvidenceClassification => Object.freeze({ class: "a", transaction, conflict: kind });
+  // 観測が、求めた取引の、求めた種類の anchor での、正準の形の読み取りであること（同一性は正準の形で比べる）。
+  if (result.transaction !== transaction || result.anchor.kind !== anchor || !HASH32.test(result.inclusion.hash) || !HASH32.test(result.anchor.hash)) return pending("observation_malformed");
+  const logs = result.logs;
+  if (!logs.wellFormed) return conflict("logs_malformed");
+  const matched = result.matched;
+  const used = result.authorizationUsed;
+  if (matched === undefined || used === undefined) return pending("observation_malformed");
+  // 読み手が一致として返した log が、本当に束縛の `(from, nonce)` のもの（読み手の絞り込みを信じない）。
+  if (![...matched.uses, ...matched.cancels].every((log) => log.authorizer === expectation.from && log.nonce === expectation.nonce)) return pending("observation_malformed");
+  if (matched.cancels.length > 0) return conflict("canceled");
+  if (matched.uses.length > 1) return conflict("multiple_uses");
+  const use = matched.uses[0];
+  if (use === undefined) return Object.freeze({ class: "c", transaction });
+  if (result.status !== "success") return conflict("reverted_with_event");
+  if (!used) return conflict("state_unused_with_event");
+  if (use.next.kind !== "transfer" || !transferMatches(use.next.transfer, expectation)) return conflict("transfer_mismatch");
+  // 深さ（設計 §2.3 の 3）。記録する `confirmations` と同じ値で、ここだけで比べる。確定の anchor では掛けない（設計 §2.4）。
+  if (anchor === "latest" && result.anchor.number - result.inclusion.number + 1n < BigInt(expectation.confirmations)) return pending("depth_insufficient");
+  return Object.freeze({
+    class: "b",
+    transaction,
+    accepted: Object.freeze({
+      transaction,
+      inclusion: Object.freeze({ number: result.inclusion.number, hash: result.inclusion.hash, transactionIndex: result.inclusion.transactionIndex }),
+      anchor: Object.freeze({ number: result.anchor.number, hash: result.anchor.hash }),
+      use,
+      transfer: use.next.transfer,
+      logs,
+    }),
+  });
+}
+
+/**
+ * 試験と診断のための純粋な分類（読み手を呼ばず、何も登録しない）。結果（`EvidenceClassification`）を受ける公開の関数は無いので、
+ * これで受け入れ・確かめ直し・行の中身に進むことはできない。`anchor` の既定は `latest`。
+ */
+export const pureEvidenceClassification = Object.freeze({
+  classifyObservation(transaction: string, result: TransactionObservationResult, expectation: ClassifyExpectation, anchor: AnchorKind = "latest"): EvidenceClassification {
+    return classifyObservation(transaction, result, expectation, anchor);
+  },
+});
+
+/** 1 つの候補を、束縛を渡して `latest` の anchor で観測し、分類する（観測と分類の唯一の組み合わせ）。 */
+async function observeLatest(reader: EvidenceReader, transaction: string, expectation: SettlementExpectation, deadlineAt: number): Promise<EvidenceClassification> {
+  const result = await reader.observeTransaction({ transaction, binding: bindingOf(expectation), anchor: "latest", deadlineAt });
+  return classifyObservation(transaction, result, expectation, "latest");
+}
+
+// ───────────────────────── 結果の形
+
+/** 発行に進めない時の符号（数を決めた一覧。`unknown` の行の `reason`）。 */
+export const EVIDENCE_UNRESOLVED_CODES = Object.freeze([
+  /** 分類 a（最初の hash か探索の候補）。 */
+  "evidence_conflict",
+  /** 探索が不完全。 */
+  "search_incomplete",
+  /** 完全な探索で、受け入れ候補が 0。 */
+  "search_not_found",
+  /** 完全な探索で、受け入れ候補が 2 つ以上（食い違う候補）。 */
+  "search_candidates_conflict",
+  /** 完全な探索で、まだ決まらない候補（d）がある。 */
+  "search_candidate_pending",
+  /** 書く直前の確かめ直しが、1 回目と違う観測を返した。 */
+  "recheck_conflict",
+  /** 書く直前の確かめ直しが読めないまま、時間が尽きた（呼ぶ側が諦めた時に使う）。 */
+  "recheck_pending",
+] as const);
+export type EvidenceUnresolvedCode = (typeof EVIDENCE_UNRESOLVED_CODES)[number];
+
+/** `unknown` の行の理由（証拠の道が書くもの）。X は records §3 の停止の理由と同じ符号。 */
+export const EVIDENCE_UNKNOWN_REASONS = Object.freeze(["source_evidence_assumption", ...EVIDENCE_UNRESOLVED_CODES] as const);
+export type EvidenceUnknownReason = (typeof EVIDENCE_UNKNOWN_REASONS)[number];
+
+/**
+ * 探索が不完全な理由: 読み手の理由（範囲の拒否・打ち切り・食い違い・anchor の移動・手がかりの上限など）と、core が確かめて見つけた理由。
+ * - `range_short`: 結果の範囲が `[頭 − logWindowBlocks, 頭]` を覆わない（頭が anchor と違う、を含む）
+ * - `hint_malformed`: 手がかりの形が正準でない（取引・block の hash、event、log の位置）
+ * - `hint_out_of_range`: 手がかりの block の番号が結果の範囲の外
+ * - `hint_conflict`: 同じ log の位置（block の hash と `logIndex`）に、中身の違う手がかりが 2 つ
+ * - `too_many_candidates`: 重複を除いた候補の取引が `MAX_SEARCH_CANDIDATES` を越えた（観測しない）
+ */
+export type SearchShortfall = SearchIncompleteReason | "range_short" | "hint_malformed" | "hint_out_of_range" | "hint_conflict" | "too_many_candidates";
+
+/** 前提の崩れ（X）。読み手の答えをそのまま持つ（停止の行の中身は `haltPayloadOf` が作る）。 */
+export interface AssumptionHalt {
+  /** 崩れを見た観測の取引。 */
+  readonly transaction: string;
+  readonly reported: ImplementationBreak;
+}
+
+/** `confirmSettlement` の結果。 */
+export type SettlementOutcome =
+  /** 確かめ直しを通った（行の中身は `settledPayloadOf`・`realiasedPayloadOf`）。 */
+  | { readonly kind: "confirmed"; readonly evidence: ConfirmedSettlement }
+  /** 前提が崩れた（X）。`deployment_halted` を先に書き、注文は `unknown`（`source_evidence_assumption`）。 */
+  | { readonly kind: "halt"; readonly halt: AssumptionHalt }
+  /** 発行に進めない（`unknown` の理由）。`conflict` は a の中身（最初の a）、`shortfalls` は不完全な探索の理由（読み手の理由が先）。 */
+  | { readonly kind: "unresolved"; readonly code: EvidenceUnresolvedCode; readonly conflict?: EvidenceConflict; readonly shortfalls?: readonly SearchShortfall[] }
+  /**
+   * まだ: 何も書かない。`original` は最初の hash が d（`pollMs` の後にもう一度。観測に使える時間が尽きたら `search: "now"`）、
+   * `recheck` は確かめ直しが読めない・頭が後戻りした（時間が残ればもう一度。尽きたら `recheck_pending`）。
+   */
+  | { readonly kind: "pending"; readonly stage: "original" | "recheck"; readonly reason: EvidencePendingReason | "head_regressed" };
+
+/** 確かめ直しを通った証拠（`confirmSettlement` だけが作り、登録する）。照らす値は確かめた時のもの。 */
+export interface ConfirmedSettlement {
+  readonly kind: "confirmed_settlement";
+  readonly expectation: SettlementExpectation;
+  /** 取り込みの取引。 */
+  readonly transaction: string;
+  /** 取り込みの block（番号・hash・取引の位置）と、一致する `AuthorizationUsed` の log の位置。 */
+  readonly inclusion: { readonly number: bigint; readonly hash: string; readonly transactionIndex: number; readonly logIndex: number };
+  /** 確かめ直しの anchor（新しい `H2`）。 */
+  readonly observedHead: { readonly number: bigint; readonly hash: string };
+  /** 取り込み以外に観測した取引（`evidence.observed`）。 */
+  readonly observed: readonly string[];
+}
+
+const CONFIRMED = new WeakSet<ConfirmedSettlement>();
+
+const halted = (classification: Extract<EvidenceClassification, { class: "X" }>): SettlementOutcome =>
+  Object.freeze({ kind: "halt", halt: Object.freeze({ transaction: classification.transaction, reported: classification.break }) });
+const unresolved = (code: EvidenceUnresolvedCode, detail: { conflict?: EvidenceConflict; shortfalls?: readonly SearchShortfall[] } = {}): SettlementOutcome =>
+  Object.freeze({ kind: "unresolved", code, ...(detail.conflict === undefined ? {} : { conflict: detail.conflict }), ...(detail.shortfalls === undefined ? {} : { shortfalls: Object.freeze([...detail.shortfalls]) }) });
+
+// ───────────────────────── 載り直しの探索（module の中だけ）
+
+/** 完全と答えた探索の結果を、core の側で確かめる（範囲と手がかり）。合えば `undefined`。 */
+function shortfallOfComplete(result: Extract<SearchResult, { complete: true }>, expectation: SettlementExpectation): SearchShortfall | undefined {
+  const { anchor, fromBlock, toBlock } = result;
+  const window = BigInt(expectation.logWindowBlocks);
+  const required = toBlock > window ? toBlock - window : 0n;
+  if (toBlock !== anchor.number || fromBlock > required) return "range_short";
+  const seen = new Map<string, string>();
+  for (const hint of result.hints) {
+    if (!hintWellFormed(hint)) return "hint_malformed";
+    if (hint.blockNumber < fromBlock || hint.blockNumber > toBlock) return "hint_out_of_range";
+    const key = `${hint.blockHash}|${hint.logIndex}`;
+    const content = `${hint.event}|${hint.transaction}|${hint.blockNumber}`;
+    const earlier = seen.get(key);
+    if (earlier !== undefined && earlier !== content) return "hint_conflict";
+    seen.set(key, content);
+  }
+  return undefined;
+}
+
+function hintWellFormed(hint: SearchResult["hints"][number]): boolean {
+  return (hint.event === "used" || hint.event === "canceled") && HASH32.test(hint.transaction) && HASH32.test(hint.blockHash) && Number.isSafeInteger(hint.logIndex) && hint.logIndex >= 0;
+}
+
+type SearchDecision = { readonly kind: "accept"; readonly accepted: AcceptedCandidate; readonly observed: readonly string[] } | SettlementOutcome;
+
+/**
+ * 載り直しの探索と、その後の判断（設計 §2.3 の「載り直しの探索」と進め方 2・3）。上から順:
+ * 候補の観測で X → その場で停止（残りを観測しない） / 不完全（読み手の答え・候補の上限・core の確かめ）→ `search_incomplete` / a が 1 つでも → `evidence_conflict` /
+ * d が 1 つでも → `search_candidate_pending` / b が 0 → `search_not_found` / b が 2 つ以上 → `search_candidates_conflict` / b がちょうど 1 つ → 受け入れ。
+ * 不完全な探索でも、上限の内の候補は観測する（X を停止にするため）。`original` は最初の hash（取り込みと違えば `observed` に入る）。
+ */
+async function searchAndDecide(reader: EvidenceReader, expectation: SettlementExpectation, original: string, deadlineAt: number): Promise<SearchDecision> {
+  const result = await reader.searchAuthorizationEvents({ binding: bindingOf(expectation), deadlineAt });
+  // 候補: 正準の形の取引の hash を、現れた順に重複なく（形の崩れた手がかりは観測できない。完全と答えた探索なら下の確かめが `hint_malformed` にする）。
+  const transactions = [...new Set(result.hints.map((hint) => hint.transaction).filter((hash) => typeof hash === "string" && HASH32.test(hash)))];
+  // 不完全の理由は全て残す（読み手の理由が先、core の理由が後）。
+  const shortfalls: SearchShortfall[] = result.complete ? [] : [result.reason];
+  if (transactions.length > MAX_SEARCH_CANDIDATES) return unresolved("search_incomplete", { shortfalls: [...shortfalls, "too_many_candidates"] });
+  const candidates: EvidenceClassification[] = [];
+  for (const transaction of transactions) {
+    const candidate = await observeLatest(reader, transaction, expectation, deadlineAt);
+    if (candidate.class === "X") return halted(candidate);
+    candidates.push(candidate);
+  }
+  if (result.complete) {
+    const shortfall = shortfallOfComplete(result, expectation);
+    if (shortfall !== undefined) shortfalls.push(shortfall);
+  }
+  if (shortfalls.length > 0) return unresolved("search_incomplete", { shortfalls });
+  const conflicted = candidates.find((candidate) => candidate.class === "a");
+  if (conflicted !== undefined && conflicted.class === "a") return unresolved("evidence_conflict", { conflict: conflicted.conflict });
+  if (candidates.some((candidate) => candidate.class === "d")) return unresolved("search_candidate_pending");
+  const accepted = candidates.flatMap((candidate) => (candidate.class === "b" ? [candidate.accepted] : []));
+  if (accepted.length === 0) return unresolved("search_not_found");
+  if (accepted.length > 1) return unresolved("search_candidates_conflict");
+  const chosen = accepted[0]!;
+  const observed = [original, ...candidates.map((candidate) => candidate.transaction)].filter((hash, index, all) => hash !== chosen.transaction && all.indexOf(hash) === index);
+  return Object.freeze({ kind: "accept", accepted: chosen, observed: Object.freeze(observed) });
+}
+
+// ───────────────────────── 書く直前の確かめ直し（module の中だけ）
+
+function logsKeyOf(logs: Extract<ReceiptLogs, { wellFormed: true }>): string {
+  const transfer = (t: DecodedTransfer): string => `${t.logIndex}:${t.from}:${t.to}:${t.value}`;
+  const uses = logs.uses.map((u) => `${u.logIndex}:${u.authorizer}:${u.nonce}:${u.next.kind}:${u.next.kind === "transfer" ? transfer(u.next.transfer) : u.next.kind === "other_event" ? u.next.logIndex : ""}`);
+  const cancels = logs.cancels.map((c) => `${c.logIndex}:${c.authorizer}:${c.nonce}`);
+  return JSON.stringify([uses, cancels, logs.transfers.map(transfer)]);
+}
+
+/**
+ * 書く直前の確かめ直し（設計 §2.3）: 受け入れ候補の取引を、**ここで新しく**観測し、1 回目と比べる（比べの唯一の場所）。登録はここだけ。
+ * 2 回目も b で、同じ block の番号・hash・取引の位置、同じ receipt の log（位置と中身）、anchor が後戻りしていない時だけ確かめた。
+ * 2 回目が X → 停止。a・c・違う b → 食い違い（`recheck_conflict`）。d → まだ（食い違いにも「無い」にもしない）。
+ */
+async function recheckAndConfirm(reader: EvidenceReader, expectation: SettlementExpectation, decision: Extract<SearchDecision, { kind: "accept" }>, deadlineAt: number): Promise<SettlementOutcome> {
+  const first = decision.accepted;
+  const second = await observeLatest(reader, first.transaction, expectation, deadlineAt);
+  if (second.class === "X") return halted(second);
+  if (second.class === "d") return Object.freeze({ kind: "pending", stage: "recheck", reason: second.reason });
+  if (second.class !== "b") return unresolved("recheck_conflict");
+  const fresh = second.accepted;
+  // 取引の同一性は比べない: 同じ hash を求めて観測し、分類が「求めた取引でない観測」を d（`observation_malformed`）にする。
+  const same =
+    fresh.inclusion.number === first.inclusion.number &&
+    fresh.inclusion.hash === first.inclusion.hash &&
+    fresh.inclusion.transactionIndex === first.inclusion.transactionIndex &&
+    logsKeyOf(fresh.logs) === logsKeyOf(first.logs);
+  if (!same) return unresolved("recheck_conflict");
+  if (fresh.anchor.number < first.anchor.number) return Object.freeze({ kind: "pending", stage: "recheck", reason: "head_regressed" });
+  // 使う値は 1 回目の値（2 回目と同じことを上で確かめた）と、新しい anchor。
+  const evidence: ConfirmedSettlement = Object.freeze({
+    kind: "confirmed_settlement",
+    expectation,
+    transaction: first.transaction,
+    inclusion: Object.freeze({ number: first.inclusion.number, hash: first.inclusion.hash, transactionIndex: first.inclusion.transactionIndex, logIndex: first.use.logIndex }),
+    observedHead: Object.freeze({ number: fresh.anchor.number, hash: fresh.anchor.hash }),
+    observed: decision.observed,
+  });
+  CONFIRMED.add(evidence);
+  return Object.freeze({ kind: "confirmed", evidence });
+}
+
+// ───────────────────────── 公開の操作
+
+/**
+ * 受信の証拠を確かめる（設計 §2.3 の進め方の全体。1 回の判断）。`transaction` は最初の hash（facilitator の成功の応答の hash、外れた今の取り込みの取引、
+ * または運用者が示した hash。どれも手がかりとしてだけ使う）。
+ * - 最初の hash が b → 受け入れ候補 / X → 停止 / a → `evidence_conflict` / c → 探索 / d → `pending`（`search: "now"` なら探索）。
+ * - 受け入れ候補は、ここで新しく観測し直して比べ、通った時だけ `confirmed`。
+ */
+export async function confirmSettlement(
+  reader: EvidenceReader,
+  expectation: SettlementExpectation,
+  request: { readonly transaction: string; readonly deadlineAt: number; readonly search?: "if_unrelated" | "now" },
+): Promise<SettlementOutcome> {
+  assertExpectation(expectation);
+  const { transaction, deadlineAt } = request;
+  const mode = request.search ?? "if_unrelated";
+  if (typeof transaction !== "string" || !HASH32.test(transaction)) throw new RangeError("transaction must be a lowercase 32-byte hex");
+  if (mode !== "if_unrelated" && mode !== "now") throw new RangeError("search must be if_unrelated or now");
+  assertReaderServes(reader, expectation);
+  const original = await observeLatest(reader, transaction, expectation, deadlineAt);
+  if (original.class === "X") return halted(original);
+  if (original.class === "a") return unresolved("evidence_conflict", { conflict: original.conflict });
+  if (original.class === "b") return recheckAndConfirm(reader, expectation, Object.freeze({ kind: "accept", accepted: original.accepted, observed: Object.freeze([]) }), deadlineAt);
+  if (original.class === "d" && mode !== "now") return Object.freeze({ kind: "pending", stage: "original", reason: original.reason });
+  const decision = await searchAndDecide(reader, expectation, transaction, deadlineAt);
+  if (decision.kind !== "accept") return decision;
+  return recheckAndConfirm(reader, expectation, decision, deadlineAt);
+}
+
+/** 確定の anchor で確かめた取り込み（`verifyFinalized` だけが作り、登録する）。発行の道の証拠（`ConfirmedSettlement`）の代わりにならない。 */
+export interface FinalizedSettlement {
+  readonly kind: "finalized_settlement";
+  readonly expectation: SettlementExpectation;
+  readonly transaction: string;
+  readonly inclusion: { readonly number: bigint; readonly hash: string; readonly transactionIndex: number; readonly logIndex: number };
+  /** 確かめた確定の anchor `F`。 */
+  readonly finalizedAnchor: { readonly number: bigint; readonly hash: string };
+}
+
+const FINALIZED = new WeakSet<FinalizedSettlement>();
+
+export type FinalizedOutcome =
+  | { readonly kind: "finalized"; readonly evidence: FinalizedSettlement }
+  | { readonly kind: "halt"; readonly halt: AssumptionHalt }
+  /** a（確定した食い違い）。 */
+  | { readonly kind: "conflict"; readonly conflict: EvidenceConflict }
+  /** c（この取引に一致する event が無い）。 */
+  | { readonly kind: "unrelated" }
+  /** まだ。`progress` は読み手が返した祖先の確かめの途中の点（次の呼び出しの `resumeFrom` に渡す。同じ読み手の instance だけが受ける）。 */
+  | { readonly kind: "pending"; readonly reason: EvidencePendingReason; readonly progress?: VerifiedAncestor };
+
+/**
+ * 確定の anchor `F` での確かめ（設計 §2.4 の決着: §2.3 の 2・4〜7 を `F` を anchor にして満たす。1 の新しさと 3 の深さは掛けない）。
+ * 1 回の読み手の操作。`resumeFrom` は前の結果の `progress` をそのまま渡す。
+ */
+export async function verifyFinalized(
+  reader: EvidenceReader,
+  expectation: SettlementExpectation,
+  request: { readonly transaction: string; readonly deadlineAt: number; readonly resumeFrom?: VerifiedAncestor },
+): Promise<FinalizedOutcome> {
+  assertExpectation(expectation);
+  const { transaction, deadlineAt, resumeFrom } = request;
+  if (typeof transaction !== "string" || !HASH32.test(transaction)) throw new RangeError("transaction must be a lowercase 32-byte hex");
+  assertReaderServes(reader, expectation);
+  const result = await reader.observeTransaction({ transaction, binding: bindingOf(expectation), anchor: "finalized", deadlineAt, ...(resumeFrom === undefined ? {} : { resumeFrom }) });
+  if (result.kind === "not_yet") return Object.freeze({ kind: "pending", reason: result.reason, ...(result.progress === undefined ? {} : { progress: result.progress }) });
+  const classification = classifyObservation(transaction, result, expectation, "finalized");
+  switch (classification.class) {
+    case "X":
+      return Object.freeze({ kind: "halt", halt: Object.freeze({ transaction, reported: classification.break }) });
+    case "a":
+      return Object.freeze({ kind: "conflict", conflict: classification.conflict });
+    case "c":
+      return Object.freeze({ kind: "unrelated" });
+    case "d":
+      return Object.freeze({ kind: "pending", reason: classification.reason });
+    case "b": {
+      const { accepted } = classification;
+      const evidence: FinalizedSettlement = Object.freeze({
+        kind: "finalized_settlement",
+        expectation,
+        transaction,
+        inclusion: Object.freeze({ number: accepted.inclusion.number, hash: accepted.inclusion.hash, transactionIndex: accepted.inclusion.transactionIndex, logIndex: accepted.use.logIndex }),
+        finalizedAnchor: Object.freeze({ number: accepted.anchor.number, hash: accepted.anchor.hash }),
+      });
+      FINALIZED.add(evidence);
+      return Object.freeze({ kind: "finalized", evidence });
+    }
+  }
+}
+
+// ───────────────────────── 行の中身（reducer がそのまま受ける正準の形）
+
+function confirmedOf(evidence: ConfirmedSettlement, order: OrderRef): ConfirmedSettlement {
+  if (!CONFIRMED.has(evidence)) throw new RangeError("evidence has not passed the recheck before write");
+  assertSameOrder(evidence.expectation, order);
+  return evidence;
+}
+
+function inclusionPayloadOf(evidence: Pick<ConfirmedSettlement, "transaction" | "inclusion">): MarkedInclusion {
+  return Object.freeze({ txRef: evidence.transaction, blockNumber: evidence.inclusion.number.toString(), blockHash: evidence.inclusion.hash, logIndex: String(evidence.inclusion.logIndex) });
+}
+
+/** `source_settled`（`rv: 3`）の中身。払った者・nonce・確認の数は証拠の照らす値から。`observed` は観測した別の hash（取り込みと同じなら入らない）。 */
+export function settledPayloadOf(evidence: ConfirmedSettlement, order: OrderRef): Record<string, unknown> {
+  const confirmed = confirmedOf(evidence, order);
+  const inclusion = inclusionPayloadOf(confirmed);
+  return {
+    txRef: inclusion.txRef,
+    eventId: confirmed.expectation.nonce,
+    rv: EVIDENCE_RECORD_VERSION,
+    payer: confirmed.expectation.from,
+    evidence: {
+      inclusion: { blockNumber: inclusion.blockNumber, blockHash: inclusion.blockHash, logIndex: inclusion.logIndex },
+      observedHead: { number: confirmed.observedHead.number.toString(), hash: confirmed.observedHead.hash },
+      confirmations: String(confirmed.expectation.confirmations),
+      observed: [...confirmed.observed],
+    },
+  };
+}
+
+/** `source_realiased` の中身（`previous` は外れた今の取り込み。元の載り方への復帰では、`inclusion` が `previous` と同じ値）。 */
+export function realiasedPayloadOf(evidence: ConfirmedSettlement, order: OrderRef, previous: MarkedInclusion): Record<string, unknown> {
+  const inclusion = inclusionPayloadOf(confirmedOf(evidence, order));
+  return { inclusion: { ...inclusion }, previous: { txRef: previous.txRef, blockNumber: previous.blockNumber, blockHash: previous.blockHash, logIndex: previous.logIndex } };
+}
+
+/** `source_reconciled`（`finalized`・`paid_finalized`）の中身。確定の anchor で確かめた証拠からだけ作る。 */
+export function reconciledPayloadOf(evidence: FinalizedSettlement, order: OrderRef, outcome: "finalized" | "paid_finalized"): Record<string, unknown> {
+  if (!FINALIZED.has(evidence)) throw new RangeError("evidence has not been verified at a finalized anchor");
+  assertSameOrder(evidence.expectation, order);
+  if (outcome !== "finalized" && outcome !== "paid_finalized") throw new RangeError("outcome must be finalized or paid_finalized");
+  return { outcome, inclusion: { ...inclusionPayloadOf(evidence) }, finalizedAnchor: { number: evidence.finalizedAnchor.number.toString(), hash: evidence.finalizedAnchor.hash } };
+}
+
+/** 停止か発行に進めない結果の、`unknown` の行の理由。 */
+export function unknownReasonOf(outcome: Extract<SettlementOutcome, { kind: "halt" | "unresolved" }>): EvidenceUnknownReason {
+  return outcome.kind === "halt" ? "source_evidence_assumption" : outcome.code;
+}
+
+/** `unknown` の行の中身（理由は閉じた一覧の符号だけ）。 */
+export function unknownPayloadOf(reason: EvidenceUnknownReason): Record<string, unknown> {
+  if (!(EVIDENCE_UNKNOWN_REASONS as readonly string[]).includes(reason)) throw new RangeError("unknown evidence reason");
+  return { outcome: "unknown", reason };
+}
+
+/** `source_reconcile_escalated` の中身（理由は `ESCALATION_REASON_CODES` だけ。reducer も同じ一覧で確かめる）。 */
+export function escalationPayloadOf(reason: EscalationReasonCode): Record<string, unknown> {
+  if (!(ESCALATION_REASON_CODES as readonly string[]).includes(reason)) throw new RangeError("unknown escalation reason");
+  return { reason };
+}
+
+/** 読み手の崩れ方と見た値の組（崩れ方ごとの判別の和）。 */
+type ValidatedBreak =
+  | { readonly cause: "implementation_mismatch"; readonly observedImplementation: string }
+  | { readonly cause: "upgraded_log"; readonly observedImplementation?: string }
+  | { readonly cause: "implementation_malformed" };
+
+function validatedBreakOf(reported: ImplementationBreak, expectedImplementation: string): ValidatedBreak | undefined {
+  const observed = reported.observedImplementation;
+  const observedOk = observed === undefined || (typeof observed === "string" && ADDRESS.test(observed));
+  if (!observedOk) return undefined;
+  switch (reported.cause as string) {
+    case "implementation_mismatch":
+      return observed !== undefined && observed !== expectedImplementation ? { cause: "implementation_mismatch", observedImplementation: observed } : undefined;
+    case "upgraded_log":
+      return observed === undefined ? { cause: "upgraded_log" } : { cause: "upgraded_log", observedImplementation: observed };
+    case "implementation_malformed":
+      return observed === undefined ? { cause: "implementation_malformed" } : undefined;
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * `deployment_halted` の行（`@deployment`）。どの形でも停止は止めない（発行しない向きに倒す）:
+ * - `as_reported`: 読み手の崩れ方と見た値をそのまま書く。
+ * - `reported_inconsistent`: 崩れ方と見た値の組が合わない（例: `implementation_mismatch` なのに見た実装が無い・承認した値と同じ）。行は書ける形
+ *   （見た値を持たない `implementation_malformed`）にし、読み手の答えは `reported` に残す（診断へ）。
+ * - `unwritable`: 崩れを見た block が正準の形でない。行は書けないが、結果は停止のまま（呼ぶ側は発行せず、診断に残す）。
+ * 呼ぶ側の値（`expectedImplementation`・`paymentId`）の誤りは別に扱う（`RangeError`）。
+ */
+export type HaltRow =
+  | { readonly kind: "as_reported"; readonly patch: Record<string, unknown> }
+  | { readonly kind: "reported_inconsistent"; readonly patch: Record<string, unknown>; readonly reported: ImplementationBreak }
+  | { readonly kind: "unwritable"; readonly reported: ImplementationBreak };
+
+export function haltPayloadOf(halt: AssumptionHalt, context: { readonly expectedImplementation: string; readonly paymentId: string }): HaltRow {
+  const { expectedImplementation, paymentId } = context;
+  if (typeof expectedImplementation !== "string" || !ADDRESS.test(expectedImplementation)) throw new RangeError("expectedImplementation must be a lowercase address");
+  if (typeof paymentId !== "string" || paymentId === "" || paymentId === DEPLOYMENT_ROW_ID) throw new RangeError("paymentId must name an order");
+  const reported = halt.reported;
+  const block = reported.block;
+  if (typeof block?.number !== "bigint" || block.number < 0n || typeof block.hash !== "string" || !HASH32.test(block.hash)) return Object.freeze({ kind: "unwritable", reported });
+  const blockRef = { number: block.number.toString(), hash: block.hash };
+  const validated = validatedBreakOf(reported, expectedImplementation);
+  if (validated !== undefined) {
+    const observed = "observedImplementation" in validated ? validated.observedImplementation : undefined;
+    // 判別の和は reducer の形（`deploymentHaltOf`）と同じ規則（試験が、全ての形を reducer に通して確かめる）。
+    const patch: Record<string, unknown> = { reason: "source_evidence_assumption", cause: validated.cause satisfies DeploymentHaltCause, block: blockRef, expectedImplementation, ...(observed === undefined ? {} : { observedImplementation: observed }), paymentId };
+    return Object.freeze({ kind: "as_reported", patch });
+  }
+  return Object.freeze({ kind: "reported_inconsistent", patch: { reason: "source_evidence_assumption", cause: "implementation_malformed", block: blockRef, expectedImplementation, paymentId }, reported });
+}

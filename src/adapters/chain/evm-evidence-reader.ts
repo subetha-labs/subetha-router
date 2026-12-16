@@ -39,6 +39,7 @@ import type {
   EvidenceNotYet,
   EvidenceNotYetReason,
   EvidenceReader,
+  EvidenceReaderIdentity,
   EvidenceStartupRefusal,
   EvidenceStartupResult,
   ImplementationBreak,
@@ -755,6 +756,12 @@ interface Anchored {
 }
 
 export class EvmEvidenceReader implements EvidenceReader {
+  /** 確かめた構成の写しから作る（`config.network`（= `shape.network`）と `shape.usdc.asset` の小文字。起動時の検査が chain と照らす値と同じ）。 */
+  readonly #identity: EvidenceReaderIdentity;
+  /** 実行時にも差し替えられない（private の欄を getter で返す）。 */
+  get identity(): EvidenceReaderIdentity {
+    return this.#identity;
+  }
   readonly #config: InboundEvidenceConfig;
   readonly #chainId: number;
   readonly #proxy: string;
@@ -814,6 +821,7 @@ export class EvmEvidenceReader implements EvidenceReader {
     this.#config = config;
     this.#chainId = shape.chainId;
     this.#proxy = shape.asset.toLowerCase();
+    this.#identity = Object.freeze({ network: config.network, asset: this.#proxy });
     this.#expectedImplementation = shape.expectedImplementation.toLowerCase();
     this.#expectedDomainSeparator = domainSeparator({
       domain: { name: shape.domainName, version: shape.domainVersion, chainId: shape.chainId, verifyingContract: shape.asset as `0x${string}` },

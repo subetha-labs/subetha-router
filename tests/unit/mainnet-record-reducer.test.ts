@@ -21,6 +21,7 @@ import { checkpointTextOf, openJournal, openMainnetJournal, type Journal, type J
 import { stableJson, type InternalStatus } from "../../src/core/intent.js";
 import {
   DEPLOYMENT_ROW_ID,
+  ESCALATION_REASON_CODES,
   EVIDENCE_ROW_RULES,
   MAX_OBSERVED_ALIASES,
   authKeyOf,
@@ -371,7 +372,7 @@ describe("鎖の違反（設計 §8 の「記録」）", () => {
     expectRefusedAtLast([happyRow(1, "created"), r(1, "handover_closed", { reason: "expired_unsettled" })], "missing_predecessor");
     // 決着の 2 つ目、決着の後の格上げ。
     expectRefusedAtLast([...happyTo(1, "source_credential_bound"), reconciledRow(1, "unused_after_expiry"), reconciledRow(1, "canceled")], "duplicate");
-    expectRefusedAtLast([...happyTo(1, "source_credential_bound"), reconciledRow(1, "unused_after_expiry"), r(1, "source_reconcile_escalated", { reason: "late" })], "forbidden_predecessor");
+    expectRefusedAtLast([...happyTo(1, "source_credential_bound"), reconciledRow(1, "unused_after_expiry"), r(1, "source_reconcile_escalated", { reason: "search_not_found" })], "forbidden_predecessor");
   });
 
   test("決着の条件: finalized は source_settled が要り、paid_finalized は source_settled が無いこと", () => {
@@ -423,7 +424,7 @@ describe("鎖の違反（設計 §8 の「記録」）", () => {
     expectRefusedAtLast([...happyTo(1, "source_settled"), r(1, "source_reconcile_escalated", {})], "fields");
     expectRefusedAtLast([...happyTo(1, "source_settled"), r(1, "handover_closed", { reason: "because" })], "fields");
     expectRefusedAtLast([...happyTo(1, "source_credential_bound"), r(1, "handover_closed", { reason: "expired_unsettled", at: 1 })], "fields");
-    expectRefusedAtLast([...happyTo(1, "source_settled"), r(1, "source_reconcile_escalated", { reason: "late", extra: 1 })], "fields");
+    expectRefusedAtLast([...happyTo(1, "source_settled"), r(1, "source_reconcile_escalated", { reason: "search_not_found", extra: 1 })], "fields");
     expectRefusedAtLast([...happyTo(1, "source_settled"), r(1, "source_displaced", { lost: { ...inclusionOf(1, 0), blockNumber: "0100" } })], "fields");
     expectRefusedAtLast([...happyTo(1, "source_settled"), r(1, "source_displaced", { lost: inclusionOf(1, 0), extra: 1 })], "fields");
     expectRefusedAtLast([...happyTo(1, "handover_issued"), r(1, "handover_credential_expired", { at: 1 })], "fields");
@@ -471,11 +472,10 @@ describe("前の行と重複の規則（表の 1 つの規則ごとに 1 つの�
     expectRefusedAtLast(rows, "duplicate");
   });
 
-  test("格上げの理由: 文書に符号の一覧が無いので、控えめな字の集合と長さ（小文字で始まる小文字・数字・_ の 64 字まで）", () => {
+  test("格上げの理由: 閉じた一覧（ESCALATION_REASON_CODES）の符号だけを受け、一覧の外は字の形が正しくても拒む", () => {
     const escalate = (reason: unknown): Row[] => [...upto("source_credential_bound"), r(1, "source_reconcile_escalated", { reason })];
-    expect(() => replay(escalate(`a${"b".repeat(63)}`))).not.toThrow();
-    expect(() => replay(escalate("search_incomplete_2"))).not.toThrow();
-    for (const reason of [`a${"b".repeat(64)}`, "Search", "1st", "_x", "a-b", "a b", "", 3]) expectRefusedAtLast(escalate(reason), "fields");
+    for (const reason of ESCALATION_REASON_CODES) expect(() => replay(escalate(reason))).not.toThrow();
+    for (const reason of [`a${"b".repeat(63)}`, "search_incomplete_2", "late", "recheck_conflict", `a${"b".repeat(64)}`, "Search", "1st", "_x", "a-b", "a b", "", 3]) expectRefusedAtLast(escalate(reason), "fields");
   });
 
   // 無いこと（absent）: 前にあってはならない行の後を `forbidden_predecessor` で拒む。
@@ -724,7 +724,7 @@ describe("行ごとの条件", () => {
     expectRefusedAtLast([...happyTo(1, "source_acknowledged"), r(1, "unknown", { outcome: "none", reason: "x" }), happyRow(1, "source_settled")], "order_finished");
     expectRefusedAtLast([...happyTo(1, "created"), r(1, "source_failed", { outcome: "not_sent", reason: "x" }), happyRow(1, "source_credential_bound")], "order_finished");
     expectRefusedAtLast([...happyTo(1, "source_pending"), r(1, "unknown", { outcome: "none" }), r(1, "unknown", { outcome: "none" })], "order_finished");
-    expect(() => replay([...happyTo(1, "source_settled"), r(1, "unknown", {}), r(1, "source_displaced", { lost: inclusionOf(1, 0) }), r(1, "source_reconcile_escalated", { reason: "late" })])).not.toThrow();
+    expect(() => replay([...happyTo(1, "source_settled"), r(1, "unknown", {}), r(1, "source_displaced", { lost: inclusionOf(1, 0) }), r(1, "source_reconcile_escalated", { reason: "search_not_found" })])).not.toThrow();
   });
 
   test("既存の終わりの行の条件: 受け付けの後の拒否、予約の後・決済の前の paid_undelivered", () => {

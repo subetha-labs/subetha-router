@@ -1045,13 +1045,15 @@ const RULES: ReadonlyMap<string, RowRule> = new Map(EVIDENCE_ROW_RULES.map((entr
 const TX_HASH = /^0x[0-9a-f]{64}$/;
 const DIGEST_HEX = /^[0-9a-f]{64}$/;
 /**
- * 格上げの理由の符号。文書は符号の一覧を決めていない（設計 §2.4 は `reason` とだけ書く）ので、控えめな字の集合と長さだけを確かめる
- * （小文字で始まる、小文字・数字・`_`、64 字まで。診断に自由な文を残さない）。一覧が決まったら、その一覧に絞る。
+ * 見届けの格上げ（`source_reconcile_escalated`）の理由の符号（閉じた一覧。設計 §2.4「真だが探索の範囲に見つからない、証拠が食い違う」）。
+ * 行を作る側（`escalationPayloadOf`、`src/core/mainnet-evidence.ts`）と再生（reducer）が、この 1 つの定数を使う。確かめ直しの符号は発行の道だけのものなので入れない。
  */
-const ESCALATION_REASON = /^[a-z][a-z0-9_]{0,63}$/;
+export const ESCALATION_REASON_CODES = Object.freeze(["evidence_conflict", "search_incomplete", "search_not_found", "search_candidates_conflict", "search_candidate_pending"] as const);
+export type EscalationReasonCode = (typeof ESCALATION_REASON_CODES)[number];
 /**
- * `source_settled` の `evidence.observed` の数の上限（それ以上の行は受けない）。文書には上限が無い。上限を超える探索を「不完全」として書く形は
- * 設計の決定が要るので、ここでは上限を残す（タスク P-T4b の報告に書いた。P-T5a で決める）。
+ * `source_settled` の `evidence.observed` の数の上限（それ以上の行は受けない。守りとして残す）。証拠の道（P-T5a）は、1 回の探索で観測し直す候補を
+ * `MAX_SEARCH_CANDIDATES`（`src/core/mainnet-evidence.ts`）までに絞り、越えた探索は「不完全」（`search_incomplete`、理由 `too_many_candidates`）として扱う。
+ * よって証拠の道が作る `observed` は高々その数で、この上限を越える行は作られない（書けない行にも、「完全」にもならない）。
  */
 export const MAX_OBSERVED_ALIASES = 64;
 const BOUND_ROW_KEYS = ["digest", "payer", ...BOUND_KEYS] as const;
@@ -1315,7 +1317,7 @@ export function reduceMarkedRow(ledger: MarkedLedger, row: MarkedRow, context: M
       return reconciledStep(ledger, paymentId, order, patch, refuse, step);
     case SOURCE_RECONCILE_ESCALATED_EVENT: {
       const reason = patch["reason"];
-      if (!onlyKeys(patch, ["reason"]) || typeof reason !== "string" || !ESCALATION_REASON.test(reason)) return refuse("fields");
+      if (!onlyKeys(patch, ["reason"]) || typeof reason !== "string" || !(ESCALATION_REASON_CODES as readonly string[]).includes(reason)) return refuse("fields");
       return step({ ...order, escalated: true });
     }
     default:

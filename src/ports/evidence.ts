@@ -275,7 +275,17 @@ export type EvidenceStartupResult = { readonly ok: true; readonly head: AnchorBl
  * `finalized` の anchor が別に読んだ `latest` の祖先であることまで。block の `hash` 欄を header から計算し直すことはしない。範囲の `eth_getLogs` が
  * 黙って一部を落とすこと（形の正しい不完全な答え）は見抜けない。
  */
+/** 読み手が読む chain と資産（凍った値。作った時の構成から取り、以後変わらない）。 */
+export interface EvidenceReaderIdentity {
+  /** CAIP-2 の network（例 `eip155:8453`）。 */
+  readonly network: string;
+  /** 承認した USDC の proxy（小文字の hex のアドレス）。 */
+  readonly asset: string;
+}
+
 export interface EvidenceReader {
+  /** この読み手が読む network と資産。証拠の core は、注文の照らす値と同じであることを読む前に確かめる。 */
+  readonly identity: EvidenceReaderIdentity;
   /** 起動時の検査。 */
   startupCheck(deadlineAt: number): Promise<EvidenceStartupResult>;
   /** anchor だけを読む（settle の直前の時刻の検査など）。 */
