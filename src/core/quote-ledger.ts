@@ -20,10 +20,13 @@
  */
 
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { constants as fsConstants, createReadStream } from "node:fs";
 import { mkdir, open, readdir, unlink, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { createInterface } from "node:readline";
+
+/** credential handover の未払いの注文の控えのディレクトリ名（journal と同じ階層。`main.ts` の合成と、mainnet の形の管理されるディレクトリの一覧が使う）。 */
+export const HANDOVER_LEDGER_DIR = "handover-orders";
 
 export const MAX_QUOTE_LINE_BYTES = 8 * 1024;
 export const MAX_ATTEMPT_LINE_BYTES = 512;
@@ -102,6 +105,11 @@ export interface OpenQuoteLedgerOptions {
   readonly retentionDays: number;
   /** journal に昇格済みの quote か。昇格済みの行は読み飛ばす（journal が正）。 */
   readonly isPromoted?: (quoteId: string) => boolean;
+  /**
+   * 日付のファイルを書くために開く時、名前が symlink なら辿らずに失敗する（`O_NOFOLLOW`。控えは使えなくなる）。mainnet の形の合成だけが渡す
+   * （控えのディレクトリの中の symlink から journal・控えのファイルへ追記させない）。無ければ今までどおり（`"a+"`）。
+   */
+  readonly refuseSymlinkFiles?: boolean;
   /** **試験専用。** 書き込みの前・fsync の前に呼ばれ、例外を投げると I/O の失敗を再現できる。 */
   readonly ioForTest?: {
     readonly beforeWrite?: () => void;
@@ -172,6 +180,7 @@ export class QuoteLedger {
   #opened = 0;
   #closedHandles = 0;
   readonly #io: NonNullable<OpenQuoteLedgerOptions["ioForTest"]>;
+  readonly #refuseSymlinkFiles: boolean;
   #skipped = 0;
   #linesRead = 0;
   #loaded = 0;
@@ -181,6 +190,7 @@ export class QuoteLedger {
     this.#now = options.now ?? (() => Date.now());
     this.#retentionDays = options.retentionDays;
     this.#io = options.ioForTest ?? {};
+    this.#refuseSymlinkFiles = options.refuseSymlinkFiles === true;
   }
 
   static async open(options: OpenQuoteLedgerOptions): Promise<QuoteLedger> {
@@ -353,7 +363,8 @@ export class QuoteLedger {
         }
         this.#handle = undefined;
         const file = path.join(this.#dir, `${date}.ndjson`);
-        const handle = await open(file, "a+");
+        // `"a+"` と同じ旗（読み書き・追記・無ければ作る）に、求められれば O_NOFOLLOW を足す。
+        const handle = await open(file, this.#refuseSymlinkFiles ? fsConstants.O_RDWR | fsConstants.O_APPEND | fsConstants.O_CREAT | fsConstants.O_NOFOLLOW : "a+");
         this.#opened += 1;
         try {
           this.#io.afterOpen?.();

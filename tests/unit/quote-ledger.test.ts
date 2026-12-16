@@ -3,7 +3,7 @@
  * 実ファイル（一時ディレクトリ）に書く。時計は注入する。
  */
 
-import { appendFile, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import { afterEach, beforeEach, expect, test } from "vitest";
@@ -441,6 +441,33 @@ test("close の後は書けない", async () => {
   const ledger = await open();
   await ledger.close();
   await expect(ledger.put(quote(1))).rejects.toThrow("closed");
+});
+
+test("refuseSymlinkFiles: 日付のファイルが symlink なら辿らずに失敗し、指す先は変えない。普通のファイルは今までどおり作って追記する", async () => {
+  const target = path.join(path.dirname(dir), "other.json");
+  await writeFile(target, "original\n");
+  const ledger = await QuoteLedger.open({ dir, now: () => clock, retentionDays: 7, refuseSymlinkFiles: true });
+  opened.push(ledger);
+  await symlink(target, path.join(dir, "2026-10-05.ndjson"));
+  await expect(ledger.put(quote(1))).rejects.toBeInstanceOf(LedgerUnusableError);
+  expect(await readFile(target, "utf8")).toBe("original\n");
+  await ledger.close();
+
+  await rm(path.join(dir, "2026-10-05.ndjson"));
+  const plain = await QuoteLedger.open({ dir, now: () => clock, retentionDays: 7, refuseSymlinkFiles: true });
+  opened.push(plain);
+  await plain.put(quote(1));
+  await plain.put(quote(2));
+  expect((await lines("2026-10-05.ndjson")).map((line) => line["quoteId"])).toEqual(["q-1", "q-2"]);
+});
+
+test("refuseSymlinkFiles が無ければ今までどおり（testnet）: 日付のファイルの symlink を辿って追記する", async () => {
+  const target = path.join(path.dirname(dir), "other.json");
+  await writeFile(target, "");
+  const ledger = await open();
+  await symlink(target, path.join(dir, "2026-10-05.ndjson"));
+  await ledger.put(quote(1));
+  expect((await readFile(target, "utf8")).split("\n").filter((line) => line !== "")).toHaveLength(1);
 });
 
 test("retentionDays は正の整数でなければ開かない", async () => {

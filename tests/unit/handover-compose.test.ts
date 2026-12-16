@@ -418,6 +418,22 @@ describe("合成: `handover` 有り・`dynamic` 無し・`private` 無し", () =
     expect(rowsOf(journalPath).filter((row) => row.event === HANDOVER_RECIPIENT_EVENT)).toHaveLength(1);
   });
 
+  test("testnet の合成の `open` は、注文の控えを今までどおりの開き方で開く（symlink を拒む旗は mainnet の形だけ）", async () => {
+    const { rails, journalPath } = compose();
+    const journal = await openJournal({ journalPath });
+    const spy = vi.spyOn(QuoteLedger, "open");
+    try {
+      const store = await IntentStore.load(journal);
+      const storage = await rails.handover!.open({ journal, store, journalPath });
+      await storage.ledger.close();
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(spy.mock.calls[0]?.[0]).not.toHaveProperty("refuseSymlinkFiles");
+    } finally {
+      spy.mockRestore();
+      await journal.close();
+    }
+  });
+
   test("zUSDC だけの構成でも組める（x402 の facilitator は要らない。登録する受取先は無い）", async () => {
     const { rails, journalPath } = compose({ profiles: [zusdcProfile()], env: { ROUTER_X402_INBOUND_FACILITATOR_URL: undefined } });
     expect(Object.keys(rails.handover!.inbound)).toEqual(["ho-zusdc"]);

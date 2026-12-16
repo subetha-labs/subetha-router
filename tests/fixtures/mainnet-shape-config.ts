@@ -104,6 +104,7 @@ export function validMainnetEnv(): Record<string, string> {
     ROUTER_INBOUND_FACILITATOR_TOKEN: "test-inbound-facilitator-token-0123456789abcdef",
     ROUTER_INBOUND_EVIDENCE_RPC_URL: "https://evidence-rpc.example/v1/test-key",
     ROUTER_JOURNAL_PATH: "runtime/mainnet-journal.ndjson",
+    ROUTER_JOURNAL_CHECKPOINT_PATH: "runtime/mainnet-journal.checkpoint.json",
     ROUTER_PRINCIPAL_TOKENS: "buyer:test-principal-token-0123456789",
   };
 }
@@ -160,6 +161,7 @@ export function syntheticMainnetRuntimeConfig(): MainnetRuntimeConfig {
     router: syntheticMainnetRouterConfig(),
     http: { host: "127.0.0.1", port: 8500, x402EntryBaseUrl: "https://router.example", refundOperatorPort: 8510 },
     journalPath: "runtime/mainnet-journal.ndjson",
+    checkpointPath: "runtime/mainnet-journal.checkpoint.json",
     principals: new Map([[TEST_PRINCIPAL_ID, TEST_PRINCIPAL_TOKEN]]),
     inboundFacilitator: { network: MAINNET_NETWORK, kind: "x402", url: TEST_FACILITATOR_ORIGIN, tokenEnv: "ROUTER_INBOUND_FACILITATOR_TOKEN" },
     inboundEvidence: { network: MAINNET_NETWORK, ...evidence, expectedImplementation: String(evidence.expectedImplementation).toLowerCase(), rpcUrlEnv: "ROUTER_INBOUND_EVIDENCE_RPC_URL" },

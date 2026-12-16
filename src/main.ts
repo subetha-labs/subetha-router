@@ -58,7 +58,7 @@ import {
   type RouterConfig,
   type RuntimeConfig,
   usesGasIndexedFee, MPP_SOLANA_SCHEME, evmTestnetDeadlinesOf, EVM_TESTNET_NETWORKS, tlsModeOf } from "./config.js";
-import { assertMainnetConfigMatchesConstants, checkMainnetHandoverRecipients, deploymentRuntimeConfigOfDocument, mainnetUnacceptedPayToOf, type MainnetRuntimeConfig } from "./config-mainnet.js";
+import { assertMainnetConfigMatchesConstants, checkMainnetHandoverRecipients, deploymentRuntimeConfigOfDocument, handoverLedgerDirOf, mainnetJournalIdentityOf, mainnetUnacceptedPayToOf, resolvedMainnetManagedStorageOf, type MainnetRuntimeConfig } from "./config-mainnet.js";
 import { PRODUCTION_DEPLOYMENT_CONSTANTS, type DeploymentConstants } from "./deployment-constants.js";
 import { getBase58Encoder } from "@solana/kit";
 import { tempo as tempoMainnet, tempoModerato } from "viem/tempo/chains";
@@ -68,8 +68,8 @@ import { Budget } from "./core/budget.js";
 import { createHandoverCore } from "./core/handover.js";
 import type { HandoverCore, HandoverHooksForTest, HandoverInbound } from "./core/handover-types.js";
 import { createHandoverVault, type HandoverVault } from "./core/handover-vault.js";
-import { openJournal, type Journal } from "./core/journal.js";
-import { QuoteLedger } from "./core/quote-ledger.js";
+import { managedStorageCollisionOf, openJournal, openMainnetJournal, type Journal } from "./core/journal.js";
+import { HANDOVER_LEDGER_DIR, QuoteLedger } from "./core/quote-ledger.js";
 import { handoverBindingOf, IntentStore, type HandoverRecipient } from "./core/store.js";
 import { createHandoverX402Rail } from "./adapters/outbound/x402-issue.js";
 import { createRouterCore, type RouterCore, type RouterCoreOptions } from "./core/orchestrator.js";
@@ -947,6 +947,8 @@ export interface HandoverComposeDeps {
   readonly usdcInbound: (profile: HandoverProfile, transport: GuardedTransport) => HandoverInbound;
   /** `subetha-exact` の adapter（Coordinator の env が無ければ `undefined`）。 */
   readonly zusdcInbound: (profile: HandoverProfile) => InboundRail | undefined;
+  /** 注文の控えの日付のファイルが symlink なら辿らない（`QuoteLedger` の `refuseSymlinkFiles`）。mainnet の形の合成だけが `true` を渡す。 */
+  readonly ledgerRefusesSymlinkFiles?: boolean;
 }
 
 /** 設定の受取先（静的 route・動的プロファイル。秘匿のプロファイルは動的プロファイル）。`payTo` を持たないものは入れない。 */
@@ -1122,10 +1124,11 @@ export function composeHandover(config: Pick<RuntimeConfig, "router">, deps: Han
       await assertRecipients(store);
       const budget = Budget.loadHandover(handover.budget, journal);
       const ledger = await QuoteLedger.open({
-        dir: path.join(path.dirname(journalPath), HANDOVER_LEDGER_DIR),
+        dir: handoverLedgerDirOf(journalPath),
         ...(now === undefined ? {} : { now }),
         retentionDays: handover.limits.ledgerRetentionDays,
         isPromoted: isPromoted ?? ((quoteId) => store.byQuoteId(quoteId) !== undefined),
+        ...(deps.ledgerRefusesSymlinkFiles === true ? { refuseSymlinkFiles: true } : {}),
       });
       try {
         const vault = createHandoverVault({
@@ -1146,8 +1149,8 @@ export function composeHandover(config: Pick<RuntimeConfig, "router">, deps: Han
 /** この口の USDC の受信（kind `x402`）の wire の `maxTimeoutSeconds`（`ROUTER_X402_INBOUND_OFFER_SECONDS` が無いとき。x402 の受信 adapter の既定と同じ）。 */
 export const HANDOVER_X402_WIRE_TIMEOUT_SECONDS = 120;
 
-/** この口の未払いの注文の控えのディレクトリ名（journal と同じ階層。動的の `dynamic-quotes` の隣）。 */
-export const HANDOVER_LEDGER_DIR = "handover-orders";
+/** この口の未払いの注文の控えのディレクトリ名（journal と同じ階層。動的の `dynamic-quotes` の隣）。値は `quote-ledger.ts` の 1 か所。 */
+export { HANDOVER_LEDGER_DIR };
 
 /**
  * 受取先の検査と登録（設計 §5.3）を、journal を 1 度開いて行う（運用の道具と試験の口。当たれば `ConfigError`。journal の lock は必ず返す）。
@@ -2323,6 +2326,8 @@ export function composeMainnet(
     operatorAddresses: unacceptedPayTo,
     denyHosts,
     guardedTransport: gatedTransportOf,
+    // 注文の控えのディレクトリの中の symlink から、journal・控えのファイルへ追記させない。
+    ledgerRefusesSymlinkFiles: true,
     usdcInbound: (own) => {
       if (own !== profile || own.source.payTo === undefined) throw new ConfigError("mainnet shape: unexpected handover profile");
       return {
@@ -2379,10 +2384,20 @@ export async function openMainnetRouter(
   note: (message: string) => void = (m) => process.stderr.write(`${m}\n`),
 ): Promise<MainnetRouter> {
   const composed = composeMainnet(config, constants, capabilities, env);
-  mkdirSync(path.dirname(path.resolve(config.journalPath)), { recursive: true });
+  // journal は作らない（ディレクトリも作らない）: 印のある journal と控えは初期化の道具（`tools/journal-init.ts`）だけが作る。
+  // 開くのは `openMainnetJournal` だけ（見出しの検査・再生・控えの照合。設計 §2.4）。値は検査済みの構成から写す。
+  const journalPath = config.journalPath;
+  const checkpointPath = config.checkpointPath;
+  const journalIdentity = mainnetJournalIdentityOf(config);
+  // 注文の控えの親は、解決した journal の親（symlink の後の `..` を字面で読まない）。管理されるディレクトリの一覧は、この値で 1 度だけ作る。
+  const { resolvedJournalPath, managedStorage } = await resolvedMainnetManagedStorageOf(config);
+  // 管理されるディレクトリどうしが重なれば、どの部品も作る・消す前に起動しない（実際のディレクトリの同一性で）。
+  const collision = await managedStorageCollisionOf(managedStorage);
+  if (collision !== undefined) throw new ConfigError(`mainnet shape: ${collision}`);
   let handoverCore: HandoverCore | undefined;
   const core = await createRouterCore({
-    journalPath: config.journalPath,
+    journalPath,
+    openJournal: () => openMainnetJournal({ journalPath, checkpointPath, expect: journalIdentity, managedStorage }),
     config: composed.coreConfig,
     inbound: composed.inbound,
     outbound: composed.outbound,
@@ -2392,7 +2407,8 @@ export async function openMainnetRouter(
     ...(capabilities.coreHooksForTest === undefined ? {} : { hooksForTest: capabilities.coreHooksForTest }),
     handover: handoverCoreOptionsOf(composed.handover, {
       canonicalBaseUrl: config.http.x402EntryBaseUrl,
-      journalPath: config.journalPath,
+      // 注文の控えの置き場所を決める（`handoverLedgerDirOf`）。解決したパス（一覧と同じ値）。
+      journalPath: resolvedJournalPath,
       refundsManual: true,
       note,
       ...(capabilities.diagnostics === undefined ? {} : { diagnostics: capabilities.diagnostics }),

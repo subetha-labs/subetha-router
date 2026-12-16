@@ -33,7 +33,7 @@ import {
   type Intent,
   type PublicStatus,
 } from "./intent.js";
-import { openJournal, type Journal } from "./journal.js";
+import { openJournal, type Journal, type MainnetJournal } from "./journal.js";
 import { classifyTransportError } from "../net/guarded-fetch.js";
 import type { DiagnosticsSink } from "../shared/diagnostics.js";
 import { DISABLED_PURCHASE_DIAGNOSTICS, withPurchaseDiagnostics, type PurchaseDiagnostics } from "./purchase-diagnostics.js";
@@ -264,6 +264,12 @@ export interface RouterCoreOptions {
   /** 式の価格の供給（`docs/exact-pricing-design.md`）。無ければ式の route は新しい offer を出さない。 */
   readonly exactPricing?: ExactPricing;
   readonly journalPath: string;
+  /**
+   * journal の開き方（mainnet の形の合成だけが渡す: `openMainnetJournal`。見出し・控えの検査を通り、作らない）。
+   * 省略時は今までどおり `openJournal({ journalPath })`（testnet。無ければ作る）。型は印のある journal（見出し・控えの今の所・追記の失敗の種類を持つ。
+   * 後の作業が `isMainnetJournal` で見分けて使う）。
+   */
+  readonly openJournal?: () => Promise<MainnetJournal>;
   readonly config: RouterConfig;
   readonly inbound: InboundRail;
   readonly outbound: OutboundRail;
@@ -699,7 +705,7 @@ function outcomeOf(status: PublicStatus | "rejected", code?: string): PurchaseOu
 export async function createRouterCore(options: RouterCoreOptions): Promise<RouterCore> {
   // 設定は起動時にスナップショットし、以後の呼び出し側の変更で束縛が動かないようにする。
   const config: RouterConfig = structuredClone(options.config);
-  const journal: Journal = await openJournal({ journalPath: options.journalPath });
+  const journal: Journal | MainnetJournal = options.openJournal === undefined ? await openJournal({ journalPath: options.journalPath }) : await options.openJournal();
   let store: IntentStore;
   let budget: Budget | undefined;
   try {

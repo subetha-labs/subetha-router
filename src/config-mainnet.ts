@@ -9,6 +9,8 @@
  * - **仮の拒否**: 上流の一覧（P-T7）と上限の検査（P-T8）はまだ無いので、ほかの検査が全て通った後に `mainnet shape is not yet supported: ...` で拒む。
  *   P-T2a の間は、どの束でも mainnet の形の設定は読み込みに成功しない（意図どおり）。
  */
+import path from "node:path";
+
 import { REFUND_OPERATOR_TOKEN_MIN_BYTES } from "./http/refund-operator.js";
 import {
   ConfigError,
@@ -33,6 +35,9 @@ import {
   type RuntimeConfig,
   type RuntimeConfigOptions,
 } from "./config.js";
+import { nodeDurableFs, resolvedParentPathOf, type DurableFs } from "./core/journal.js";
+import { mainnetJournalPathsProblemOf, managedStorageOverlapProblemOf, managedStorageProblemOf, type JournalIdentity, type ManagedStorage } from "./core/mainnet-records.js";
+import { HANDOVER_LEDGER_DIR } from "./core/quote-ledger.js";
 import { PRODUCTION_DEPLOYMENT_CONSTANTS, type DeploymentConstants, type MainnetShapeConstants } from "./deployment-constants.js";
 import { eip3009DomainOfTable, type Eip3009Domain } from "./shared/eip3009.js";
 import { evmChainIdOf, knownAssetOf, knownNetworkOf, type KnownNetwork } from "./shared/networks.js";
@@ -86,6 +91,11 @@ export interface MainnetRuntimeConfig {
    */
   readonly http: Pick<HttpConfig, "host" | "port"> & { readonly x402EntryBaseUrl: string; readonly refundOperatorPort: number };
   readonly journalPath: string;
+  /**
+   * 進み具合の控え（設計 §2.4、`docs/mainnet-public-i1-records.md` §2）。journal とは別のパス（env `ROUTER_JOURNAL_CHECKPOINT_PATH`。既定は無い）。
+   * journal と控えを作るのは初期化の道具（`tools/journal-init.ts`）だけで、Router は作らない。
+   */
+  readonly checkpointPath: string;
   /** principalId → token（env `ROUTER_PRINCIPAL_TOKENS`。testnet と同じ読み方。HTTP の口の認証に使う）。応答・ログ・journal に出さない。 */
   readonly principals: ReadonlyMap<string, string>;
   readonly inboundFacilitator: { readonly network: string; readonly kind: "x402"; readonly url: string; readonly tokenEnv: string };
@@ -136,6 +146,67 @@ export const MAINNET_SHAPE_PENDING_REFUSALS: readonly { readonly name: "upstream
   Object.freeze({ name: "upstream allowlist" as const, refuse: refuseUpstreamAllowlistUntilSupported }),
   Object.freeze({ name: "limits" as const, refuse: refuseLimitsUntilSupported }),
 ]);
+
+/** 進み具合の控えのパスの env（mainnet の形では必須。既定は無い）。 */
+export const MAINNET_CHECKPOINT_PATH_ENV = "ROUTER_JOURNAL_CHECKPOINT_PATH";
+
+/**
+ * mainnet の形の Router が、journal の外で管理するディレクトリの全部（作る・中の名前を消す）。後の作業で増えたら、ここに足す（設定の検査・初期化の道具・
+ * journal を開く時の 3 か所が、この 1 つの一覧を使う）。今の mainnet の形（動的・private・静的 route は無い）で、Router が作る・消すディレクトリは:
+ * - credential handover の vault（`router.handover.vaultDir`。起動の照合で、根の知らない名前を再帰的に消す）。
+ * - credential handover の未払いの注文の控え（`<journal の親>/handover-orders`。保持期間より古い日付の名前を消す）。
+ * 動的の控え（`dynamic-quotes`）は mainnet の形では作らない（`router.dynamic` を拒む）。診断の sink は設定に無い（呼ぶ側が作る）ので、ここには載らない。
+ * `journalPath` は注文の控えの親を決める journal のパス。外から呼ぶ口は 2 つだけ: 設定の検査の字面の一覧（`mainnetManagedStorageForConfigCheckOf`）と、
+ * 初期化の道具・起動が使う解決した一覧（`resolvedMainnetManagedStorageOf`）。
+ */
+function mainnetManagedStorageListOf(config: Pick<MainnetRuntimeConfig, "router">, journalPath: string): readonly ManagedStorage[] {
+  return Object.freeze([
+    Object.freeze({ name: "handover vault", dir: config.router.handover.vaultDir }),
+    Object.freeze({ name: "handover orders ledger", dir: handoverLedgerDirOf(journalPath) }),
+  ]);
+}
+
+/**
+ * 設定の検査だけに使う、字面の一覧（注文の控えの親は設定の綴りの journal の親）。ファイルシステムを見ないので、symlink の後の `..` は実際の場所と
+ * 食い違いうる。初期化の道具と起動は、これを使わない（`resolvedMainnetManagedStorageOf` を使う）。
+ */
+export function mainnetManagedStorageForConfigCheckOf(config: Pick<MainnetRuntimeConfig, "journalPath" | "router">): readonly ManagedStorage[] {
+  return mainnetManagedStorageListOf(config, config.journalPath);
+}
+
+/**
+ * 初期化の道具と起動（`openMainnetRouter`。`openMainnetJournal` に渡す一覧と合成に渡す控えの親）が使う、解決した一覧: 先に journal の親を
+ * `realpath` で解決し（`resolvedParentPathOf`）、注文の控えの親をその値から作る。解決した journal のパスも返す（控えを置く合成は同じ値を使う）。
+ */
+export async function resolvedMainnetManagedStorageOf(
+  config: Pick<MainnetRuntimeConfig, "journalPath" | "router">,
+  fs: DurableFs = nodeDurableFs,
+): Promise<{ readonly resolvedJournalPath: string; readonly managedStorage: readonly ManagedStorage[] }> {
+  const resolvedJournalPath = await resolvedParentPathOf(config.journalPath, fs);
+  return { resolvedJournalPath, managedStorage: mainnetManagedStorageListOf(config, resolvedJournalPath) };
+}
+
+/** credential handover の未払いの注文の控えのディレクトリ（journal の親の `handover-orders`）。 */
+export function handoverLedgerDirOf(journalPath: string): string {
+  return path.join(path.dirname(journalPath), HANDOVER_LEDGER_DIR);
+}
+
+/**
+ * 印のある journal の見出しが持つべき値（設計 §2.4）: 配備の id は `router.deploymentId`、種別・network・資産はこの口のプロファイルの受信の値
+ * （資産は見出しの書式の小文字）。初期化の道具と Router の起動の両方が、この 1 つの関数で、検査を通った同じ構成から作る（自由な引数で与えない）。
+ */
+export function mainnetJournalIdentityOf(config: MainnetRuntimeConfig): JournalIdentity {
+  const profile = config.router.handover.profiles[0];
+  if (profile === undefined || config.router.environment !== "mainnet" || config.environment !== "mainnet") {
+    throw new ConfigError("mainnet shape: the journal identity needs a mainnet config with its handover profile");
+  }
+  return Object.freeze({
+    deploymentId: config.router.deploymentId,
+    environment: config.environment,
+    network: profile.source.network,
+    asset: profile.source.asset.toLowerCase(),
+  });
+}
 
 /** 内部の canonical URL の env（testnet の名前と同じ）。mainnet の形では拒む。 */
 export const MAINNET_CANONICAL_BASE_URL_ENV = "ROUTER_CANONICAL_BASE_URL";
@@ -516,6 +587,13 @@ export function mainnetRuntimeConfigOfDocument(
     throw new ConfigError(`mainnet shape requires ${evidenceEnv} (an https URL)`);
   }
   assertAbsoluteHttpUrl(evidenceRaw, evidenceEnv, true);
+  // journal と進み具合の控え（設計 §2.4）。控えは必須で、journal・lock とは別のパス（開く時の検査と同じ関数）。
+  const journalPath = env["ROUTER_JOURNAL_PATH"] ?? "runtime/journal.ndjson";
+  const checkpointPath = env[MAINNET_CHECKPOINT_PATH_ENV] ?? "";
+  if (checkpointPath === "") throw new ConfigError(`mainnet shape requires ${MAINNET_CHECKPOINT_PATH_ENV} (the progress checkpoint of the journal)`);
+  if (mainnetJournalPathsProblemOf(journalPath, checkpointPath) !== undefined) {
+    throw new ConfigError(`mainnet shape: ${MAINNET_CHECKPOINT_PATH_ENV} must be a path other than the journal, its lock and the checkpoint temporary file`);
+  }
   // `x402` の節: 受信の facilitator と証拠の設定だけ（静的 route が無いので上流の表は空）。
   const x402 = document["x402"];
   if (!isRecord(x402)) throw new ConfigError("mainnet shape requires the x402 section");
@@ -533,11 +611,16 @@ export function mainnetRuntimeConfigOfDocument(
     environment: "mainnet",
     router,
     http: { host, port, x402EntryBaseUrl: entry.origin, refundOperatorPort: refundPort },
-    journalPath: env["ROUTER_JOURNAL_PATH"] ?? "runtime/journal.ndjson",
+    journalPath,
+    checkpointPath,
     principals,
     inboundFacilitator,
     inboundEvidence: { ...inboundEvidence, rpcUrlEnv: evidenceEnv },
   };
+  // journal・控え・lock は、Router がほかの部品として管理するディレクトリ（中の名前を消す）の中に置かない（開く時・初期化の時と同じ規則）。
+  const managed = mainnetManagedStorageForConfigCheckOf(config);
+  const storageProblem = managedStorageProblemOf(journalPath, checkpointPath, managed) ?? managedStorageOverlapProblemOf(managed);
+  if (storageProblem !== undefined) throw new ConfigError(`mainnet shape: ${storageProblem}`);
   // 合成と同じ検査（束と実際に使う値の組）。行ごとの検査が先に通っていれば、ここで落ちることは無い（食い違いの見張り）。
   assertMainnetConfigMatchesConstants(config, constants, networks);
   refuseNotYetSupported();

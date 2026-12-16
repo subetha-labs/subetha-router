@@ -77,8 +77,10 @@ vi.mock("../../src/http/refund-operator.js", async (importOriginal) => {
 });
 
 import { ConfigError, KNOWN_NETWORKS } from "../../src/config.js";
-import { assertMainnetConfigMatchesConstants, mainnetRuntimeConfigOfDocument, type MainnetRuntimeConfig } from "../../src/config-mainnet.js";
+import { assertMainnetConfigMatchesConstants, mainnetJournalIdentityOf, mainnetRuntimeConfigOfDocument, type MainnetRuntimeConfig } from "../../src/config-mainnet.js";
 import { Budget } from "../../src/core/budget.js";
+import { checkpointTextOf } from "../../src/core/journal.js";
+import { chainDigestOfHeader, journalHeaderLine, journalHeaderOf, JOURNAL_FEATURE_NAME, JOURNAL_FEATURE_VERSION } from "../../src/core/mainnet-records.js";
 import type { RouterCore } from "../../src/core/orchestrator.js";
 import { PRODUCTION_DEPLOYMENT_CONSTANTS } from "../../src/deployment-constants.js";
 import { startHttpServer } from "../../src/http/app.js";
@@ -128,15 +130,24 @@ function tempDir(): string {
   return dir;
 }
 
-/** 作業用の置き場所（journal・控え・保管）と port 0 の合成の設定。 */
+/**
+ * 作業用の置き場所（journal・控え・保管）と port 0 の合成の設定。印のある journal（見出しの行だけ）と最初の控えを置く
+ * （P-T4a から、mainnet の形の Router は journal を作らない。中身は初期化の道具と同じバイト列。道具そのものの試験は `mainnet-journal-init.test.ts`）。
+ */
 function configIn(dir: string, ports: { port?: number; refundOperatorPort?: number } = {}): MainnetRuntimeConfig {
   const base = syntheticMainnetRuntimeConfig();
-  return {
+  const config: MainnetRuntimeConfig = {
     ...base,
     http: { ...base.http, port: ports.port ?? 0, refundOperatorPort: ports.refundOperatorPort ?? 0 },
     journalPath: path.join(dir, "journal.ndjson"),
+    checkpointPath: path.join(dir, "journal.checkpoint.json"),
     router: { ...base.router, handover: { ...base.router.handover, vaultDir: path.join(dir, "vault") } },
   };
+  const header = journalHeaderOf({ journal_feature: { name: JOURNAL_FEATURE_NAME, v: JOURNAL_FEATURE_VERSION }, ...mainnetJournalIdentityOf(config), at: "2026-12-17T00:00:00.000Z" })!;
+  const headerLine = journalHeaderLine(header);
+  writeFileSync(config.journalPath, `${headerLine}\n`);
+  writeFileSync(config.checkpointPath, checkpointTextOf({ v: 1, deploymentId: header.deploymentId, seq: 0, digest: chainDigestOfHeader(headerLine) }));
+  return config;
 }
 
 const closers: (() => Promise<void>)[] = [];

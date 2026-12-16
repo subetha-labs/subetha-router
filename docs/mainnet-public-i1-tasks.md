@@ -165,6 +165,8 @@ reviewer は全て Codex CLI `gpt-6.3-astra`（read-only）。
 
 | R-c（P-T3）1〜7 回目 | 2026-12-17 | 全て **REVISE**。必須の数は 7 → 6 → 4 → 4 → 2 → 1 → 1。主な必須: block がその取引を含むことの確かめ、receipt の log の番号の連続、`Upgraded` の log の出どころ、`finalized` と `latest` の矛盾、期限を過ぎた結果を捨てること、送る直前の要求そのものの検査（1 回目）。続きの起点を基準の block に結び付けること、同じ block の実装の読み取りの食い違いを X にしないこと、送金の log を承認との組と別に返すこと（2 回目）。3 回目の後で、決まりを 3 つ（block の事実の表、続きの起点、log が取引に属する条件）にまとめ、どの経路も通る形に作り直した。設定を作る時に写して固定すること（5 回目）。結果を返す直前に基準の block を番号で読み直すこと（6・7 回目）。全て反映 |
 | R-c（P-T3）8 回目 | 2026-12-17 | **APPROVE WITH CHANGES**（必須なし、推奨 1、細部 2）。推奨（1 ミリ秒未満の期限の丸め）と細部（時刻の順の検査の単独の試験）は反映。reviewer は検査を 1 つずつ外す確かめを 56 通り行い、55 通りで試験が落ちた |
+| R-d1（P-T4a）1〜4 回目 | 2026-12-17 | 全て **REVISE**。必須の数は 3 → 2 → 1 → 1。必須: 再起動の時に journal を確定させる前に控えを進めること、決まった名前の一時ファイルを上書きで開くこと、書く側が読む側の拒む形の行を書けること（1 回目）。大文字と小文字を区別しない所で控えが lock と同じファイルになること、有限でない数でメモリの記録と読み直した記録が食い違うこと（2 回目）。journal・控え・lock を、ほかの部品が掃除する場所の中に置けること（3 回目）。初期化の道具だけが、管理する場所の一覧を書かれたままの文字列から作っていたこと（4 回目）。全て反映 |
+| R-d1（P-T4a）5 回目 | 2026-12-17 | **APPROVE**（必須なし、推奨なし、細部 1）。細部（説明の位置）は反映 |
 
 P-T1 で触ったファイル: 新規 `docs/mainnet-public-i1-records.md`、`src/core/mainnet-records.ts`、`src/shared/facilitator-profile.ts`、`tests/unit/mainnet-facilitator-profile.test.ts`、`tests/unit/mainnet-records.test.ts`（最後の 1 つはタスクの表に無い追加。記録の決まりの型の試験）。既存の試験の期待は変えていない。
 
@@ -216,3 +218,26 @@ P-T3 で決めたこと:
 - **RPC を信頼する点**（D §11 の範囲。コードに明記）: block の hash を header から計算し直さない、`finalized` の指定、検索の結果の黙った欠け、receipt の成否、`authorizationState` の値。提供者の選定（P-T13）で扱う。log の `removed` の欄が無い応答は形の崩れとして扱うので、提供者がこの欄を必ず返すことも P-T13 で確かめる。
 
 全体の実行でだけ落ちた試験（P-T3 の間。どれも単独では通る。この増分で触っていない部品）: `tests/wire/multirail-compose.test.ts`、`tests/wire/entry-drain.test.ts`、`tests/unit/evm-facilitator.test.ts`、`tests/unit/diagnostics-sink.test.ts`。**単独でも時々落ちる試験**が 1 つ増えた: `tests/wire/mcp-ingress.test.ts` の「本文が期限までに届かない要求は 408 で切る」（単独で 9 回走らせて 2 回落ちた。時間を測る試験）。`sign-diagnostics-entry` と同じ扱い。
+
+P-T4a で触ったファイル: 新規 `tools/journal-init.ts`、`tests/unit/mainnet-journal-init.test.ts`。変更 `src/core/journal.ts`。タスクの表に無い追加: `src/core/mainnet-records.ts`（パスの決まり）、`src/config-mainnet.ts`（控えのパスの env、管理する場所の一覧）、`src/core/orchestrator.ts`（journal を開く関数の型）、`src/main.ts`（mainnet の分岐だけ）、`src/core/quote-ledger.ts`（控えの場所の名前の定数、symlink を開かない指定）、`tools/outbound-unused.ts`、`tests/fixtures/mainnet-shape-config.ts`、`tests/unit/mainnet-compose.test.ts`（準備の関数だけ）、`tests/unit/handover-compose.test.ts` と `tests/unit/quote-ledger.test.ts`（試験の追加だけ）。`src/core/store.ts` は触っていない。既存の試験の期待は変えていない。
+
+P-T4a で決めたこと:
+
+- **mainnet の形の journal は、Router が作らない**。初期化の道具（`tools/journal-init.ts`）だけが、見出しの行と最初の控えを作る。値は、検査を通った設定から、Router と同じ 1 つの関数で作る。既にあるファイルは上書きしない。ディレクトリも作らない。
+- **控えのパス**は env `ROUTER_JOURNAL_CHECKPOINT_PATH`（mainnet の形では必須、既定なし）。P-T10 がこの値を配り、初期化の道具を手順に入れる。
+- **控えは、全ての行のたびに書く**（設計は「取り消せない動きの前に同期」。より厳しい側）。行を書いて確定させ、重ならない名前の一時ファイルに控えを書いて確定させ、名前を替え、ディレクトリを確定させてから、追記が完了する。控えの書き込みが失敗したら、その journal への追記は止まり、次の起動が「journal が先」として扱う。
+- **起動の検査の順**: パスと管理する場所の重なり → journal が普通のファイルであること → lock → 作らずに開く → lock・journal・控えが別のファイルであること（実体で比べる）→ 空でないこと → 控えがあること → 見出し（正準の形、配備の id・種別・network・資産）→ 行（正準の形、`at` が ISO の時刻、有限でない数が無いこと）→ 控えとの照合。通ったら、journal とディレクトリを確定させてから、控えを進める。拒む時は何も書き換えない。書きかけの末尾は拒む。
+- **mainnet の形の行は、検査を通った値を正準の形に直して書く**。書く側と読む側が同じ 1 つの関数を使う。メモリの記録は、書いた内容を読み直して作る。testnet の形の書き方は変えていない。
+- **管理する場所の一覧**（`src/config-mainnet.ts`）: 署名の保管の場所と、注文の控えの場所。journal・控え・lock は、そのどれの中にも置けない。保管の場所と注文の控えの場所は、互いに重なれない。設定を読む時（文字列）、初期化と起動の時（実際の場所）に確かめる。mainnet の形の注文の控えの場所は、journal の実際の置き場所から作る。
+- **初期化が途中で落ちると、控えだけが残る**ことがある。起動も再初期化も拒むので、運用者が確かめて手で消す（道具の表示が案内する）。古い一時ファイルは消さない（害は無い。Router を止めている間に運用者が消せる）。
+- **控えより後ろの行**は、控えでは守られない（設計 §2.4 のとおり）。中身の検査は P-T4b。
+
+**後のタスクで閉じる項目**（R-d1）:
+
+- **P-T4b**: 印のある journal の中身の検査。store は `isMainnetJournal()` で見分ける。
+- **P-T5c・P-T5d**: 読むだけの道具（`tools/refunds.ts` は見出しで止まる、`tools/subetha-exact-inspect.ts` と `tools/outbound-unused.ts` の単独の表示は見出しを飛ばす）を、見出しを知る形にする。`outbound-unused` の一括の表示は、印のある journal に「対応していない形式」を返す（P-T4a で対応）。
+- **P-T6**: 控えの書き込みの失敗（`appendFailure()`）を「行は確定したかもしれない」として扱う。Router を通した落ち方の試験が要るなら、journal のファイル操作の差し替え口を足す。
+- **P-T9a**: 診断の出力ファイルが、journal・控え・管理する場所と重ならないことを、起動の入口で確かめる（出力先は設定の外で決まる）。
+- **運用者の責任として残る点**: 別のディレクトリからの hard link による別名は検出しない。起動時の注文の控えの読み取りは symlink をたどる（読むだけ）。
+
+P-T4a の後の全体の試験: 型は通る。6,199 件のうち 6,128 件が通り、落ちたのは 6 件。`guarded-transport` の 3 件と、`tests/unit/diagnostics-sink.test.ts` の event loop の遅れの上限の 3 件（全体の実行でだけ落ちる。単独で走らせて全て通ることを確かめた）。

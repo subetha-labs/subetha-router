@@ -8,10 +8,13 @@
  * 1 件 1 行で確かめる。各行は network・asset・from・nonce を持つ（返金の `plan` の `evidence.unused` に貼る）。無指定の時の動きは今までと同じ。
  *
  * 結果（1 行の JSON）: `unused_after_expiry`（時刻が validBefore 以上の確定したブロックで未使用 = 上流は受け取っておらず、今後も受け取れない）、
- * `used_or_canceled`（使われたか取り消された。支払いの有無は Transfer で別に確かめる）、`too_early`、`no_authorization_recorded`、`chain_mismatch`、`rpc_error`。
+ * `used_or_canceled`（使われたか取り消された。支払いの有無は Transfer で別に確かめる）、`too_early`、`no_authorization_recorded`、`chain_mismatch`、`rpc_error`、
+ * `unsupported_journal_format`（`--all` だけ: 印のある journal。まだ読まない）。
  */
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
+
+import { isMarkedJournalFirstLine } from "../src/core/mainnet-records.js";
 
 /** `authorizationState(address,bytes32)` の selector。 */
 export const AUTHORIZATION_STATE_SELECTOR = "0xe94a0102";
@@ -25,7 +28,7 @@ const QUANTITY = /^0x(0|[1-9a-fA-F][0-9a-fA-F]{0,15})$/;
 const HASH = /^0x[0-9a-fA-F]{64}$/;
 const WORD = /^0x[0-9a-fA-F]{64}$/;
 
-export type UnusedResult = "unused_after_expiry" | "used_or_canceled" | "too_early" | "no_authorization_recorded" | "chain_mismatch" | "rpc_error";
+export type UnusedResult = "unused_after_expiry" | "used_or_canceled" | "too_early" | "no_authorization_recorded" | "chain_mismatch" | "rpc_error" | "unsupported_journal_format";
 export interface UnusedReport {
   readonly paymentId: string;
   readonly result: UnusedResult;
@@ -130,6 +133,8 @@ export interface UnusedScopeReport extends UnusedReport {
 
 /** 記録の全部を 1 つずつ確かめる。出力の 1 件は、返金の `plan` の `evidence.unused` に貼る値（network・asset・from・nonce・結果・ブロック）を持つ。 */
 export async function checkAllUnused(journalText: string, paymentId: string, rpc: Rpc): Promise<readonly UnusedScopeReport[]> {
+  // 印のある journal（1 行目が見出し）は、まだ読めない形: 「記録が無い」と区別して、確かめられないことを返す（未使用の証拠は出さない）。
+  if (isMarkedJournalFirstLine(journalText.split("\n", 1)[0] ?? "")) return [{ paymentId, result: "unsupported_journal_format" }];
   const all = recordedAuthorizationsOf(journalText, paymentId);
   if (all === undefined || all.length === 0) return [{ paymentId, result: "no_authorization_recorded" }];
   const out: UnusedScopeReport[] = [];

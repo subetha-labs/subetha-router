@@ -2,11 +2,13 @@
  * mainnet の形（受信の証拠を Router が自分で確かめる配備）の記録の決まり（`docs/mainnet-public-i1-records.md`、設計
  * `docs/mainnet-public-i1-design.md` §2.4・§2.5・§3）。
  *
- * ここにあるのは型・表・純粋な関数だけ。journal・store・handover はまだこれを呼ばない（後のタスクが 1 つずつつなぐ）。
+ * ここにあるのは型・表・純粋な関数だけ。見出しの行・連鎖の digest・控えの照合は journal（`openMainnetJournal`、P-T4a）が使う。
+ * ほかの決まり（行の鎖・述語・見え方）は、store・handover がまだ呼ばない（後のタスクが 1 つずつつなぐ）。
  * testnet の journal の形と流れは変えない: ここの決まりは「印のある journal」（見出しの行で始まる journal）にだけ掛かる。
  */
 
 import { createHash } from "node:crypto";
+import path from "node:path";
 
 // ───────────────────────── 1. journal の見出しの行と、進み具合の控え
 
@@ -31,6 +33,139 @@ export interface JournalHeader {
   readonly at: string;
 }
 
+/** 見出しのうち、配備ごとに決まる値（設定の検査を通った構成から作る。初期化の道具と Router の起動が同じ値を使う）。 */
+export type JournalIdentity = Pick<JournalHeader, "deploymentId" | "environment" | "network" | "asset">;
+
+/** journal の常設ロックファイルの名前（journal と同じディレクトリ）。testnet と印のある journal で同じ。 */
+export function journalLockPathOf(journalPath: string): string {
+  return path.join(path.dirname(journalPath), "journal.lock");
+}
+
+/**
+ * 一時ファイルの種類: 控えの置き換え（`cp`）と、初期化の新しいファイル（`init`）。名前は書くたびに乱数（16 桁の hex）で、排他に作る（既にある名前には書かない）。
+ */
+export type JournalTempKind = "cp" | "init";
+
+const TEMP_NONCE = /^[0-9a-f]{16}$/;
+const TEMP_KINDS: readonly JournalTempKind[] = ["cp", "init"];
+
+/** `target` の一時ファイル（`target` と同じディレクトリ。`<名前>.<種類>-<16 桁の hex>.tmp`）。`nonce` は 16 桁の小文字の hex。 */
+export function journalTempPathOf(target: string, kind: JournalTempKind, nonce: string): string {
+  if (!TEMP_NONCE.test(nonce)) throw new Error("journal temp nonce must be 16 lowercase hex digits");
+  return path.join(path.dirname(target), `${path.basename(target)}.${kind}-${nonce}.tmp`);
+}
+
+/**
+ * `name`（ディレクトリの中の 1 つの名前）が、`target` の `kind` の一時ファイルの名前の形ちょうどか（前は `target` の名前そのもの、間は 16 桁の hex、
+ * 後は `.tmp`）。journal・控え・lock の名前が互いの一時ファイルの形でないことの検査（`journalNamesProblemOf`）だけが使う（名前で一時ファイルを消すことはしない）。
+ */
+export function isJournalTempNameOf(target: string, kind: JournalTempKind, name: string): boolean {
+  const prefix = `${path.basename(target)}.${kind}-`;
+  return name.length === prefix.length + 16 + ".tmp".length && name.startsWith(prefix) && name.endsWith(".tmp") && TEMP_NONCE.test(name.slice(prefix.length, prefix.length + 16));
+}
+
+/**
+ * 名前の重なりの検査（ディレクトリは解決済みとして渡す）: journal・控え・lock が互いに別で、どれも別のどれかの一時ファイルの名前の形でない。
+ * 字面の検査（`mainnetJournalPathsProblemOf`）と、開く時・初期化の時の実際のディレクトリ（`realpath`）での検査が、この 1 つの関数を使う。
+ */
+export function journalNamesProblemOf(journalPath: string, checkpointPath: string): string | undefined {
+  const names = [journalPath, checkpointPath, journalLockPathOf(journalPath)];
+  if (new Set(names).size !== names.length) return "the journal, its lock and the checkpoint must be different paths";
+  for (const owner of [journalPath, checkpointPath]) {
+    for (const other of names) {
+      if (other === owner || path.dirname(other) !== path.dirname(owner)) continue;
+      if (TEMP_KINDS.some((kind) => isJournalTempNameOf(owner, kind, path.basename(other)))) return "the journal, its lock and the checkpoint must not have the form of a temporary file name of one another";
+    }
+  }
+  return undefined;
+}
+
+/**
+ * journal・控え・lock のパスが互いに別であること（控えは journal とは別のパス。設計 §2.4）。比べるのは `path.resolve` の絶対パス（字面）。
+ * 設定の読み取りと、journal を開く時・初期化の時が、この 1 つの関数を使う（開く時・初期化の時は、さらに実際のディレクトリとファイルの同一性で照らす）。
+ * 違反の文（値は出さない）か、`undefined`。
+ */
+export function mainnetJournalPathsProblemOf(journalPath: string, checkpointPath: string): string | undefined {
+  if (journalPath === "" || checkpointPath === "") return "the journal path and the checkpoint path must be given";
+  // ディレクトリの形（末尾の区切り・`.`・`..`）は、名前を削って読み替えずに拒む。
+  for (const file of [journalPath, checkpointPath]) {
+    if (/[\\/]$/.test(file) || [".", ".."].includes(path.basename(file))) return "the journal path and the checkpoint path must name files (not directories)";
+  }
+  return journalNamesProblemOf(path.resolve(journalPath), path.resolve(checkpointPath));
+}
+
+/**
+ * Router（mainnet の形）がほかの部品として管理するディレクトリ（作る・中の名前を消す）。一覧は `config-mainnet.ts` の 1 か所で作る（設定の検査は字面の
+ * `mainnetManagedStorageForConfigCheckOf`、初期化と起動は解決した `resolvedMainnetManagedStorageOf`）。
+ * `name` は文言に出す種類の名前（パスは出さない）。
+ */
+export interface ManagedStorage {
+  readonly name: string;
+  readonly dir: string;
+}
+
+/**
+ * journal・控え・lock と管理されるディレクトリの関係の規則（字面: `path.resolve` の絶対パス）。拒むのは:
+ * - 管理されるディレクトリが、journal・控え・lock の**親のディレクトリそのもの**か、その**祖先**（中の名前を消す部品が、journal・控え・lock・控えの
+ *   一時ファイル（控えと同じ親に置くので、親の規則がそのまま覆う）を消せる。credential handover の vault は根の知らない名前を再帰的に消し、注文の控えは日付の形の名前を消す）。
+ * - 管理されるディレクトリが、journal・控え・lock の**ファイルそのもの**（その名前で部品がディレクトリを作ろうとする・消す）。
+ * 管理されるディレクトリが journal・控えの親の**中**にあるのは受ける（どの部品も自分のディレクトリの中の名前しか消さない。注文の控えは
+ * 作りの上で journal の親の中にある）。違反の文（種類の名前だけ。パスは出さない）か `undefined`。開く時・初期化の時は、同じ関係を実際のディレクトリの
+ * 同一性（dev・ino）で照らす（`journal.ts`）。
+ */
+export function managedStorageProblemOf(journalPath: string, checkpointPath: string, managed: readonly ManagedStorage[]): string | undefined {
+  const files = [journalPath, checkpointPath, journalLockPathOf(journalPath)].map((file) => path.resolve(file));
+  for (const storage of managed) {
+    // 「ファイルがディレクトリそのものか、その下」= ディレクトリがファイルそのもの・親・親の祖先。
+    if (files.some((file) => isSameOrInside(file, path.resolve(storage.dir)))) return managedStorageMessageOf(storage);
+  }
+  return undefined;
+}
+
+/**
+ * 関係の 1 つの定義（字面）: `entry` が `dir` そのものか、その下にある（どちらも絶対パス）。journal と管理されるディレクトリの規則、管理されるディレクトリ
+ * どうしの規則が使う（実際のディレクトリでの同じ関係は `journal.ts` の `isSameOrInsideLocation`）。
+ */
+export function isSameOrInside(entry: string, dir: string): boolean {
+  return entry === dir || entry.startsWith(dir.endsWith(path.sep) ? dir : `${dir}${path.sep}`);
+}
+
+/**
+ * 管理されるディレクトリどうしの規則（字面）: どの 2 つも、同じか、一方が他方の下にあってはならない（どの部品も、自分のディレクトリの中の知らない名前・
+ * 古い名前を消すので、相手のファイルを消せる）。違反の文（種類の名前だけ）か `undefined`。
+ */
+export function managedStorageOverlapProblemOf(managed: readonly ManagedStorage[]): string | undefined {
+  for (const [index, a] of managed.entries()) {
+    for (const b of managed.slice(index + 1)) {
+      const left = path.resolve(a.dir);
+      const right = path.resolve(b.dir);
+      if (isSameOrInside(left, right) || isSameOrInside(right, left)) return managedStorageOverlapMessageOf(a, b);
+    }
+  }
+  return undefined;
+}
+
+/** 管理されるディレクトリどうしの重なりの文。 */
+export function managedStorageOverlapMessageOf(a: ManagedStorage, b: ManagedStorage): string {
+  return `the directories the Router manages must not be the same or inside one another (${a.name}, ${b.name})`;
+}
+
+/** 管理されるディレクトリとの重なりの文（字面の検査と、実際のディレクトリの検査で同じ文）。 */
+export function managedStorageMessageOf(storage: ManagedStorage): string {
+  return `the journal, the checkpoint and the lock must not be in, or be, a directory the Router manages (${storage.name})`;
+}
+
+/** 1 行目が `journal_feature` の欄を持つ object（印のある journal の見出しの行の形）か。testnet の行を読む道具が、印のある journal を見分けるために使う。 */
+export function isMarkedJournalFirstLine(line: string): boolean {
+  let value: unknown;
+  try {
+    value = JSON.parse(line);
+  } catch {
+    return false;
+  }
+  return isPlainObject(value) && Object.hasOwn(value, "journal_feature");
+}
+
 const HEADER_KEYS = ["journal_feature", "deploymentId", "environment", "network", "asset", "at"] as const;
 const DEPLOYMENT_ID = /^[0-9a-f]{32}$/;
 const LOWER_ADDRESS = /^0x[0-9a-f]{40}$/;
@@ -41,7 +176,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 /** `Date.prototype.toISOString` の形（UTC、ms つき）ちょうど。 */
-function isIsoInstant(value: string): boolean {
+export function isIsoInstant(value: string): boolean {
   const ms = Date.parse(value);
   return !Number.isNaN(ms) && new Date(ms).toISOString() === value;
 }
