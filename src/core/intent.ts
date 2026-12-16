@@ -12,6 +12,16 @@ import type { InboundOffer } from "../ports/inbound.js";
 export type InternalStatus =
   | "created"
   | "source_pending"
+  /**
+   * 印のある journal だけ（`docs/mainnet-public-i1-design.md` §2.4）: facilitator の成功の応答を記録した（行 `source_acknowledged`）。Router の証拠の
+   * 確かめ（`source_settled`）の前で、決済済みとは言わない。再起動では `unknown`（決済も発行もやり直さない）。
+   */
+  | "source_acknowledged"
+  /**
+   * 印のある journal だけ（設計 §2.4）: `handover_closed` で終わらせた注文（発行しないまま終わった。終端）。同じ署名での続き・決済・発行を全て断り、
+   * 再起動の照合は 2 つ目の終わりの行を書かない。公開の状態は `unknown`（決済済みとも、未払いとも言わない。買い手に見せる表は P-T5c）。
+   */
+  | "closed"
   | "source_settled"
   | "destination_pending"
   | "destination_submitted"
@@ -48,6 +58,8 @@ export type DestinationOutcome = "none" | "not_sent" | "rejected" | "failed" | "
 const PUBLIC_STATUS: Readonly<Record<InternalStatus, PublicStatus>> = {
   created: "awaiting_payment",
   source_pending: "awaiting_payment",
+  source_acknowledged: "awaiting_payment",
+  closed: "unknown",
   source_failed: "awaiting_payment",
   source_settled: "paid",
   destination_pending: "paid",
@@ -73,6 +85,8 @@ const TERMINAL: ReadonlySet<InternalStatus> = new Set<InternalStatus>([
   "dest_failed",
   "delivered_private",
   "credential_issued",
+  // 印のある journal だけ: 閉じた注文（設計 §2.4）。
+  "closed",
 ]);
 
 /**
@@ -82,6 +96,8 @@ const TERMINAL: ReadonlySet<InternalStatus> = new Set<InternalStatus>([
  */
 const INTERRUPTED: ReadonlySet<InternalStatus> = new Set<InternalStatus>([
   "source_pending",
+  // 印のある journal だけ: 受け付けの後・証拠の確かめの前に落ちた注文は `unknown`（設計 §2.4 の再起動の表）。
+  "source_acknowledged",
   "source_settled",
   "destination_pending",
   "destination_submitted",

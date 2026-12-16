@@ -3,12 +3,16 @@
  * `docs/mainnet-public-i1-design.md` §2.4・§2.5・§3）。
  *
  * ここにあるのは型・表・純粋な関数だけ。見出しの行・連鎖の digest・控えの照合は journal（`openMainnetJournal`、P-T4a）が使う。
- * ほかの決まり（行の鎖・述語・見え方）は、store・handover がまだ呼ばない（後のタスクが 1 つずつつなぐ）。
+ * 行の鎖・述語・停止・別名・作業の列は、記録の全体の reducer（§9 の `reduceMarkedRow`、P-T4b）が使い、store が印のある journal の全ての行を
+ * この reducer に通す。行を作る側（handover）と外への見え方は、まだ呼ばない（後のタスクが 1 つずつつなぐ）。
  * testnet の journal の形と流れは変えない: ここの決まりは「印のある journal」（見出しの行で始まる journal）にだけ掛かる。
  */
 
 import { createHash } from "node:crypto";
 import path from "node:path";
+
+import { isTerminal, type InternalStatus } from "./intent.js";
+import { REFUND_EVENTS } from "./refund-eligibility.js";
 
 // ───────────────────────── 1. journal の見出しの行と、進み具合の控え
 
@@ -722,4 +726,608 @@ export function authKeyOf(bound: Pick<BoundAuthorization, "network" | "asset" | 
 /** 発行の予約の鍵（印のある journal だけ。取引の hash を含まない: 載り直しをまたいで同じ鍵）。 */
 export function issuanceReservationKeyOf(bound: Pick<BoundAuthorization, "network" | "asset" | "from" | "nonce">): string {
   return `x402-auth|${bound.network}|${bound.asset}|${bound.from}|${bound.nonce}`;
+}
+
+// ───────────────────────── 9. 記録の全体の reducer（印のある journal だけ。タスク P-T4b）
+
+/*
+ * 印のある journal の行の、記録の側の決まりを当てはめる関数（`reduceMarkedRow`）。store の 1 行の遷移（`IntentStore` の `#applyRow`: この関数と、
+ * store の既存の行の検査・索引の更新を 1 つにしたもの）の一部で、起動時の再生、走っている間の追記（書く前に、書くのと同じ正準の行で遷移を作り、
+ * 書けた時だけその遷移を公開する）、再起動の照合が書く行が、全てその遷移を通る。この記録は、この関数が返した値だけで変わる。
+ *
+ * - 受けられない行は「拒否」（理由つき）。走っている間は 1 バイトも書かずに断り、再生では起動しない（行を飛ばさない。読めないことを「無い」と読まない）。
+ *   設計 §2.4 は「鎖が破れた注文は読めない注文」とするが、印のある journal に受けられない行があれば、配備の全体を起動しない（コントローラの
+ *   決定。注文ごとに切り離すと、消費・返金の制限・別名・予算・停止を保てることを示せていないため。設計より厳しい側）。
+ * - 注文の状態（`InternalStatus`）の決まりは store の reducer が持つ。この関数は、行の前の状態を受け取るだけ（決まりを二重に持たない）。
+ * - 時計を見ない（行の `at` も見ない）: 書く前の確かめと、書いた行の反映が、同じ答えになるように。
+ */
+
+/** journal の 1 行（`JournalRecord` と同じ形。journal の module に依らないよう、ここで形だけを書く）。 */
+export interface MarkedRow {
+  readonly seq: number;
+  readonly paymentId: string;
+  readonly event: string;
+  readonly patch: Readonly<Record<string, unknown>>;
+}
+
+/**
+ * `created` の行から store が読んだ注文の値（照合の相手）。アドレスは小文字。受信の値は 2 つの所にある（`source` の欄と、買い手が署名する
+ * `source.offer`）。reducer は、2 つが互いに同じであることを `created` で確かめ、束縛の行を両方と照らす。
+ */
+export interface MarkedCreatedFacts {
+  readonly orderDigest: string;
+  /** `source` の欄。 */
+  readonly network: string;
+  readonly asset: string;
+  /** 買い手が払う額。 */
+  readonly amount: string;
+  /** `source.offer` の欄（買い手が署名する offer。資産は小文字）。受取先は offer にだけある（`payTo`）。 */
+  readonly offer: { readonly network: string; readonly asset: string; readonly amount: string };
+  readonly payTo: string;
+  /** 上流の元本。 */
+  readonly upstreamAmount: string;
+}
+
+/** block の番号と hash の組（証拠の行が持つ、全ての組）。 */
+export interface MarkedBlockRef {
+  readonly number: string;
+  readonly hash: string;
+}
+
+/** 1 つの取り込み（取引・block・log の位置）。番号は 10 進の文字列、hash は小文字の hex。 */
+export interface MarkedInclusion {
+  readonly txRef: string;
+  readonly blockNumber: string;
+  readonly blockHash: string;
+  readonly logIndex: string;
+}
+
+/** 1 つの注文の、行だけから作る記録。 */
+export interface MarkedOrder {
+  readonly created: MarkedCreatedFacts;
+  /** 書かれた行の名前（最初に現れた順。同じ名前は 1 つ）。 */
+  readonly rows: readonly string[];
+  readonly bound?: BoundAuthorization;
+  readonly ackTxRef?: string;
+  /** 今の取り込み（`source_settled`・`source_realiased`・運用者の示した決着で決まる）。 */
+  readonly alias?: MarkedInclusion;
+  /** この注文の別名（取り込みの取引の hash。現れた順）。 */
+  readonly aliases: readonly string[];
+  /**
+   * この注文に結び付いた全ての取引の hash（現れた順・重複なし）: 受け付けの hash、取り込みの hash（今と前）、`source_settled` の観測した別の hash、
+   * 載り直しの前と後、運用者の示した決着の取り込み。返金の保留はこの組で探す（`markedHoldIdentitiesOf`）。減らない。
+   */
+  readonly identities: readonly string[];
+  /**
+   * 今の chain の見え方で記録した block の組（取り込み・観測した頭・確定の anchor）。外れ（`source_displaced`）で空にし、載り直しで新しい取り込みから
+   * 始める（外れた chain の組と、新しい chain の組は、同じ高さで hash が違ってよい）。
+   */
+  readonly view: readonly MarkedBlockRef[];
+  readonly displaced: boolean;
+  readonly reconciled?: ReconcileOutcome;
+  readonly escalated: boolean;
+  readonly closed?: HandoverClosedReason;
+  /** 受信レグが拒否で終わった（`source_failed`）。 */
+  readonly rejected: boolean;
+}
+
+/** 印のある journal の全体の記録。 */
+export interface MarkedLedger {
+  readonly halt: DeploymentHaltState;
+  /** 注文（journal に現れた順）。 */
+  readonly orders: ReadonlyMap<string, MarkedOrder>;
+  /** 消費した発行の予約の鍵（`issuanceReservationKeyOf`）。予約の行は消費したまま戻らない。 */
+  readonly consumed: ReadonlySet<string>;
+  /** 別名の索引: 取り込みの取引の hash → その hash を別名に持つ注文（1 つの取引に複数の authorization が入りうる）。 */
+  readonly aliasIndex: ReadonlyMap<string, readonly string[]>;
+  /**
+   * 今の取り込みの持ち主: `<blockHash>|<logIndex>` → 注文。1 つの block の 1 つの log の位置は 1 つの authorization だけを表すので、別の注文は
+   * 持てない。`logIndex` は block の中の位置なので、取引の hash との組は鍵にしない（reorg の後は、同じ取引の別の authorization が、別の注文の前の
+   * 位置に来うる）。持ち主は今の取り込みだけ: 外れ（`source_displaced`）で、その注文の外れた位置を放す（外れた block の位置は、別の注文が持てる）。
+   * 載り直しで新しい位置を持つ。元と同じ取り込みへ戻る載り直しは、その位置を持ち直す（その間に別の注文が持っていれば拒む）。決着の後も持ったまま。
+   */
+  readonly inclusionOwners: ReadonlyMap<string, string>;
+  /** 注文の digest → 注文（1 つの digest は 1 つの注文だけ。追記と再生で同じ）。 */
+  readonly orderDigests: ReadonlyMap<string, string>;
+}
+
+/** 空の記録（呼ぶ度に新しい値。共有の可変の集合を渡さない）。 */
+export function emptyMarkedLedger(): MarkedLedger {
+  return Object.freeze({
+    halt: DEPLOYMENT_NOT_HALTED,
+    orders: new Map<string, MarkedOrder>(),
+    consumed: new Set<string>(),
+    aliasIndex: new Map<string, readonly string[]>(),
+    inclusionOwners: new Map<string, string>(),
+    orderDigests: new Map<string, string>(),
+  });
+}
+
+/** 記録の写し（集合は新しい値。読む側に、store の裏の集合を渡さない）。 */
+export function snapshotMarkedLedger(ledger: MarkedLedger): MarkedLedger {
+  return Object.freeze({
+    halt: ledger.halt,
+    orders: new Map(ledger.orders),
+    consumed: new Set(ledger.consumed),
+    aliasIndex: new Map(ledger.aliasIndex),
+    inclusionOwners: new Map(ledger.inclusionOwners),
+    orderDigests: new Map(ledger.orderDigests),
+  });
+}
+
+/** 行の前の、store の側の事実。 */
+export interface MarkedRowContext {
+  /** その注文の今の状態（行の前。注文が無ければ `undefined`）。 */
+  readonly status: InternalStatus | undefined;
+  /**
+   * 返金の保留: 渡した取引の hash（この注文の今と前の別名・受け付けの hash・行が持つ新しい取り込みの hash）のどれかの支払いに、保留があるか
+   * （store の返金の記録で答える）。authorization の全体での保留は P-T5d。
+   */
+  readonly refundHeld: (txRefs: readonly string[]) => boolean;
+  /** `created` の行だけ: 行から読んだ注文の値（読めなければ `undefined`）。 */
+  readonly created?: MarkedCreatedFacts | undefined;
+}
+
+/** 拒否の理由（数を決めた一覧）。 */
+export type MarkedViolation =
+  /** 印のある journal で受けない行の名前。 */
+  | "unknown_event"
+  /** `@deployment` を注文の行に使った、配備の行を `@deployment` 以外に書いた、注文に結び付かない行の id が違う。 */
+  | "row_id"
+  /** 配備の停止・解除の行として受けられない（形・停止の中の 2 つ目・効いていない停止の解除）。 */
+  | "deployment_row"
+  /** `created` の無い注文の行（停止の行が名指す注文を含む）。 */
+  | "orphan_row"
+  /** 1 度だけの行の 2 つ目。 */
+  | "duplicate"
+  /** 先に要る行が無い（順序）。 */
+  | "missing_predecessor"
+  /** あってはならない行がある。 */
+  | "forbidden_predecessor"
+  /** 印（`handover.evidence: 1`）の欠けた `created`。 */
+  | "created_unmarked"
+  /** 印はあるが、この口の注文として読めない `created`。 */
+  | "created_unreadable"
+  /** 注文が終わった状態（終端）の後の、発行の道の行。 */
+  | "order_finished"
+  /** 行の前の状態と両立しない（拒否の後の決済、予約の後の `paid_undelivered` など）。 */
+  | "status_conflict"
+  /** 欄の集合・形が違う（閉じた欄の表）。 */
+  | "fields"
+  /** `source_settled` の `rv` が 3 でない。 */
+  | "version"
+  /** 欄の値が、束縛・offer・前の行と食い違う。 */
+  | "value_mismatch"
+  /** 証拠の中の値が互いに合わない。 */
+  | "evidence_inconsistent"
+  /** 秒の時刻が、数値の境界（安全な整数）に収まらない。 */
+  | "time_out_of_range"
+  /** 決済を進めてよい条件（`settlementBlockersOf`）を満たさない。 */
+  | "settlement_blocked"
+  /** 発行してよい条件（`issuanceBlockersOf`）を満たさない。 */
+  | "issuance_blocked"
+  /** 発行の予約の鍵が、既に消費されている。 */
+  | "reservation_consumed"
+  /** 取り込みが外れている・いない、の状態と合わない。 */
+  | "displacement_state"
+  /** 決着の行の条件（`finalized` は `source_settled` が要る、など）を満たさない。 */
+  | "reconcile_condition"
+  /** 注文の digest が、別の注文のもの。 */
+  | "order_digest_taken"
+  /** 取り込みの位置（block の hash と、その block の中の log の位置）が、今、別の注文の取り込み。 */
+  | "alias_collision";
+
+export type MarkedStep = { readonly ok: true; readonly ledger: MarkedLedger } | { readonly ok: false; readonly violation: MarkedViolation };
+
+/** 注文に結び付かない、既存の行（決まりは store の既存の検査が持つ）。`paymentId` は固定。 */
+export const MARKED_RECIPIENT_EVENT = "handover_recipient_registered";
+export const MARKED_RECIPIENT_ROW_ID = "handover:recipient";
+/** 注文の状態を終わらせる既存の行（印のある journal で受けるもの）。 */
+const STATUS_EVENTS: readonly string[] = ["source_failed", "unknown", "paid_undelivered"];
+const CREDENTIAL_EXPIRED_EVENT = "handover_credential_expired";
+/** 発行の道の行（注文が終端の後は受けない）。見届けの行（外れ・別名・閉じる・決着・格上げ）は終端の後も受ける。 */
+const ISSUANCE_PATH_EVENTS: ReadonlySet<string> = new Set([SOURCE_CREDENTIAL_BOUND_EVENT, "source_pending", "handover_budget_reserved", SOURCE_ACKNOWLEDGED_EVENT, "source_settled", "handover_issuance_reserved", "handover_authorization", "handover_issued", ...STATUS_EVENTS]);
+const RULES: ReadonlyMap<string, RowRule> = new Map(EVIDENCE_ROW_RULES.map((entry) => [entry.event, entry]));
+
+const TX_HASH = /^0x[0-9a-f]{64}$/;
+const DIGEST_HEX = /^[0-9a-f]{64}$/;
+/**
+ * 格上げの理由の符号。文書は符号の一覧を決めていない（設計 §2.4 は `reason` とだけ書く）ので、控えめな字の集合と長さだけを確かめる
+ * （小文字で始まる、小文字・数字・`_`、64 字まで。診断に自由な文を残さない）。一覧が決まったら、その一覧に絞る。
+ */
+const ESCALATION_REASON = /^[a-z][a-z0-9_]{0,63}$/;
+/**
+ * `source_settled` の `evidence.observed` の数の上限（それ以上の行は受けない）。文書には上限が無い。上限を超える探索を「不完全」として書く形は
+ * 設計の決定が要るので、ここでは上限を残す（タスク P-T4b の報告に書いた。P-T5a で決める）。
+ */
+export const MAX_OBSERVED_ALIASES = 64;
+const BOUND_ROW_KEYS = ["digest", "payer", ...BOUND_KEYS] as const;
+
+function onlyKeys(value: unknown, keys: readonly string[]): value is Record<string, unknown> {
+  return isPlainObject(value) && exactKeys(value, keys);
+}
+
+/** 取り込みの位置（`txRef` を除く 3 つの欄）。 */
+function blockPositionOf(value: unknown): Omit<MarkedInclusion, "txRef"> | undefined {
+  if (!onlyKeys(value, ["blockNumber", "blockHash", "logIndex"])) return undefined;
+  const { blockNumber, blockHash, logIndex } = value;
+  if (decimalUintOf(blockNumber) === undefined || decimalUintOf(logIndex) === undefined || typeof blockHash !== "string" || !BLOCK_HASH.test(blockHash)) return undefined;
+  return { blockNumber: blockNumber as string, blockHash, logIndex: logIndex as string };
+}
+
+/** 取り込み（4 つの欄ちょうど）。 */
+export function markedInclusionOf(value: unknown): MarkedInclusion | undefined {
+  if (!isPlainObject(value)) return undefined;
+  const { txRef, ...position } = value;
+  if (typeof txRef !== "string" || !TX_HASH.test(txRef)) return undefined;
+  const parsed = blockPositionOf(position);
+  return parsed === undefined ? undefined : Object.freeze({ txRef, ...parsed });
+}
+
+function sameInclusion(a: MarkedInclusion | undefined, b: MarkedInclusion): boolean {
+  return a !== undefined && a.txRef === b.txRef && a.blockNumber === b.blockNumber && a.blockHash === b.blockHash && a.logIndex === b.logIndex;
+}
+
+/**
+ * 2 つの block の組が、1 つの chain の見え方として両立する: 同じ高さなら同じ hash、違う高さなら違う hash（1 つの block の hash は 1 つの高さだけ）。
+ * 証拠の行が持つ全ての組の対と、注文に記録した今の見え方の組に、この 1 つの関数を当てる。
+ */
+export function blockRefsConsistent(a: MarkedBlockRef, b: MarkedBlockRef): boolean {
+  return a.number === b.number ? a.hash === b.hash : a.hash !== b.hash;
+}
+
+/** 組の列が、互いに、また今の見え方の組と、全て両立する。 */
+function viewConsistent(view: readonly MarkedBlockRef[], refs: readonly MarkedBlockRef[]): boolean {
+  const all = [...view, ...refs];
+  return all.every((a, i) => all.every((b, j) => j <= i || blockRefsConsistent(a, b)));
+}
+
+function blockRefOfInclusion(inclusion: Pick<MarkedInclusion, "blockNumber" | "blockHash">): MarkedBlockRef {
+  return Object.freeze({ number: inclusion.blockNumber, hash: inclusion.blockHash });
+}
+
+/** 取り込みの持ち主の鍵（block の中の log の位置）。 */
+function inclusionOwnerKeyOf(inclusion: MarkedInclusion): string {
+  return `${inclusion.blockHash}|${inclusion.logIndex}`;
+}
+
+/** 注文に取引の hash を足す（現れた順・重複なし）。 */
+function identified(order: MarkedOrder, hashes: readonly string[]): MarkedOrder {
+  const fresh = hashes.filter((hash, index) => !order.identities.includes(hash) && hashes.indexOf(hash) === index);
+  return fresh.length === 0 ? order : { ...order, identities: Object.freeze([...order.identities, ...fresh]) };
+}
+
+/**
+ * 返金の保留を探す取引の hash: この注文に結び付いた全ての取引の hash（今と前の別名・受け付けの hash・観測した別の hash）。述語の全ての時点
+ * （決済・予約・署名の前の記録・列・store の問い合わせ）がこの 1 つの関数を使う。書こうとする行の hash は、行を当てた後の注文で数える。
+ */
+export function markedHoldIdentitiesOf(order: MarkedOrder): readonly string[] {
+  return order.identities;
+}
+
+/** 行だけから作る、発行・決済の述語の入力（P-T1 の `EvidenceOrderFacts`）。述語そのものは `issuanceBlockersOf`・`settlementBlockersOf` だけ。 */
+export function markedOrderFactsOf(order: MarkedOrder, halt: DeploymentHaltState, status: InternalStatus | undefined, refundHold: boolean): EvidenceOrderFacts {
+  const has = (event: string): boolean => order.rows.includes(event);
+  return Object.freeze({
+    bound: has(SOURCE_CREDENTIAL_BOUND_EVENT),
+    pending: has("source_pending"),
+    acknowledged: has(SOURCE_ACKNOWLEDGED_EVENT),
+    rejected: order.rejected,
+    settled: has("source_settled"),
+    statusSettled: status === "source_settled",
+    displaced: order.displaced,
+    escalated: order.escalated,
+    reconciled: order.reconciled,
+    closed: order.closed !== undefined,
+    refundHold,
+    deploymentHalted: halt.halted !== undefined,
+  });
+}
+
+/**
+ * 印のある journal の 1 行を当てはめる（純粋な関数）。受けられれば次の記録、受けられなければ理由。
+ * 行の鎖（`EVIDENCE_ROW_RULES` の回数・先に要る行・あってはならない行）、行ごとの欄の表（閉じた表）、述語（`issuanceBlockersOf`・`settlementBlockersOf`）、
+ * 停止（`applyDeploymentRow`）、予約の消費、別名の一括の更新を、この 1 か所で行う。
+ */
+export function reduceMarkedRow(ledger: MarkedLedger, row: MarkedRow, context: MarkedRowContext): MarkedStep {
+  const refuse = (violation: MarkedViolation): MarkedStep => ({ ok: false, violation });
+  const accept = (next: MarkedLedger): MarkedStep => ({ ok: true, ledger: Object.freeze(next) });
+  const { event, paymentId, patch } = row;
+
+  // 配備の行（`@deployment` だけ）。
+  if (event === DEPLOYMENT_HALTED_EVENT || event === DEPLOYMENT_HALT_RELEASED_EVENT) {
+    if (paymentId !== DEPLOYMENT_ROW_ID) return refuse("row_id");
+    const halt = applyDeploymentRow(ledger.halt, row);
+    if (halt === "invalid") return refuse("deployment_row");
+    const found = event === DEPLOYMENT_HALTED_EVENT ? deploymentHaltOf(patch)?.paymentId : undefined;
+    if (found !== undefined && !ledger.orders.has(found)) return refuse("orphan_row");
+    return accept({ ...ledger, halt });
+  }
+  if (paymentId === DEPLOYMENT_ROW_ID) return refuse("row_id");
+  // 注文に結び付かない既存の行（受取先の登録・返金）。形と状態の検査は store の既存の検査（読めない行は起動しない）。
+  if (event === MARKED_RECIPIENT_EVENT) return paymentId === MARKED_RECIPIENT_ROW_ID ? accept(ledger) : refuse("row_id");
+  if (REFUND_EVENTS.has(event)) return accept(ledger);
+  if (!RULES.has(event) && !STATUS_EVENTS.includes(event) && event !== CREDENTIAL_EXPIRED_EVENT) return refuse("unknown_event");
+
+  if (event === "created") {
+    if (ledger.orders.has(paymentId)) return refuse("duplicate");
+    const handover = patch["handover"];
+    if (!isPlainObject(handover) || handover["evidence"] !== 1) return refuse("created_unmarked");
+    const created = context.created;
+    if (created === undefined) return refuse("created_unreadable");
+    // 受信の値の 2 つの所（`source` の欄と、買い手が署名する offer）が同じ。
+    if (created.offer.network !== created.network || created.offer.asset !== created.asset || created.offer.amount !== created.amount) return refuse("value_mismatch");
+    // 1 つの注文の digest は 1 つの注文だけ（走っている間の検査と、再生で同じ）。
+    if (ledger.orderDigests.has(created.orderDigest)) return refuse("order_digest_taken");
+    const order: MarkedOrder = Object.freeze({ created, rows: Object.freeze(["created"]), aliases: Object.freeze([]), identities: Object.freeze([]), view: Object.freeze([]), displaced: false, escalated: false, rejected: false });
+    return accept({ ...ledger, orders: withEntry(ledger.orders, paymentId, order), orderDigests: withEntry(ledger.orderDigests, created.orderDigest, paymentId) });
+  }
+
+  const order = ledger.orders.get(paymentId);
+  if (order === undefined) return refuse("orphan_row");
+  const rule = RULES.get(event);
+  if (rule !== undefined) {
+    if (rule.repeat === "once" && order.rows.includes(event)) return refuse("duplicate");
+    if (!rule.after.every((name) => order.rows.includes(name))) return refuse("missing_predecessor");
+    if (rule.absent.some((name) => order.rows.includes(name))) return refuse("forbidden_predecessor");
+  }
+  if (ISSUANCE_PATH_EVENTS.has(event) && context.status !== undefined && isTerminal(context.status)) return refuse("order_finished");
+
+  const facts = (next: MarkedOrder, status: InternalStatus | undefined): EvidenceOrderFacts => markedOrderFactsOf(next, ledger.halt, status, context.refundHeld(markedHoldIdentitiesOf(next)));
+  const step = (next: MarkedOrder, changes: Partial<MarkedLedger> = {}): MarkedStep =>
+    accept({ ...ledger, ...changes, orders: withEntry(ledger.orders, paymentId, Object.freeze({ ...next, rows: next.rows.includes(event) ? next.rows : Object.freeze([...next.rows, event]) })) });
+
+  switch (event) {
+    case SOURCE_CREDENTIAL_BOUND_EVENT: {
+      if (!onlyKeys(patch, BOUND_ROW_KEYS)) return refuse("fields");
+      const bound = boundAuthorizationOf(patch);
+      const { digest, payer } = patch;
+      // `payer` も束縛の欄と同じ正準の形（小文字の hex。設計 §2.4 の「アドレスは小文字の hex」）: 読み替えずに、そのまま既存の欄にも渡す。
+      if (bound === undefined || typeof digest !== "string" || !DIGEST_HEX.test(digest) || typeof payer !== "string" || !LOWER_ADDRESS.test(payer)) return refuse("fields");
+      // 数値の境界: 既存の欄（`boundCredential.validBefore`）は number で持つので、安全な整数に収まらない時刻は受けない（丸めない）。
+      if (decimalSecondsToSafeNumber(bound.validBefore) === undefined) return refuse("time_out_of_range");
+      const created = order.created;
+      // offer の受取先・額・資産・network（`created` で、`source` の欄と offer が同じことを確かめた。よって片方と照らせば両方と同じ）。
+      if (payer !== bound.from || bound.network !== created.network || bound.asset !== created.asset || bound.to !== created.payTo || bound.value !== created.amount) return refuse("value_mismatch");
+      if (settlementBlockersOf(facts(order, context.status), "admission").length > 0) return refuse("settlement_blocked");
+      return step({ ...order, bound });
+    }
+    case "source_pending":
+      if (!onlyKeys(patch, [])) return refuse("fields");
+      if (settlementBlockersOf(facts(order, context.status), "admission").length > 0) return refuse("settlement_blocked");
+      return step(order);
+    case "handover_budget_reserved": {
+      // 予算の予約（受信の合計と上流の元本の 2 つの足）。ここは足の数・形・額だけ。
+      // P-T8 で足す（今は受けている）: 区分（network・asset）の綴りが配備の区分と完全に同じこと、上限。それまで区分は任意の文字列を受ける。
+      const reservation = patch["reservation"];
+      const legs = onlyKeys(patch, ["reservation"]) && onlyKeys(reservation, ["legs"]) && Array.isArray(reservation["legs"]) ? (reservation["legs"] as unknown[]) : undefined;
+      if (legs === undefined || legs.length !== 2 || !legs.every((leg) => onlyKeys(leg, ["network", "asset", "amount"]) && typeof leg["network"] === "string" && typeof leg["asset"] === "string" && decimalUintOf(leg["amount"]) !== undefined)) return refuse("fields");
+      if ((legs[0] as Record<string, unknown>)["amount"] !== order.created.amount || (legs[1] as Record<string, unknown>)["amount"] !== order.created.upstreamAmount) return refuse("value_mismatch");
+      if (settlementBlockersOf(facts(order, context.status), "continuation").length > 0) return refuse("settlement_blocked");
+      return step(order);
+    }
+    case SOURCE_ACKNOWLEDGED_EVENT: {
+      const { ackTxRef, kind } = patch;
+      if (!onlyKeys(patch, ["ackTxRef", "kind"]) || typeof ackTxRef !== "string" || !TX_HASH.test(ackTxRef) || kind !== "success") return refuse("fields");
+      return step(identified({ ...order, ackTxRef }, [ackTxRef]));
+    }
+    case "source_settled":
+      // 直前の状態が `source_acknowledged`（鎖の表の「先に要る行」とは別に、状態そのものを確かめる）。
+      if (context.status !== "source_acknowledged") return refuse("status_conflict");
+      return settledStep(ledger, order, row, refuse, step, facts);
+    case "handover_issuance_reserved": {
+      const { orderDigest, inboundIdentity } = patch;
+      if (!onlyKeys(patch, ["orderDigest", "inboundIdentity"]) || typeof inboundIdentity !== "string") return refuse("fields");
+      // 鍵は束縛の行から計算した形（取引の hash を含まない）。注文は `created` の注文。
+      if (orderDigest !== order.created.orderDigest || order.bound === undefined || inboundIdentity !== issuanceReservationKeyOf(order.bound)) return refuse("value_mismatch");
+      if (issuanceBlockersOf(facts(order, context.status)).length > 0) return refuse("issuance_blocked");
+      if (ledger.consumed.has(inboundIdentity)) return refuse("reservation_consumed");
+      return step(order, { consumed: Object.freeze(new Set([...ledger.consumed, inboundIdentity])) });
+    }
+    case "handover_authorization":
+      // 文・`signingDigest`・`orderDigest`・`authKey`・署名者の照合は P-T4c（ここは鎖と述語）。
+      if (issuanceBlockersOf(facts(order, context.status)).length > 0) return refuse("issuance_blocked");
+      return step(order);
+    case "handover_issued":
+      // `signingDigest` の照合は P-T4c。保管の記録の形は store の既存の検査。
+      return step(order);
+    case CREDENTIAL_EXPIRED_EVENT:
+      if (!onlyKeys(patch, [])) return refuse("fields");
+      if (!order.rows.includes("handover_issued")) return refuse("missing_predecessor");
+      if (order.rows.includes(CREDENTIAL_EXPIRED_EVENT)) return refuse("duplicate");
+      return step(order);
+    case "source_failed":
+      // facilitator が成功を返した注文を、拒否で終わらせない（結果は `source_settled` か `unknown`）。
+      if (order.rows.includes(SOURCE_ACKNOWLEDGED_EVENT)) return refuse("status_conflict");
+      return step({ ...order, rejected: true });
+    case "paid_undelivered":
+      // 「受信は成立・未発行」は `source_settled` の注文の、予約の前だけ（予約の後は `unknown`。設計 §2.4 の再起動の表）。
+      if (context.status !== "source_settled" || order.rows.includes("handover_issuance_reserved")) return refuse("status_conflict");
+      return step(order);
+    case "unknown":
+      return step(order);
+    case SOURCE_DISPLACED_EVENT: {
+      const lost = markedInclusionOf(patch["lost"]);
+      if (!onlyKeys(patch, ["lost"]) || lost === undefined) return refuse("fields");
+      if (order.displaced || order.reconciled !== undefined) return refuse("displacement_state");
+      if (!sameInclusion(order.alias, lost)) return refuse("value_mismatch");
+      // 外れた取り込みの chain の見え方は捨て（載り直しの chain では、同じ高さで hash が違ってよい）、外れた位置の持ち主を放す。
+      // （外れた位置は、この注文の今の取り込み: 載った時に持ち主になり、外れるまで他の注文は持てない。）
+      return step({ ...order, displaced: true, view: Object.freeze([]) }, { inclusionOwners: withoutEntry(ledger.inclusionOwners, inclusionOwnerKeyOf(lost)) });
+    }
+    case SOURCE_REALIASED_EVENT: {
+      const inclusion = markedInclusionOf(patch["inclusion"]);
+      const previous = markedInclusionOf(patch["previous"]);
+      if (!onlyKeys(patch, ["inclusion", "previous"]) || inclusion === undefined || previous === undefined) return refuse("fields");
+      if (!order.displaced || order.reconciled !== undefined) return refuse("displacement_state");
+      // 前の取り込みは、外れた今の取り込み。新しい取り込みは、元と全く同じでもよい（receipt が一時的に消えて戻った場合。設計 §2.3・§2.4 は禁じない）。
+      if (!sameInclusion(order.alias, previous)) return refuse("value_mismatch");
+      return realias(ledger, paymentId, identified({ ...order, displaced: false, view: Object.freeze([blockRefOfInclusion(inclusion)]) }, [inclusion.txRef]), inclusion, refuse, step);
+    }
+    case HANDOVER_CLOSED_EVENT: {
+      const reason = patch["reason"];
+      if (!onlyKeys(patch, ["reason"]) || (reason !== "expired_unsettled" && reason !== "reconciled_without_settlement")) return refuse("fields");
+      // 閉じるのは、まだ終わっていない注文だけ（設計 §2.4 の見届け: 注文が終わった状態になれば、終わらせる仕事は終わり）。閉じた注文は終わった状態になる
+      // （store が状態を `closed` にする。再起動の照合は 2 つ目の終わりの行を書かない）。
+      if (context.status !== undefined && isTerminal(context.status)) return refuse("status_conflict");
+      // 期限で閉じるのは決済の無い注文、決着で閉じるのは発行しない決着の出た注文。
+      if (reason === "expired_unsettled" ? order.rows.includes("source_settled") : order.reconciled === undefined || order.reconciled === "finalized") return refuse("status_conflict");
+      return step({ ...order, closed: reason });
+    }
+    case SOURCE_RECONCILED_EVENT:
+      return reconciledStep(ledger, paymentId, order, patch, refuse, step);
+    case SOURCE_RECONCILE_ESCALATED_EVENT: {
+      const reason = patch["reason"];
+      if (!onlyKeys(patch, ["reason"]) || typeof reason !== "string" || !ESCALATION_REASON.test(reason)) return refuse("fields");
+      return step({ ...order, escalated: true });
+    }
+    default:
+      return refuse("unknown_event");
+  }
+}
+
+type Refuse = (violation: MarkedViolation) => MarkedStep;
+type Step = (next: MarkedOrder, changes?: Partial<MarkedLedger>) => MarkedStep;
+
+/** `source_settled`（`rv: 3`）: 証拠の形と中の値、束縛との照合、書こうとする行を合わせた述語。 */
+function settledStep(
+  ledger: MarkedLedger,
+  order: MarkedOrder,
+  row: MarkedRow,
+  refuse: Refuse,
+  step: Step,
+  facts: (next: MarkedOrder, status: InternalStatus | undefined) => EvidenceOrderFacts,
+): MarkedStep {
+  const { patch } = row;
+  if (!onlyKeys(patch, ["txRef", "eventId", "rv", "payer", "evidence"])) return refuse("fields");
+  if (patch["rv"] !== EVIDENCE_RECORD_VERSION) return refuse("version");
+  const { txRef, eventId, payer, evidence } = patch;
+  if (typeof txRef !== "string" || !TX_HASH.test(txRef) || typeof eventId !== "string" || typeof payer !== "string" || !LOWER_ADDRESS.test(payer)) return refuse("fields");
+  if (!onlyKeys(evidence, ["inclusion", "observedHead", "confirmations", "observed"])) return refuse("fields");
+  const position = blockPositionOf(evidence["inclusion"]);
+  const head = blockRefOf(evidence["observedHead"]);
+  const confirmations = decimalUintOf(evidence["confirmations"]);
+  const observed = evidence["observed"];
+  if (position === undefined || head === undefined || confirmations === undefined || !Array.isArray(observed) || observed.length > MAX_OBSERVED_ALIASES || !observed.every((hash) => typeof hash === "string" && TX_HASH.test(hash))) return refuse("fields");
+  const bound = order.bound;
+  if (bound === undefined || payer !== bound.from || eventId !== bound.nonce) return refuse("value_mismatch");
+  // 証拠の中の値が互いに合う: 深さは 1 以上で、取り込みから頭までの数を超えない（よって頭は取り込みより前でない）。観測した別の hash は重複せず取り込みの hash を含まない。
+  const depth = BigInt(head.number) - BigInt(position.blockNumber) + 1n;
+  if (confirmations < 1n || confirmations > depth || new Set(observed).size !== observed.length || observed.includes(txRef)) return refuse("evidence_inconsistent");
+  // block の組（取り込みと観測した頭）が、1 つの chain の見え方として両立する（同じ高さなら同じ hash、違う高さなら違う hash）。
+  const refs = [blockRefOfInclusion(position), head];
+  if (!viewConsistent(order.view, refs)) return refuse("evidence_inconsistent");
+  // facilitator の成功の応答の hash が、取り込みか、観測した別の hash（載り直しの前の hash）であること。
+  if (txRef !== order.ackTxRef && !observed.includes(order.ackTxRef)) return refuse("value_mismatch");
+  const inclusion: MarkedInclusion = Object.freeze({ txRef, ...position });
+  // 取り込みと観測した別の hash は、この注文の取引の hash として残す（以後の全ての時点の返金の保留の検索に入る）。
+  const next: MarkedOrder = identified({ ...order, rows: Object.freeze([...order.rows, "source_settled"]), view: Object.freeze(refs) }, [txRef, ...(observed as string[])]);
+  // 書こうとする行を合わせて述語を評価する（行が書けたものとして、今の状態も `source_settled`。返金の保留は、この行の hash も含めて探す）。
+  if (issuanceBlockersOf(facts(next, "source_settled")).length > 0) return refuse("issuance_blocked");
+  return realias(ledger, row.paymentId, next, inclusion, refuse, step);
+}
+
+/** 決着（4 つの結果）。`finalized`・`paid_finalized` は取り込みを持つ。 */
+function reconciledStep(ledger: MarkedLedger, paymentId: string, order: MarkedOrder, patch: Readonly<Record<string, unknown>>, refuse: Refuse, step: Step): MarkedStep {
+  const outcome = patch["outcome"];
+  if (typeof outcome !== "string" || !(RECONCILE_OUTCOMES as readonly string[]).includes(outcome)) return refuse("fields");
+  const withInclusion = outcome === "finalized" || outcome === "paid_finalized";
+  if (!onlyKeys(patch, withInclusion ? ["outcome", "inclusion", "finalizedAnchor"] : ["outcome", "finalizedAnchor"])) return refuse("fields");
+  const anchor = blockRefOf(patch["finalizedAnchor"]);
+  const inclusion = withInclusion ? markedInclusionOf(patch["inclusion"]) : undefined;
+  if (anchor === undefined || (withInclusion && inclusion === undefined)) return refuse("fields");
+  if (inclusion !== undefined && BigInt(anchor.number) < BigInt(inclusion.blockNumber)) return refuse("evidence_inconsistent");
+  // block の組（確定の anchor・取り込み）が、互いに、また今の見え方の組と両立する。
+  const refs = inclusion === undefined ? [anchor] : [blockRefOfInclusion(inclusion), anchor];
+  if (!viewConsistent(order.view, refs)) return refuse("evidence_inconsistent");
+  const settled = order.rows.includes("source_settled");
+  // `finalized` は、外れていない今の取り込みの確定だけ（今の取り込みは `source_settled` で初めて決まるので、`source_settled` の無い注文も断る）。
+  // `paid_finalized` は `source_settled` の無い注文だけ。
+  if (outcome === "finalized" && (order.displaced || !sameInclusion(order.alias, inclusion!))) return refuse("reconcile_condition");
+  if (outcome === "paid_finalized" && settled) return refuse("reconcile_condition");
+  // 取り込みの持ち主: `finalized` の取り込みは今の別名（この注文のもの）。`paid_finalized` は `realias` が確かめる。
+  // 決着の後に block の組を持つ行は来ない（決着は 1 度、決着の後の外れ・載り直し・決済は拒む）ので、見え方には足さない。
+  const next: MarkedOrder = identified({ ...order, reconciled: outcome as ReconcileOutcome }, inclusion === undefined ? [] : [inclusion.txRef]);
+  // 運用者が示した取引（`paid_finalized`）も、別名の索引を同じ行の中で一度に更新する。
+  return outcome === "paid_finalized" ? realias(ledger, paymentId, next, inclusion!, refuse, step) : step(next);
+}
+
+/** 取り込みの位置（block の中の log の位置）が、今、別の注文のもの。 */
+function ownedByOther(ledger: MarkedLedger, paymentId: string, inclusion: MarkedInclusion): boolean {
+  const owner = ledger.inclusionOwners.get(inclusionOwnerKeyOf(inclusion));
+  return owner !== undefined && owner !== paymentId;
+}
+
+/**
+ * 別名の一括の更新: 今の取り込み・注文の別名・全体の索引（取引の hash の索引と、取り込みの位置の持ち主）を、1 つの行の中で一度に変える。
+ * 取り込みの位置が別の注文のものなら、何も変えずに拒む。
+ */
+function realias(ledger: MarkedLedger, paymentId: string, order: MarkedOrder, inclusion: MarkedInclusion, refuse: Refuse, step: Step): MarkedStep {
+  if (ownedByOther(ledger, paymentId, inclusion)) return refuse("alias_collision");
+  const known = order.aliases.includes(inclusion.txRef);
+  const aliases = known ? order.aliases : Object.freeze([...order.aliases, inclusion.txRef]);
+  const owners = ledger.aliasIndex.get(inclusion.txRef) ?? [];
+  const aliasIndex = owners.includes(paymentId) ? ledger.aliasIndex : withEntry(ledger.aliasIndex, inclusion.txRef, Object.freeze([...owners, paymentId]));
+  const key = inclusionOwnerKeyOf(inclusion);
+  const inclusionOwners = ledger.inclusionOwners.get(key) === paymentId ? ledger.inclusionOwners : withEntry(ledger.inclusionOwners, key, paymentId);
+  return step({ ...order, alias: inclusion, aliases }, { aliasIndex, inclusionOwners });
+}
+
+function withEntry<V>(map: ReadonlyMap<string, V>, key: string, value: V): ReadonlyMap<string, V> {
+  const next = new Map(map);
+  next.set(key, value);
+  return next;
+}
+
+function withoutEntry<V>(map: ReadonlyMap<string, V>, key: string): ReadonlyMap<string, V> {
+  const next = new Map(map);
+  next.delete(key);
+  return next;
+}
+
+/** 発行の続きの列: `source_settled` の今の状態で、まだ発行していない注文（止める理由つき。空なら進めてよい）。 */
+export interface MarkedIssuanceWork {
+  readonly paymentId: string;
+  readonly blockers: readonly IssuanceBlocker[];
+}
+
+/**
+ * 発行の続きの列を、記録と注文の状態から作る（見届けの列とは別に作る）。今の状態が `source_settled` の注文だけ（閉じた注文は状態が `closed` で、
+ * 入らない）。返金の保留は、この注文の今と前の別名・受け付けの hash で探す（`markedHoldIdentitiesOf`）。
+ */
+export function markedIssuanceQueueOf(
+  ledger: MarkedLedger,
+  statusOf: (paymentId: string) => InternalStatus | undefined,
+  refundHeld: (paymentId: string, txRefs: readonly string[]) => boolean,
+): readonly MarkedIssuanceWork[] {
+  const work: MarkedIssuanceWork[] = [];
+  for (const [paymentId, order] of ledger.orders) {
+    const status = statusOf(paymentId);
+    if (status !== "source_settled" || order.rows.includes("handover_issued")) continue;
+    work.push(Object.freeze({ paymentId, blockers: issuanceBlockersOf(markedOrderFactsOf(order, ledger.halt, status, refundHeld(paymentId, markedHoldIdentitiesOf(order)))) }));
+  }
+  return Object.freeze(work);
+}
+
+/**
+ * 見届けの列（設計 §2.4）。2 つの仕事は互いに独立: `settlement` = 束縛があり、決着の行が無い注文（支払いの決着。閉じた注文も残る: 設計 §2.4 の (B)
+ * 「発行しない見届け」。束縛した authorization は `validBefore` まで生きている）。`closing` = 束縛があり、閉じる行も予約も無く、状態が終端でない注文
+ * （途中で止まった注文を終わらせる。決着が先に出ていても残る。閉じた注文は入らない）。
+ */
+export interface MarkedWitnessQueue {
+  readonly settlement: readonly string[];
+  readonly closing: readonly string[];
+}
+
+export function markedWitnessQueueOf(ledger: MarkedLedger, statusOf: (paymentId: string) => InternalStatus | undefined): MarkedWitnessQueue {
+  const settlement: string[] = [];
+  const closing: string[] = [];
+  for (const [paymentId, order] of ledger.orders) {
+    if (!order.rows.includes(SOURCE_CREDENTIAL_BOUND_EVENT)) continue;
+    if (order.reconciled === undefined) settlement.push(paymentId);
+    const status = statusOf(paymentId);
+    // 閉じた注文は状態が `closed`（終端）なので、ここで外れる。
+    if (!order.rows.includes("handover_issuance_reserved") && !(status !== undefined && isTerminal(status))) closing.push(paymentId);
+  }
+  return Object.freeze({ settlement: Object.freeze(settlement), closing: Object.freeze(closing) });
 }

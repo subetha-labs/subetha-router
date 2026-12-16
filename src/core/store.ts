@@ -26,7 +26,32 @@ import {
   type InternalStatus,
   type ProxyReservation,
 } from "./intent.js";
-import type { Journal, JournalRecord } from "./journal.js";
+import { isMainnetJournal, openMainnetJournal, type Journal, type JournalRecord, type MainnetJournal, type OpenMainnetJournalOptions } from "./journal.js";
+import {
+  decimalSecondsToSafeNumber,
+  emptyMarkedLedger,
+  HANDOVER_CLOSED_EVENT,
+  issuanceBlockersOf,
+  markedHoldIdentitiesOf,
+  markedIssuanceQueueOf,
+  markedOrderFactsOf,
+  snapshotMarkedLedger,
+  markedWitnessQueueOf,
+  reduceMarkedRow,
+  settlementBlockersOf,
+  SOURCE_ACKNOWLEDGED_EVENT,
+  type EvidenceOrderFacts,
+  type IssuanceBlocker,
+  type MarkedCreatedFacts,
+  type MarkedIssuanceWork,
+  type MarkedLedger,
+  type MarkedRow,
+  type MarkedRowContext,
+  type MarkedViolation,
+  type MarkedWitnessQueue,
+  type SettlementBlocker,
+  type SettlementStage,
+} from "./mainnet-records.js";
 import { claimPaymentIdOf, inboundKeyOf, isRefundRecordVersion, settledInboundKeyOf, settledPayerOf } from "./inbound-key.js";
 import {
   applyRefundRow,
@@ -1238,8 +1263,97 @@ const PRIVATE_INTERRUPTED_REASONS: Partial<Record<InternalStatus, string>> = {
   private_recorded: "interrupted_after_release",
 };
 
+/**
+ * 印のある journal の行を、記録の全体の reducer（`reduceMarkedRow`）が受けない（`docs/mainnet-public-i1-design.md` §2.4、タスク P-T4b）。
+ * 走っている間は 1 バイトも書かずに断り、再生では起動しない（行を飛ばさない）。文に値は出さない（理由と行の名前だけ）。
+ */
+export class MarkedRowRefusedError extends Error {
+  readonly code = "marked_row_refused";
+  readonly violation: MarkedViolation;
+  readonly event: string;
+  /** 拒んだ行の連番（再生では journal の行、追記では書こうとした行。行の中身は持たない）。 */
+  readonly seq: number;
+
+  constructor(violation: MarkedViolation, event: string, seq: number) {
+    super(`marked journal row refused (${violation}) at seq ${String(seq)}: ${/^[a-z_@]{1,64}$/.test(event) ? event : "unlisted event"}`);
+    this.name = "MarkedRowRefusedError";
+    this.violation = violation;
+    this.event = event;
+    this.seq = seq;
+  }
+}
+
+/**
+ * 印のある journal の行を、store の既存の reducer に渡す形に直す（印のある journal だけ。testnet の行は通らない）:
+ * - `created`: 印（`handover.evidence`）は記録の reducer が確かめた。この口の欄の既存の読み取りには渡さない。
+ * - `source_credential_bound`: 秒の時刻は 10 進の文字列。既存の欄（`boundCredential.validBefore`）は number なので、安全な整数に収まることを確かめて変換する
+ *   （収まらない行は記録の reducer が先に `time_out_of_range` で拒む。ここは数値の境界の検査つきの変換で、収まらなければ不変条件の破れとして投げる: 丸めない）。
+ */
+export function markedIntentPatchOf(event: string, patch: Patch): Patch {
+  if (event === "created" && isPlainRecord(patch["handover"])) {
+    const { evidence: _mark, ...handover } = patch["handover"];
+    return { ...patch, handover };
+  }
+  if (event === "source_credential_bound") {
+    const validBefore = decimalSecondsToSafeNumber(patch["validBefore"]);
+    if (validBefore === undefined) throw new Error("marked journal: validBefore is not a decimal string within the safe integer range");
+    return { ...patch, validBefore };
+  }
+  return patch;
+}
+
+/** store の、行から作る状態の写し（印のある journal の追記の遷移が作り、行を書けた後に公開する）。 */
+interface StoreRowState {
+  readonly marked: MarkedLedger | undefined;
+  readonly maps: readonly Map<string, unknown>[];
+  readonly sets: readonly Set<string>[];
+  readonly inboundIndex: Map<string, Set<string>>;
+  readonly claimTimes: readonly number[];
+}
+
+/**
+ * 印のある journal を、行の中身の検査つきで開く（本番の道。`openMainnetJournal` に、記録の全体の遷移の再生を `beforeRecovery` として渡す）。
+ * 控えを進める回復の書き込みの前に、全ての行を store の 1 行の遷移に通し、受けられない行があれば 1 バイトも書かずに拒む。
+ * `IntentStore.load` は、この関数で開いた印のある journal だけを受ける。
+ */
+export async function openCheckedMainnetJournal(options: Omit<OpenMainnetJournalOptions, "beforeRecovery">): Promise<MainnetJournal> {
+  const journal = await openMainnetJournal({ ...options, beforeRecovery: (records) => void IntentStore.replayMarked(records) });
+  CHECKED_JOURNALS.add(journal);
+  return journal;
+}
+
+/**
+ * store の遷移で行を確かめて開いた journal（この module の中だけが足せる。呼ぶ側が渡す callback では足せない: 何もしない callback を渡して
+ * `openMainnetJournal` で開いた journal は、ここに入らない）。`IntentStore.load` は、ここに入った印のある journal だけを受ける。
+ */
+const CHECKED_JOURNALS = new WeakSet<MainnetJournal>();
+
+/** 印のある `created` の行から、記録の reducer が照らす注文の値を読む（この口の注文として読めなければ `undefined`）。 */
+function markedCreatedFactsOf(paymentId: string, patch: Patch): MarkedCreatedFacts | undefined {
+  const intent = intentFromCreated(paymentId, "", markedIntentPatchOf("created", patch));
+  const handover = intent.handover;
+  const offer = intent.source.offer as { payTo?: unknown; network?: unknown; asset?: unknown; amount?: unknown } | undefined;
+  const payTo = offer?.payTo;
+  if (handover === undefined || intent.handoverInvalid === true || typeof payTo !== "string") return undefined;
+  if (typeof offer?.network !== "string" || typeof offer.asset !== "string" || typeof offer.amount !== "string") return undefined;
+  return Object.freeze({
+    orderDigest: handover.orderDigest,
+    network: intent.source.network,
+    asset: intent.source.asset.toLowerCase(),
+    amount: intent.source.amount,
+    offer: Object.freeze({ network: offer.network, asset: offer.asset.toLowerCase(), amount: offer.amount }),
+    payTo: payTo.toLowerCase(),
+    upstreamAmount: handover.pricing.upstreamAmount,
+  });
+}
+
 export class IntentStore {
   readonly #journal: Journal;
+  /**
+   * 印のある journal の記録（`reduceMarkedRow` が返した値だけ。testnet の journal では `undefined`）。全ての行（再生・追記・再起動の照合）が
+   * 1 行の遷移（`#applyRow`）を通り、この値は reducer の結果でだけ変わる。
+   */
+  #marked: MarkedLedger | undefined;
   readonly #intents = new Map<string, Intent>();
   readonly #quoteToPayment = new Map<string, string>();
   readonly #requestToQuote = new Map<string, string>();
@@ -1290,8 +1404,9 @@ export class IntentStore {
   /** 追記の直列化（同一性検査 → append → 反映を不可分にする）。 */
   #queue: Promise<void> = Promise.resolve();
 
-  private constructor(journal: Journal) {
+  private constructor(journal: Journal, marked = false) {
     this.#journal = journal;
+    this.#marked = marked ? emptyMarkedLedger() : undefined;
     const backing = this.#settledSourceTxRefs;
     const view: ReadonlySet<string> = Object.freeze({
       has: (value: string): boolean => backing.has(value),
@@ -1326,13 +1441,189 @@ export class IntentStore {
     return store;
   }
 
+  /**
+   * 印のある journal の行の列を、記録の全体の reducer を通して読むだけの写し（1 バイトも書かない。追記は全て失敗する）。受けられない行があれば
+   * `MarkedRowRefusedError` を投げる。起動（`load`）の再生と同じ道（`#applyRow`）で、journal を開く時の回復の書き込みの前の検査
+   * （`openMainnetJournal` の `beforeRecovery`）と試験が使う。
+   */
+  static replayMarked(records: readonly JournalRecord[]): IntentStore {
+    const frozen = [...records];
+    const readOnly = {
+      get records(): readonly JournalRecord[] {
+        return frozen;
+      },
+      append: () => Promise.reject(new Error("read-only replay: nothing is written")),
+    };
+    const store = new IntentStore(readOnly as unknown as Journal, true);
+    for (const record of frozen) store.#applyRow(record);
+    return store;
+  }
+
   static async load(journal: Journal): Promise<IntentStore> {
-    const store = new IntentStore(journal);
+    // 印のある journal は、行の中身を確かめて開いたものだけ（`openCheckedMainnetJournal`。確かめずに開くと、受けられない行の上で控えを進めうる）。
+    if (isMainnetJournal(journal) && !CHECKED_JOURNALS.has(journal)) throw new Error("a marked journal must be opened with the row check (openCheckedMainnetJournal)");
+    const store = new IntentStore(journal, isMainnetJournal(journal));
+    // 印のある journal: 全ての行を 1 行の遷移に通してから（受けられない行があれば、ここで投げて 1 行も書かない）、再起動の照合の行を書く。
     for (const record of journal.records) {
-      store.#applyRecord(record.paymentId, record.event, record.patch, record.at);
+      store.#applyRow(record);
     }
     await store.#resolveInterrupted();
     return store;
+  }
+
+  /**
+   * 1 行の遷移（再生・追記・再起動の照合の唯一の入口）。testnet の journal は今までどおり `#applyRecord` だけ。
+   * 印のある journal: 記録の reducer（`reduceMarkedRow`: 鎖・欄・述語・停止・消費・別名・注文の digest）と、store の既存の行の検査・索引の更新
+   * （`#applyRecord`: 返金・受取先・署名の記録・保管の記録の形など）と、印のある journal だけの状態（`source_acknowledged`・`closed`）を、1 つの遷移として
+   * 当てはめる。どこかで投げたら、その行は受けない（再生は起動しない。追記は `#stagedTransition` が元の状態に戻して、1 バイトも書かない）。
+   */
+  #applyRow(record: JournalRecord): void {
+    if (this.#marked === undefined) {
+      this.#applyRecord(record.paymentId, record.event, record.patch, record.at);
+      return;
+    }
+    const step = reduceMarkedRow(this.#marked, record, this.#markedContextOf(record));
+    if (!step.ok) throw new MarkedRowRefusedError(step.violation, record.event, record.seq);
+    this.#applyRecord(record.paymentId, record.event, markedIntentPatchOf(record.event, record.patch), record.at);
+    if (record.event === SOURCE_ACKNOWLEDGED_EVENT || record.event === HANDOVER_CLOSED_EVENT) {
+      // 印のある journal だけの状態: 受け付けた・確かめる前（`source_acknowledged`）、閉じて終わった注文（`closed`。終端）。鎖の検査は上の reducer が済ませた。
+      const intent = this.#intents.get(record.paymentId)!;
+      this.#intents.set(record.paymentId, { ...intent, status: record.event === HANDOVER_CLOSED_EVENT ? "closed" : "source_acknowledged", updatedAt: record.at });
+    }
+    this.#marked = step.ledger;
+  }
+
+  /**
+   * 追記の前に、書くのと同じ（正準の）行で遷移を作る: 今の状態を写してから `#applyRow` を当て、できた状態を写し、元の状態に戻す（この間に await は無い:
+   * 読む側は、作りかけの状態を見ない）。返すのは、行を書けた後に公開する、遷移の後の状態。受けられなければ投げる（状態は元のまま）。
+   */
+  #stagedTransition(record: JournalRecord): StoreRowState {
+    const before = this.#captureRowState();
+    try {
+      this.#applyRow(record);
+      return this.#captureRowState();
+    } finally {
+      this.#installRowState(before);
+    }
+  }
+
+  /** 行から作る状態の全て（集合は写し。中の値は凍結済みか、置き換えでだけ変わる）。 */
+  #captureRowState(): StoreRowState {
+    return {
+      marked: this.#marked,
+      maps: this.#rowMaps().map((map) => new Map(map)),
+      sets: this.#rowSets().map((set) => new Set(set)),
+      inboundIndex: new Map([...this.#inboundIndex].map(([key, members]) => [key, new Set(members)])),
+      claimTimes: [...this.#claimTimes],
+    };
+  }
+
+  #installRowState(state: StoreRowState): void {
+    this.#marked = state.marked;
+    this.#rowMaps().forEach((live, index) => {
+      live.clear();
+      for (const [key, value] of state.maps[index]!) live.set(key, value);
+    });
+    this.#rowSets().forEach((live, index) => {
+      live.clear();
+      for (const value of state.sets[index]!) live.add(value);
+    });
+    this.#inboundIndex.clear();
+    for (const [key, members] of state.inboundIndex) this.#inboundIndex.set(key, new Set(members));
+    this.#claimTimes.length = 0;
+    this.#claimTimes.push(...state.claimTimes);
+  }
+
+  /** 行から作る Map（`#inboundIndex` は中に Set を持つので別に扱う）。欄を足したら、ここにも足す。 */
+  #rowMaps(): Map<string, unknown>[] {
+    return [
+      this.#intents,
+      this.#quoteToPayment,
+      this.#requestToQuote,
+      this.#handoverCreatedAt,
+      this.#handoverOrders,
+      this.#handoverRecipients,
+      this.#settledAt,
+      this.#sourcePendingAt,
+      this.#refunds,
+      this.#claims,
+      this.#facts,
+    ] as Map<string, unknown>[];
+  }
+
+  /** 行から作る Set。欄を足したら、ここにも足す。 */
+  #rowSets(): Set<string>[] {
+    return [
+      this.#messageHashes,
+      this.#settledSourceTxRefs,
+      this.#issuedIntents,
+      this.#consumedInbound,
+      this.#issuedOrders,
+      this.#handoverReserved,
+      this.#handoverTempoAuthorized,
+      this.#handoverSettled,
+      this.#refundHolds,
+      this.#unindexedSettled,
+    ];
+  }
+
+  /**
+   * 返金の保留を、取引の hash の組で探す（印のある journal の述語の入力）: 渡した hash（この注文の今と前の別名・受け付けの hash・行が持つ新しい hash）の
+   * どれかの支払いの鍵に保留があるか。印のある journal の注文では、`#heldPayment`（`refundHeldPayment`・予約・署名の前の記録・送信の開始）も
+   * この関数で答える（購入の鍵は決済の hash から作るので、この組に含まれる。決済の hash は形を確かめているので、鍵を作れない購入は無い）。
+   * authorization の全体での保留は P-T5d。
+   */
+  #markedRefundHeld(paymentId: string, txRefs: readonly string[]): boolean {
+    const network = this.#intents.get(paymentId)?.source.network;
+    return txRefs.some((txRef) => {
+      const key = settledInboundKeyOf(network, txRef);
+      return key !== undefined && this.#refundHolds.has(key);
+    });
+  }
+
+  /** 記録の reducer に渡す、行の前の store の側の事実。 */
+  #markedContextOf(row: MarkedRow): MarkedRowContext {
+    return {
+      status: this.#intents.get(row.paymentId)?.status,
+      refundHeld: (txRefs) => this.#markedRefundHeld(row.paymentId, txRefs),
+      ...(row.event === "created" ? { created: markedCreatedFactsOf(row.paymentId, row.patch) } : {}),
+    };
+  }
+
+  /** 印のある journal の記録の写し（testnet の journal では `undefined`）。裏の集合は渡さない。 */
+  get markedLedger(): MarkedLedger | undefined {
+    return this.#marked === undefined ? undefined : snapshotMarkedLedger(this.#marked);
+  }
+
+  /** 1 つの注文の、述語の入力（行だけから。返金の保留は今と前の別名・受け付けの hash で探す）。 */
+  #markedFactsOf(paymentId: string): EvidenceOrderFacts | undefined {
+    const order = this.#marked?.orders.get(paymentId);
+    if (this.#marked === undefined || order === undefined) return undefined;
+    return markedOrderFactsOf(order, this.#marked.halt, this.#intents.get(paymentId)?.status, this.#markedRefundHeld(paymentId, markedHoldIdentitiesOf(order)));
+  }
+
+  /** 発行を止める理由（行だけから。空なら発行してよい）。印のある journal の注文でなければ `undefined`。 */
+  issuanceBlockersFor(paymentId: string): readonly IssuanceBlocker[] | undefined {
+    const facts = this.#markedFactsOf(paymentId);
+    return facts === undefined ? undefined : issuanceBlockersOf(facts);
+  }
+
+  /** 決済を止める理由（行だけから）。印のある journal の注文でなければ `undefined`。 */
+  settlementBlockersFor(paymentId: string, stage: SettlementStage): readonly SettlementBlocker[] | undefined {
+    const facts = this.#markedFactsOf(paymentId);
+    return facts === undefined ? undefined : settlementBlockersOf(facts, stage);
+  }
+
+  /** 発行の続きの列（印のある journal だけ）。 */
+  markedIssuanceQueue(): readonly MarkedIssuanceWork[] | undefined {
+    const marked = this.#marked;
+    if (marked === undefined) return undefined;
+    return markedIssuanceQueueOf(marked, (id) => this.#intents.get(id)?.status, (id, txRefs) => this.#markedRefundHeld(id, txRefs));
+  }
+
+  /** 見届けの列（印のある journal だけ。発行の続きの列とは別に作る）。 */
+  markedWitnessQueue(): MarkedWitnessQueue | undefined {
+    return this.#marked === undefined ? undefined : markedWitnessQueueOf(this.#marked, (id) => this.#intents.get(id)?.status);
   }
 
   /**
@@ -1918,6 +2209,18 @@ export class IntentStore {
     }
     // 返金の保留（`docs/refund-design.md` §6.3）: 送信の開始の行は、保留に入った受信の支払いの購入には書かない（`deliver` の検査の後に予定が書かれた場合のため）。
     if (event === "destination_pending" && this.#heldPayment(paymentId)) throw new RefundHoldError();
+    if (this.#marked !== undefined) {
+      // 印のある journal: 行の正準の写し（journal が書くバイト列そのもの）を 1 度だけ作り、その行で store の 1 行の遷移を作る。受けなければ
+      // 1 バイトも書かない。受ければ、その写しのバイト列だけを書き（呼ぶ側の object は 2 度と直列化しない）、書けた後に遷移の後の状態を公開する。
+      // 書いた後に失敗しうる検査は残らない（遷移が、記録の reducer と store の既存の検査の全てを含む）。
+      const journal = this.#journal;
+      if (!isMainnetJournal(journal)) throw new Error("marked store over an unmarked journal");
+      const prepared = journal.prepareRow({ paymentId, event, patch });
+      const next = this.#stagedTransition(prepared.record);
+      await journal.appendPrepared(prepared);
+      this.#installRowState(next);
+      return;
+    }
     await this.#journal.append({ paymentId, event, patch });
 
     // journal が凍結して保持している行を読み戻して適用する。
@@ -1925,7 +2228,7 @@ export class IntentStore {
     if (written === undefined || written.paymentId !== paymentId || written.event !== event) {
       throw new Error("journal record mismatch after append");
     }
-    this.#applyRecord(written.paymentId, written.event, written.patch, written.at);
+    this.#applyRow(written);
   }
 
   /**
@@ -2002,6 +2305,9 @@ export class IntentStore {
 
   /** その購入の受信の支払いが返金の保留に入っているか（同じ queue の中で読む）。 */
   #heldPayment(paymentId: string): boolean {
+    // 印のある journal の注文: 答えは 1 つ（記録の reducer の述語・発行の列と同じ）。この注文に結び付いた全ての取引の hash（`markedHoldIdentitiesOf`）で探す。
+    const order = this.#marked?.orders.get(paymentId);
+    if (order !== undefined) return this.#markedRefundHeld(paymentId, markedHoldIdentitiesOf(order));
     const inboundKey = this.#facts.get(paymentId)?.inboundKey;
     if (inboundKey !== undefined) return this.refundHeld(inboundKey);
     // settle 済みなのに鍵を作れなかった購入（取引の参照が形どおりでない）: どの支払いか言えないので、

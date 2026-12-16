@@ -68,9 +68,9 @@ import { Budget } from "./core/budget.js";
 import { createHandoverCore } from "./core/handover.js";
 import type { HandoverCore, HandoverHooksForTest, HandoverInbound } from "./core/handover-types.js";
 import { createHandoverVault, type HandoverVault } from "./core/handover-vault.js";
-import { managedStorageCollisionOf, openJournal, openMainnetJournal, type Journal } from "./core/journal.js";
+import { managedStorageCollisionOf, openJournal, type Journal } from "./core/journal.js";
 import { HANDOVER_LEDGER_DIR, QuoteLedger } from "./core/quote-ledger.js";
-import { handoverBindingOf, IntentStore, type HandoverRecipient } from "./core/store.js";
+import { handoverBindingOf, IntentStore, openCheckedMainnetJournal, type HandoverRecipient } from "./core/store.js";
 import { createHandoverX402Rail } from "./adapters/outbound/x402-issue.js";
 import { createRouterCore, type RouterCore, type RouterCoreOptions } from "./core/orchestrator.js";
 import { startHttpServer } from "./http/app.js";
@@ -2385,7 +2385,7 @@ export async function openMainnetRouter(
 ): Promise<MainnetRouter> {
   const composed = composeMainnet(config, constants, capabilities, env);
   // journal は作らない（ディレクトリも作らない）: 印のある journal と控えは初期化の道具（`tools/journal-init.ts`）だけが作る。
-  // 開くのは `openMainnetJournal` だけ（見出しの検査・再生・控えの照合。設計 §2.4）。値は検査済みの構成から写す。
+  // 開くのは `openCheckedMainnetJournal` だけ（見出しの検査・再生・行の中身の検査・控えの照合。設計 §2.4）。値は検査済みの構成から写す。
   const journalPath = config.journalPath;
   const checkpointPath = config.checkpointPath;
   const journalIdentity = mainnetJournalIdentityOf(config);
@@ -2397,7 +2397,8 @@ export async function openMainnetRouter(
   let handoverCore: HandoverCore | undefined;
   const core = await createRouterCore({
     journalPath,
-    openJournal: () => openMainnetJournal({ journalPath, checkpointPath, expect: journalIdentity, managedStorage }),
+    // 行の中身（store の 1 行の遷移）は、控えを進める回復の書き込みの前に検査する（検査つきの開き方だけ。store は検査なしで開いた journal を受けない）。
+    openJournal: () => openCheckedMainnetJournal({ journalPath, checkpointPath, expect: journalIdentity, managedStorage }),
     config: composed.coreConfig,
     inbound: composed.inbound,
     outbound: composed.outbound,

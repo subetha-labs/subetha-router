@@ -48,6 +48,11 @@ export interface JournalRecord {
   readonly patch: Readonly<Record<string, unknown>>;
 }
 
+/** `prepareRow` が作った、書く前の行の写し（書くバイト列から作り直した凍結済みの記録）。書けるのは、作った journal の `appendPrepared` だけ。 */
+export interface PreparedRow {
+  readonly record: JournalRecord;
+}
+
 /** 追記要求。`seq` と `at` は journal 側が確定する。 */
 export interface JournalAppend {
   readonly paymentId: string;
@@ -368,21 +373,53 @@ class FileJournal implements Journal {
     return appended;
   }
 
-  async #appendLocked(entry: JournalAppend): Promise<void> {
+  /**
+   * 行の写しを作る（書かない）。印のある journal: 返す記録は、書くバイト列そのものから作り直した凍結済みの値で、`appendPrepared` はこの写しの
+   * バイト列だけを書く（呼ぶ側の object を 2 度直列化しない。書く前の検査と、書くバイト列が同じ行になる）。連番は今の行数の次。
+   */
+  prepareRow(entry: JournalAppend): PreparedRow {
+    const { line, record } = this.#prepare(entry, this.#records.length + 1);
+    const prepared: PreparedRow = Object.freeze({ record });
+    this.#prepared.set(prepared, line);
+    return prepared;
+  }
+
+  /** `prepareRow` が作った写しを書く。間に別の行が書かれていた（連番が合わない）・この journal の写しでなければ、1 バイトも書かずに拒む。 */
+  appendPrepared(prepared: PreparedRow): Promise<void> {
+    const appended = this.#queue.then(async () => {
+      const line = this.#prepared.get(prepared);
+      if (line === undefined) throw new JournalInvalidEntryError(new Error("the prepared row was not prepared by this journal"));
+      this.#prepared.delete(prepared);
+      if (prepared.record.seq !== this.#records.length + 1) throw new JournalInvalidEntryError(new Error("the journal advanced after the row was prepared"));
+      this.#assertWritable();
+      await this.#write(line, prepared.record);
+    });
+    this.#queue = appended.then(
+      () => undefined,
+      () => undefined,
+    );
+    return appended;
+  }
+
+  readonly #prepared = new WeakMap<PreparedRow, string>();
+
+  #assertWritable(): void {
     if (this.#closed) {
       throw new JournalClosedError();
     }
     if (this.#failure !== undefined) {
       throw new JournalUnusableError(this.#failure);
     }
+  }
 
+  #prepare(entry: JournalAppend, seq: number): { line: string; record: JournalRecord } {
     // 呼び出し側の patch を保持せず、実際に書くバイト列だけを記録の出所にする。
     // 書く前に serialize → parse → validate → freeze まで済ませ、成立しない要求は
     // 1 バイトも書かずに拒否する（不正行を永続化してから拒否しない）。
     let line: string;
     let record: JournalRecord;
     try {
-      line = `${recordLineOf(this.#records.length + 1, new Date().toISOString(), entry.paymentId, entry.event, entry.patch ?? {})}\n`;
+      line = `${recordLineOf(seq, new Date().toISOString(), entry.paymentId, entry.event, entry.patch ?? {})}\n`;
       record = validateRecord(JSON.parse(line), 0);
       if (this.#frame !== undefined) {
         // 印のある journal: 書くのは検証済みの記録の正準の形（読む側の照合と同じ関数）。呼ぶ側の直列化はそのまま書かない
@@ -396,7 +433,16 @@ class FileJournal implements Journal {
     } catch (error) {
       throw new JournalInvalidEntryError(error);
     }
+    return { line, record };
+  }
 
+  async #appendLocked(entry: JournalAppend): Promise<void> {
+    this.#assertWritable();
+    const { line, record } = this.#prepare(entry, this.#records.length + 1);
+    await this.#write(line, record);
+  }
+
+  async #write(line: string, record: JournalRecord): Promise<void> {
     try {
       // write-ahead: 先に append し、fsync が返ってからメモリ表を更新する。
       await this.#sink.writeRow(line);
@@ -781,6 +827,10 @@ export interface MainnetJournal extends Journal {
   syncedCheckpoint(): JournalCheckpoint;
   /** 追記の失敗の種類（失敗が無ければ `undefined`）。`undefined` でなければ、最後の追記の行は durable かもしれない。 */
   appendFailure(): MarkedAppendFailure | undefined;
+  /** 書く前の行の写しを作る（書かない）。store は、この写しで遷移を作り、同じ写しを `appendPrepared` で書く。 */
+  prepareRow(entry: JournalAppend): PreparedRow;
+  /** `prepareRow` の写しのバイト列を書く（間に別の行が書かれていれば、1 バイトも書かずに拒む）。 */
+  appendPrepared(prepared: PreparedRow): Promise<void>;
 }
 
 /** 印のある journal か（`openMainnetJournal` が開いたものだけが真）。 */
@@ -828,6 +878,13 @@ export interface OpenMainnetJournalOptions {
   readonly managedStorage: readonly ManagedStorage[];
   /** 試験だけ: ファイルの操作の差し替え。 */
   readonly fsForTest?: DurableFs;
+  /**
+   * 行の中身の検査（store の 1 行の遷移の再生。タスク P-T4b）。行の再生の直後、控えの照合と回復の書き込み（`ahead` の控えを進める）の**前**に呼ぶ。
+   * 投げたら、journal と控えに 1 バイトも書かずに拒む。本番の道は `openCheckedMainnetJournal`（store）だけを使い、必ず渡す。渡さずに開くのは、
+   * journal の形だけを扱う低い層（初期化の道具・journal の形の試験）だけ。`IntentStore.load` は `openCheckedMainnetJournal` が開いた journal
+   * だけを受ける（ここに何かの callback を渡しても、その代わりにはならない）。
+   */
+  readonly beforeRecovery?: (records: readonly JournalRecord[]) => void;
 }
 
 /** 見出しの行の時刻の欄を除いた値の検査に使う、形だけの時刻。 */
@@ -935,6 +992,8 @@ export async function openMainnetJournal(options: OpenMainnetJournalOptions): Pr
     // 2 行目から（`seq` は 1 から）。破損の byte offset はファイルの先頭から数える。
     const chain: ReplayChain = { digests: [chainDigestOfHeader(headerText)] };
     const records = replay(buffer, headerEnd + 1, chain);
+    // 行の中身の検査（回復の書き込みの前）。
+    options.beforeRecovery?.(records);
 
     // 控えの照合（symlink を辿らずに開き、lstat で見たファイルと同じことを確かめて読む）。
     const checkpointBytes = await readRegularFile(fs, checkpointPath, checkpointStat);
