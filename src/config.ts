@@ -2047,7 +2047,7 @@ function parsePrivate(raw: unknown, dynamic: DynamicConfig | undefined): Private
 }
 
 /** `id:token,id:token` 形式。token は解析するだけで、どこにも出力しない。 */
-function parsePrincipals(raw: string | undefined): ReadonlyMap<string, string> {
+export function parsePrincipals(raw: string | undefined): ReadonlyMap<string, string> {
   const principals = new Map<string, string>();
   for (const entry of (raw ?? "").split(",")) {
     const trimmed = entry.trim();

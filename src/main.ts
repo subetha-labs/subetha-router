@@ -44,8 +44,9 @@ import {
   LEGACY_X402_INBOUND_NETWORK,
   knownAssetOf,
   knownNetworkOf,
-  loadRuntimeConfig,
   networkFamilyOf,
+  readConfigDocument,
+  routerEnvironmentOf,
   routeBindingOf,
   type DynamicProfile,
   type HandoverConfig,
@@ -57,6 +58,8 @@ import {
   type RouterConfig,
   type RuntimeConfig,
   usesGasIndexedFee, MPP_SOLANA_SCHEME, evmTestnetDeadlinesOf, EVM_TESTNET_NETWORKS, tlsModeOf } from "./config.js";
+import { assertMainnetConfigMatchesConstants, checkMainnetHandoverRecipients, deploymentRuntimeConfigOfDocument, mainnetUnacceptedPayToOf, type MainnetRuntimeConfig } from "./config-mainnet.js";
+import { PRODUCTION_DEPLOYMENT_CONSTANTS, type DeploymentConstants } from "./deployment-constants.js";
 import { getBase58Encoder } from "@solana/kit";
 import { tempo as tempoMainnet, tempoModerato } from "viem/tempo/chains";
 
@@ -201,6 +204,11 @@ export interface RouterCapabilities {
    * **試験専用。** 秘匿購入の能力の門（`docs/zktls-router-proxy-design.md` §3）の読み取りを差し替える（呼ばれた回数を数える試験のため）。本番の入口は渡さない。
    */
   readonly readCapabilitiesForTest?: typeof readCapabilities;
+  /**
+   * **試験専用。** 配備の定数の束（`docs/mainnet-public-i1-design.md` §1.1・§6）。試験の入口（`tests/fixtures/` の Router のプロセス）だけが、試験用の束を
+   * 差し込むために渡す。本番の入口（この file の CLI と `tools/remote-router-process.ts`）は渡さない = 本番の束（mainnet の形を拒む）。env や設定で替える口は無い。
+   */
+  readonly deploymentConstantsForTest?: DeploymentConstants;
 }
 
 /** 停止の前に書き出しを待てる sink（ファイルの sink）。`close` は reject しない契約。 */
@@ -1018,7 +1026,7 @@ export async function assertHandoverTempoClient(capability: MppTempoCapability, 
  * 門 → 守られた transport → 2 つの受信 adapter → 送信 rail（宛先の network ごとに署名能力。無ければ `signer_not_authorized`）を作り、
  * 受取先の検査のうち設定だけで決まる分（送信鍵のアドレス）をここで確かめる。journal に依る分は `assertRecipients`・`open`。
  */
-export function composeHandover(config: RuntimeConfig, deps: HandoverComposeDeps): HandoverWiring | undefined {
+export function composeHandover(config: Pick<RuntimeConfig, "router">, deps: HandoverComposeDeps): HandoverWiring | undefined {
   const handover = config.router.handover;
   if (handover === undefined) return undefined;
   assertHandoverProfilesSupported(handover);
@@ -1263,6 +1271,14 @@ export interface ComposedRails {
   readonly shutdown?: () => Promise<void>;
   /** `createRouterCore` の `onStoreLoaded` に渡す（`docs/mpp-solana-design.md` §2.3）。MPP Solana 受信の replay 検査が journal の消費済み署名を読む。 */
   readonly bindConsumed: (view: { readonly settledSourceTxRefs: ReadonlySet<string> }) => void;
+}
+
+/**
+ * mainnet の形の受信の facilitator への transport（`composeMainnet` が使う）: loopback を許すのは、束が示す origin（設定の検査済み）への要求だけ
+ * （要求ごとに origin の完全一致を確かめる。設計 §1.1 の表の最後の行「loopback の通信は、この origin にだけ許す」）。
+ */
+function mainnetFacilitatorTransportOf(origin: string, hooks: DynamicTransportHooks, report: (event: TransportEvent) => void): GuardedTransport {
+  return originPinnedTransport(createGuardedTransport({ ...hooks, allowLoopback: true, report, dns: { timeoutMs: 3_000, maxInFlight: 16 } }), new Set([origin]), report);
 }
 
 export function composeRails(
@@ -2220,8 +2236,258 @@ export function warnIfInternalUpstream(
   }
 }
 
+/* ──────────────────────────────────────────────────────────────────────────────
+ * mainnet の形の合成と入口（`docs/mainnet-public-i1-design.md` §1.1・§1.4・§1.5、タスク P-T2b）。
+ * 作るのは、この形が使うものだけ: この口（署名を返す形）の x402 受信 1 つ（束の loopback の facilitator の origin にだけ届く）、
+ * 送信の署名の rail 1 つ（承認した network）、この口の門・守られた transport・予算・控え・保管、core、返金の運用者の口、HTTP の口（入口・一覧・死活確認）。
+ * SubEtha・`subetha-exact`・MPP・Solana・動的・秘匿・式の価格・静的の予算と実行の道は作らない（依存先の一覧にも入れない）。
+ * ────────────────────────────────────────────────────────────────────────────── */
+
+/** mainnet の形の合成が受け付けない能力（この形に無いレールのもの）。渡されたら起動しない（使わずに黙って捨てない）。 */
+export const MAINNET_FORBIDDEN_CAPABILITIES = Object.freeze(["mppTempo", "svmSigning", "sellerProofs", "localCounterparties", "fixtureFacilitators"] as const);
+
+/** mainnet の形の合成の結果（`openMainnetRouter` が core と HTTP の口を作る）。 */
+export interface MainnetComposed {
+  /** core に渡す静的な設定（静的 route・動的・秘匿は無い。予算の欄は `staticPath: "absent"` の core が読まない）。 */
+  readonly coreConfig: RouterConfig;
+  readonly inbound: InboundRail;
+  readonly outbound: OutboundRail;
+  readonly handover: HandoverWiring;
+  /** 上流の `payTo` として受けないアドレス（小文字。設計 §1.4。送信の rail に渡したもの）。 */
+  readonly unacceptedPayTo: readonly string[];
+  /** 上流の宛先にできない host（受信の facilitator・公開の入口・証拠の RPC・能力の依存先）。 */
+  readonly denyHosts: readonly string[];
+}
+
+/**
+ * mainnet の形の合成（純粋ではないが I/O はしない: adapter と rail を作るだけで、通信も journal も開かない）。
+ * 受取先の除外（設計 §1.4）: この口の受取先は Router が持つ**全ての** EVM の署名者と違うこと。上流の `payTo` として受けない集合に、この口の全ての受取先を入れる。
+ */
+export function composeMainnet(
+  config: MainnetRuntimeConfig,
+  constants: DeploymentConstants,
+  capabilities: RouterCapabilities,
+  env: Readonly<Record<string, string | undefined>>,
+  reportToOperator: (event: TransportEvent) => void = reportTransportToStderr((m) => process.stderr.write(m)),
+): MainnetComposed {
+  // 構成は束で検査したものだけが来る前提だが、合成は export されているので、呼ぶ側が作った構成をそのまま信じない。設定の解析と同じ検査を、
+  // 何かを作る前に通す（実際に組み立てに使うプロファイル・domain・env の名前まで）。
+  assertMainnetConfigMatchesConstants(config, constants, capabilities.knownNetworksForTest ?? KNOWN_NETWORKS);
+  for (const name of MAINNET_FORBIDDEN_CAPABILITIES) {
+    if (capabilities[name] !== undefined) throw new ConfigError(`mainnet shape: the Router capability ${name} is not part of the mainnet shape`);
+  }
+  const report = diagnosticReportOf(reportToOperator, capabilities.diagnostics);
+  // 組み立てに使うのは、検査した唯一のプロファイル（`handover.profiles[0]`。`router.profile` は同じ object）。
+  const profile = config.router.handover.profiles[0]!;
+  const payTo = profile.source.payTo;
+  if (payTo === undefined) throw new ConfigError("mainnet shape: the handover profile needs a dedicated source.payTo");
+  // 送信の署名の能力: 承認した network（プロファイルの送信の network）のものだけ。ほかの network の能力があれば起動しない。
+  const { evmByNetwork } = outboundCapabilitiesOf(capabilities);
+  for (const network of evmByNetwork.keys()) {
+    if (network !== profile.destination.network) throw new ConfigError("mainnet shape: an EVM signing capability for a network other than the approved one was injected");
+  }
+  if (!evmByNetwork.has(profile.destination.network)) throw new SignerNotAuthorizedError();
+  // 受取先の除外（設計 §1.4）。testnet の検査（同じ network の署名者だけ）より広い。
+  const signerAddresses = [...evmByNetwork.values()].map((capability) => capability.signer.address);
+  const verdict = checkMainnetHandoverRecipients(config.router.handover.profiles.flatMap((own) => (own.source.payTo === undefined ? [] : [own.source.payTo])), signerAddresses);
+  if (!verdict.ok) throw new ConfigError("mainnet shape: the handover recipient must not be any EVM signer address of the Router (on any network)");
+  const unacceptedPayTo = mainnetUnacceptedPayToOf(config.router.handover.profiles, signerAddresses);
+
+  // 静的・動的・秘匿は無い。core の静的の予算は作らない（`staticPath: "absent"`）。`budget` と `approvalTtlMs` の欄は型のための値で、読まれない。
+  const coreConfig: RouterConfig = {
+    routes: {},
+    budget: { maxPurchases: 0, buckets: [] },
+    approvalTtlMs: 0,
+    handover: config.router.handover,
+    refunds: config.router.refunds,
+  };
+  // 拒否ホスト（設計 §7.4 と同じ考え）: 受信の facilitator・自分の公開の入口・証拠の RPC・能力の依存先。上流の宛先にできない。
+  // （mainnet の形は内部の canonical URL を持たない。listen は loopback で、loopback は上流の transport が別に拒む。）
+  const denyHosts = denyHostsOf([], [config.inboundFacilitator.url, config.http.x402EntryBaseUrl, env[config.inboundEvidence.rpcUrlEnv], ...(capabilities.dependencyUrls ?? [])]);
+  const gatedTransportOf = (admitGate: DynamicGate): GuardedTransport =>
+    createGuardedTransport({
+      ...(capabilities.dynamicTransportHooksForTest ?? {}),
+      allowLoopback: false,
+      report,
+      maxHeaderSize: DYNAMIC_RESPONSE_LIMITS.maxHeaderBytes,
+      dns: { timeoutMs: 3_000, maxInFlight: 16 },
+      admit: (addresses) => {
+        const admitted = admitGate.admitAddresses(addresses);
+        return admitted.ok ? admitted.lease : undefined;
+      },
+    });
+  // 受信の facilitator は束の loopback の origin（設定の検査済み）。loopback の通信はこの origin にだけ許す（要求ごとに origin を確かめる）。
+  const facilitatorTransport = mainnetFacilitatorTransportOf(new URL(config.inboundFacilitator.url).origin, capabilities.transportHooksForTest ?? {}, report);
+  const handover = composeHandover({ router: coreConfig }, {
+    evmByNetwork,
+    operatorAddresses: unacceptedPayTo,
+    denyHosts,
+    guardedTransport: gatedTransportOf,
+    usdcInbound: (own) => {
+      if (own !== profile || own.source.payTo === undefined) throw new ConfigError("mainnet shape: unexpected handover profile");
+      return {
+        rail: createX402Inbound({
+          facilitatorUrl: config.inboundFacilitator.url,
+          payTo: own.source.payTo,
+          transport: facilitatorTransport,
+          requireEntry: "handover",
+          maxTimeoutSeconds: HANDOVER_X402_WIRE_TIMEOUT_SECONDS,
+          // EIP-3009 の domain は表の値（設計 §1.3。設定の検査が束と表の一致を確かめた）。
+          assetDomain: { name: config.router.inboundDomain.name, version: config.router.inboundDomain.version },
+          ...(capabilities.diagnostics === undefined ? {} : { diagnostics: capabilities.diagnostics }),
+        }),
+        maxTimeoutSeconds: HANDOVER_X402_WIRE_TIMEOUT_SECONDS,
+      };
+    },
+    // `subetha-exact` の受信は作らない（プロファイルは x402 の 1 つだけ）。
+    zusdcInbound: () => undefined,
+  });
+  if (handover === undefined) throw new ConfigError("mainnet shape requires router.handover");
+  const inboundRails: Record<string, InboundRail> = {};
+  for (const [profileId, rail] of Object.entries(handover.inbound)) inboundRails[handoverInboundKeyOf(profileId)] = rail;
+  return {
+    coreConfig,
+    inbound: inboundByRoute({}, inboundRails, {}, config.router.handover.profiles),
+    // 静的 route・動的プロファイルの送信は無い（この口の送信は `handover.rails` が core の handover に直接渡る）。
+    outbound: railByRoute({}, {}, {}),
+    handover,
+    unacceptedPayTo,
+    denyHosts,
+  };
+}
+
+/** `openMainnetRouter` が返すもの（試験は core と口を直接見る。`startRouter` は signal と終わり方を足す）。 */
+export interface MainnetRouter {
+  readonly core: RouterCore;
+  readonly handoverCore: HandoverCore;
+  readonly server: Awaited<ReturnType<typeof startHttpServer>>;
+  readonly refundServer: RefundOperatorServer;
+  readonly drain: ReturnType<typeof createDrainGate>;
+  /** listener を閉じ、core（と journal）を閉じる。 */
+  close(): Promise<void>;
+}
+
+/**
+ * mainnet の形の Router を開く（設計 §1.1 の表の 8 行目: 返金の運用者の口を先に立て、成功してから買い手の入口を開ける）。
+ * 返金の運用者の token は env から直接読む（設定に写さない。testnet と同じ）。
+ */
+export async function openMainnetRouter(
+  config: MainnetRuntimeConfig,
+  constants: DeploymentConstants,
+  capabilities: RouterCapabilities,
+  env: Readonly<Record<string, string | undefined>>,
+  note: (message: string) => void = (m) => process.stderr.write(`${m}\n`),
+): Promise<MainnetRouter> {
+  const composed = composeMainnet(config, constants, capabilities, env);
+  mkdirSync(path.dirname(path.resolve(config.journalPath)), { recursive: true });
+  let handoverCore: HandoverCore | undefined;
+  const core = await createRouterCore({
+    journalPath: config.journalPath,
+    config: composed.coreConfig,
+    inbound: composed.inbound,
+    outbound: composed.outbound,
+    note,
+    staticPath: "absent",
+    ...(capabilities.diagnostics === undefined ? {} : { diagnostics: capabilities.diagnostics }),
+    ...(capabilities.coreHooksForTest === undefined ? {} : { hooksForTest: capabilities.coreHooksForTest }),
+    handover: handoverCoreOptionsOf(composed.handover, {
+      canonicalBaseUrl: config.http.x402EntryBaseUrl,
+      journalPath: config.journalPath,
+      refundsManual: true,
+      note,
+      ...(capabilities.diagnostics === undefined ? {} : { diagnostics: capabilities.diagnostics }),
+      ...(capabilities.handoverHooksForTest === undefined ? {} : { hooksForTest: capabilities.handoverHooksForTest }),
+      onCore: (created) => {
+        handoverCore = created;
+      },
+    }),
+  });
+  const readyHandover = handoverCore;
+  if (readyHandover === undefined) {
+    await core.close().catch(() => undefined);
+    throw new ConfigError("mainnet shape: the handover core did not attach");
+  }
+  // 返金の運用者の口が先（常に 127.0.0.1 の専用の port）。立たなければ買い手の入口を開けない。
+  let refundServer: RefundOperatorServer;
+  try {
+    refundServer = await startRefundOperator({ refunds: core.refunds, token: env["ROUTER_REFUND_OPERATOR_TOKEN"] ?? "", port: config.http.refundOperatorPort });
+  } catch (error) {
+    await core.close().catch(() => undefined);
+    throw error;
+  }
+  const drain = createDrainGate();
+  let server: Awaited<ReturnType<typeof startHttpServer>>;
+  try {
+    server = await startHttpServer({
+      drain,
+      core,
+      config: composed.coreConfig,
+      // 買い手に示す URL は全て公開の https の origin（内部の listen の場所を一覧に出さない。設定の検査済み）。
+      canonicalBaseUrl: config.http.x402EntryBaseUrl,
+      x402EntryBaseUrl: config.http.x402EntryBaseUrl,
+      principals: config.principals,
+      host: config.http.host,
+      port: config.http.port,
+      handover: readyHandover,
+      note,
+      // 口は入口・一覧・health だけ（設計 §1.5。ほかは知らないパスと同じ 404）。
+      surface: "mainnet",
+    });
+  } catch (error) {
+    await refundServer.close().catch(() => undefined);
+    await core.close().catch(() => undefined);
+    throw error;
+  }
+  return {
+    core,
+    handoverCore: readyHandover,
+    server,
+    refundServer,
+    drain,
+    close: async () => {
+      drain.close();
+      server.stopListening();
+      await refundServer.close();
+      await core.close();
+    },
+  };
+}
+
+/** Router を直接起動した時の拒否の文（設計 §1.1「Router を直接起動しても同じ」・§6「組み上がるまで起動しない」）。 */
+export const DIRECT_START_MAINNET_REFUSAL = 'router.environment "mainnet" is refused when the Router is started directly (the mainnet shape is started only through the supervised entry)';
+
+/**
+ * この file を CLI として直接起動した時の入口（本番の拒否の 1 つ。定数の束の拒否とは独立）: 設定の文書の印だけを読み（env は `ROUTER_CONFIG_PATH` だけ）、
+ * `mainnet` なら、鍵・ほかの env を読む前、何も作る前に拒む。testnet は、印を見た**同じ文書**をそのまま検査して起動する（文書を読み直さない。
+ * 読み直すと、印を見た後に差し替えられた文書で起動できてしまう。testnet の CLI の読み込みは今までどおり 1 回）。
+ */
+export async function startRouterDirect(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  readConfigFile: (file: string) => string = (file) => readFileSync(file, "utf8"),
+): Promise<void> {
+  const document = readConfigDocument(env, readConfigFile);
+  if (routerEnvironmentOf(document["router"]) === "mainnet") {
+    throw new ConfigError(DIRECT_START_MAINNET_REFUSAL);
+  }
+  await startRouterOfDocument(document, env, {});
+}
+
 export async function startRouter(capabilities: RouterCapabilities = {}): Promise<void> {
-  const config = loadRuntimeConfig(process.env, (file) => readFileSync(file, "utf8"), { networks: capabilities.knownNetworksForTest ?? KNOWN_NETWORKS });
+  await startRouterOfDocument(readConfigDocument(process.env, (file) => readFileSync(file, "utf8")), process.env, capabilities);
+}
+
+/** 読んだ 1 つの文書から起動する（`startRouter` と `startRouterDirect` の共通の続き。文書は読み直さない）。 */
+async function startRouterOfDocument(document: Record<string, unknown>, env: Readonly<Record<string, string | undefined>>, capabilities: RouterCapabilities): Promise<void> {
+  // 種別で分かれた読み込み（束は試験の入口だけが差し込める。既定は本番の束 = mainnet の形を env の中身を読む前に拒む）。testnet は今と同じ結果。
+  const deployment = deploymentRuntimeConfigOfDocument(document, env, {
+    networks: capabilities.knownNetworksForTest ?? KNOWN_NETWORKS,
+    constants: capabilities.deploymentConstantsForTest ?? PRODUCTION_DEPLOYMENT_CONSTANTS,
+  });
+  if (deployment.environment === "mainnet") {
+    await startMainnetRouter(deployment.config, capabilities.deploymentConstantsForTest ?? PRODUCTION_DEPLOYMENT_CONSTANTS, capabilities);
+    return;
+  }
+  const config = deployment.config;
   const rails = composeRails(config, capabilities);
   /**
    * 起動の途中の失敗の片付け（`docs/subetha-exact-inbound-design.md` §5.4）: core があれば `core.close()`（掃き出しを待ち journal を閉じる）→
@@ -2415,6 +2681,36 @@ export function dynamicCoreOptionsOf(wiring: DynamicWiring, _capabilities: Route
   return { gate: wiring.gate, ...(wiring.balanceOf === undefined ? {} : { balanceOf: wiring.balanceOf }) };
 }
 
+/** mainnet の形の起動（`openMainnetRouter` に、起動の行と SIGTERM・SIGINT の drain を足す。drain の流儀は testnet と同じ）。 */
+async function startMainnetRouter(config: MainnetRuntimeConfig, constants: DeploymentConstants, capabilities: RouterCapabilities): Promise<void> {
+  const router = await openMainnetRouter(config, constants, capabilities, process.env);
+  process.stdout.write(
+    `${JSON.stringify({ event: "listening", port: router.server.port, refundOperatorPort: router.refundServer.port, host: config.http.host, mode: "real", environment: "mainnet" })}\n`,
+  );
+  let stopping = false;
+  const drainTimeoutMs = capabilities.drainTimeoutMsForTest ?? DRAIN_TIMEOUT_MS;
+  const shutdown = (): void => {
+    if (stopping) return;
+    stopping = true;
+    void (async () => {
+      router.drain.close();
+      router.server.stopListening();
+      await router.refundServer.close();
+      if (!(await router.drain.idle(drainTimeoutMs))) {
+        await closeDiagnosticsWithin(capabilities.diagnostics);
+        process.stderr.write("router drain: timeout\n");
+        process.exit(1);
+      }
+      await router.core.close();
+      await closeDiagnosticsWithin(capabilities.diagnostics);
+      process.stderr.write("router drain: complete\n");
+      process.exit(0);
+    })();
+  };
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
+}
+
 /** 起動失敗は固定コードとメッセージだけを出す（秘密もスタックも載せない）。 */
 export function reportStartupFailure(error: unknown): never {
   const code = (error as { code?: unknown }).code;
@@ -2425,8 +2721,8 @@ export function reportStartupFailure(error: unknown): never {
   process.exit(1);
 }
 
-// CLI として実行されたときだけ起動する（能力の注入が必要な構成は import 側が呼ぶ）。
+// CLI として実行されたときだけ起動する（能力の注入が必要な構成は import 側が呼ぶ）。直接の起動は mainnet の形を拒む（`startRouterDirect`）。
 const entry = process.argv[1];
 if (entry !== undefined && path.resolve(entry) === fileURLToPath(import.meta.url)) {
-  startRouter().catch(reportStartupFailure);
+  startRouterDirect().catch(reportStartupFailure);
 }

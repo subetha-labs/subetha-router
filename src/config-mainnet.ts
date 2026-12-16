@@ -17,6 +17,7 @@ import {
   assertAbsoluteHttpUrl,
   parseHandover,
   parsePort,
+  parsePrincipals,
   parseRefunds,
   readConfigDocument,
   refuseMainnetWithoutShape,
@@ -79,8 +80,14 @@ export interface InboundEvidenceConfig {
 export interface MainnetRuntimeConfig {
   readonly environment: "mainnet";
   readonly router: MainnetRouterConfig;
-  readonly http: HttpConfig & { readonly x402EntryBaseUrl: string; readonly refundOperatorPort: number };
+  /**
+   * listen の場所と、買い手に示す公開の https の origin（`x402EntryBaseUrl`）。内部の canonical URL は持たない（mainnet の形の口はどれも公開の origin だけを示す。
+   * env `ROUTER_CANONICAL_BASE_URL` は拒む）。
+   */
+  readonly http: Pick<HttpConfig, "host" | "port"> & { readonly x402EntryBaseUrl: string; readonly refundOperatorPort: number };
   readonly journalPath: string;
+  /** principalId → token（env `ROUTER_PRINCIPAL_TOKENS`。testnet と同じ読み方。HTTP の口の認証に使う）。応答・ログ・journal に出さない。 */
+  readonly principals: ReadonlyMap<string, string>;
   readonly inboundFacilitator: { readonly network: string; readonly kind: "x402"; readonly url: string; readonly tokenEnv: string };
   readonly inboundEvidence: InboundEvidenceConfig & { readonly rpcUrlEnv: string };
 }
@@ -130,6 +137,9 @@ export const MAINNET_SHAPE_PENDING_REFUSALS: readonly { readonly name: "upstream
   Object.freeze({ name: "limits" as const, refuse: refuseLimitsUntilSupported }),
 ]);
 
+/** 内部の canonical URL の env（testnet の名前と同じ）。mainnet の形では拒む。 */
+export const MAINNET_CANONICAL_BASE_URL_ENV = "ROUTER_CANONICAL_BASE_URL";
+
 /** mainnet の形の `router` が持てる欄。 */
 const MAINNET_ROUTER_KEYS: readonly string[] = Object.freeze(["environment", "routes", "handover", "refunds", "deploymentId"]);
 /** mainnet の形の `router` に書いてはいけない欄（設計 §1.1 の表の 1 行目）。 */
@@ -166,6 +176,15 @@ export function parseMainnetRouterConfig(raw: unknown, constants: DeploymentCons
 
 /**
  * 仮の拒否（タスク P-T2a）。それぞれ別に外す: 上流の一覧の検査ができたら P-T7 が 1 つ目を、上限の検査ができたら P-T8 が 2 つ目を外す。
+ */
+/**
+ * 拒否の順（どれが秘密の env を読む前か）:
+ * - **秘密の env を読む前**: 本番の束の拒否（`refuseMainnetWithoutShape`。`mainnetRuntimeConfigOfDocument` の最初、env を 1 つも読まない）と、
+ *   Router を直接起動した時の拒否（`src/main.ts` の `startRouterDirect`。読む env は `ROUTER_CONFIG_PATH` だけ）。
+ * - **秘密の env を読んだ後**: この仮の拒否（P-T7・P-T8）。env の行の検査（返金の運用者の token・受信の facilitator の token・証拠の RPC の URL・
+ *   principal の token、与えてはいけない env の有無）を先に通してから止まる。行ごとの試験が各行の文言を見るための順で、意図したもの。
+ *   読んだ値は検査するだけで、結果にも文言にも写さない（principal の token は結果に入るが、この拒否で結果は返らない）。
+ *   順を前に出すと、行ごとの試験が全て仮の拒否で止まるので入れ替えない。
  */
 function refuseNotYetSupported(): void {
   for (const pending of MAINNET_SHAPE_PENDING_REFUSALS) pending.refuse();
@@ -458,11 +477,10 @@ export function mainnetRuntimeConfigOfDocument(
   const host = env["ROUTER_HTTP_HOST"] ?? "127.0.0.1";
   if (!LOOPBACK_LISTEN_HOSTS.has(host)) throw new ConfigError("mainnet shape: ROUTER_HTTP_HOST must be a loopback address");
   const port = parsePort(env["ROUTER_HTTP_PORT"], 8500);
-  const canonicalBaseUrl = (env["ROUTER_CANONICAL_BASE_URL"] ?? "http://127.0.0.1:8500").replace(/\/$/, "");
-  try {
-    new URL(canonicalBaseUrl);
-  } catch {
-    throw new ConfigError("ROUTER_CANONICAL_BASE_URL must be an absolute URL");
+  // 内部の canonical URL は mainnet の形では使わない（一覧も入口も公開の origin だけを示す。loopback・userinfo・クエリを買い手に出さない）。与えられたら起動しない。
+  // 空文字は「無い」と同じ（この module のほかの与えてはいけない env と同じ扱い: `hasEnv`）。空なら何も示さないので漏れは無い。
+  if (hasEnv(env, MAINNET_CANONICAL_BASE_URL_ENV)) {
+    throw new ConfigError(`mainnet shape forbids env ${MAINNET_CANONICAL_BASE_URL_ENV} (the mainnet shape shows only the public https origin ROUTER_X402_ENTRY_BASE_URL)`);
   }
   // 公開の資源の origin は https（canonical に落とさない、loopback の http を受けない）。
   const entryRaw = env["ROUTER_X402_ENTRY_BASE_URL"];
@@ -510,15 +528,65 @@ export function mainnetRuntimeConfigOfDocument(
   }
   const inboundFacilitator = parseMainnetInboundFacilitator(x402["inboundFacilitators"], shape, networks);
   const inboundEvidence = parseMainnetInboundEvidence(x402["inboundEvidence"], shape);
-  refuseNotYetSupported();
-  return {
+  const principals = parsePrincipals(env["ROUTER_PRINCIPAL_TOKENS"]);
+  const config: MainnetRuntimeConfig = {
     environment: "mainnet",
     router,
-    http: { host, port, canonicalBaseUrl, x402EntryBaseUrl: entry.origin, refundOperatorPort: refundPort },
+    http: { host, port, x402EntryBaseUrl: entry.origin, refundOperatorPort: refundPort },
     journalPath: env["ROUTER_JOURNAL_PATH"] ?? "runtime/journal.ndjson",
+    principals,
     inboundFacilitator,
     inboundEvidence: { ...inboundEvidence, rpcUrlEnv: evidenceEnv },
   };
+  // 合成と同じ検査（束と実際に使う値の組）。行ごとの検査が先に通っていれば、ここで落ちることは無い（食い違いの見張り）。
+  assertMainnetConfigMatchesConstants(config, constants, networks);
+  refuseNotYetSupported();
+  return config;
+}
+
+/**
+ * mainnet の形のランタイム構成が束（と表）と同じ組であることを確かめる純粋関数。設定の解析の結果と、合成（`src/main.ts` の `composeMainnet`）の
+ * 両方がここを通る（検査が 2 か所で食い違わないように）。見るのは**実際に組み立てに使う**値: この口のプロファイルは `handover.profiles` のちょうど 1 つで、
+ * `profile` はその同じ object（別の値を持てない）。受信と送信の network・資産・桁、手数料、pay・rail・入口、送信の domain、受信の domain、返金、
+ * 受信の facilitator（origin と token の env の名前）、証拠（network・RPC の env の名前・実装）。束に mainnet の形が無ければ本番の拒否と同じ文言。
+ */
+export function assertMainnetConfigMatchesConstants(config: MainnetRuntimeConfig, constants: DeploymentConstants, networks: readonly KnownNetwork[]): void {
+  const shape = refuseMainnetWithoutShape(constants);
+  const mismatch = (term: string): never => {
+    throw new ConfigError(`mainnet shape: the config does not match the deployment constants (${term})`);
+  };
+  const router = config.router;
+  if (router.environment !== "mainnet" || config.environment !== "mainnet") mismatch("environment");
+  if (router.constantsId !== constants.id) mismatch("constants id");
+  if (router.handover.profiles.length !== 1) mismatch("exactly one handover profile");
+  const profile = router.handover.profiles[0]!;
+  if (profile !== router.profile) mismatch("the handover profile is the effective profile");
+  if (profile.rail !== "x402") return mismatch("pay, rail and entry");
+  if (profile.sourceRail !== "x402" || profile.rail !== shape.handoverProfile.rail || profile.pay !== shape.handoverProfile.pay || profile.entry !== shape.handoverProfile.entry) mismatch("pay, rail and entry");
+  const usdc = shape.usdc;
+  if (profile.source.network !== shape.network || profile.source.asset !== usdc.asset || profile.source.decimals !== usdc.decimals || profile.source.payTo === undefined) mismatch("source terms");
+  const destination = profile.destination;
+  if (destination.scheme !== shape.scheme || destination.network !== shape.network || destination.asset !== usdc.asset || destination.decimals !== usdc.decimals) mismatch("destination terms");
+  if (destination.tokenDomain === undefined || destination.tokenDomain.name !== usdc.domain.name || destination.tokenDomain.version !== usdc.domain.version) mismatch("destination domain");
+  if (profile.fee.flat !== shape.fee.flat || profile.fee.bps !== shape.fee.bps || profile.fee.min !== shape.fee.min) mismatch("fee rule");
+  const table = eip3009DomainOfTable(networks, shape.network, usdc.asset);
+  if (table === undefined || table.name !== usdc.domain.name || table.version !== usdc.domain.version || table.chainId !== shape.chainId) mismatch("network table domain");
+  const inbound = router.inboundDomain;
+  if (inbound.name !== usdc.domain.name || inbound.version !== usdc.domain.version || inbound.chainId !== shape.chainId || inbound.verifyingContract.toLowerCase() !== usdc.asset.toLowerCase()) mismatch("inbound domain");
+  if (router.refunds.policy !== shape.refunds.policy || router.refunds.contact !== shape.refunds.contact) mismatch("refunds");
+  const facilitator = config.inboundFacilitator;
+  let facilitatorOrigin: string | undefined;
+  try {
+    facilitatorOrigin = new URL(facilitator.url).origin;
+  } catch {
+    facilitatorOrigin = undefined;
+  }
+  if (facilitator.network !== shape.network || facilitator.kind !== shape.inboundFacilitator.kind || facilitator.url !== facilitatorOrigin || facilitatorOrigin !== shape.inboundFacilitator.origin) mismatch("inbound facilitator");
+  // env の名前は束の値だけ（呼ぶ側が作った構成で、別の env を選ばせない）。
+  if (facilitator.tokenEnv !== shape.inboundFacilitator.tokenEnv) mismatch("inbound facilitator token env");
+  const evidence = config.inboundEvidence;
+  if (evidence.network !== shape.network || evidence.expectedImplementation !== usdc.expectedImplementation.toLowerCase()) mismatch("inbound evidence");
+  if (evidence.rpcUrlEnv !== shape.evidenceRpcUrlEnv) mismatch("inbound evidence rpc env");
 }
 
 /** mainnet の形のランタイム構成を読む（`router.environment: "mainnet"` の設定だけ）。束は選択肢の `constants`（省けば本番の束 = 拒否）。 */
@@ -540,7 +608,15 @@ export function loadDeploymentRuntimeConfig(
   readConfigFile: (path: string) => string,
   options: RuntimeConfigOptions = {},
 ): DeploymentRuntimeConfig {
-  const document = readConfigDocument(env, readConfigFile);
+  return deploymentRuntimeConfigOfDocument(readConfigDocument(env, readConfigFile), env, options);
+}
+
+/** 読んだ 1 つの文書から、種別で分かれたランタイム構成を作る（文書を読み直さない。入口が印を見た文書と同じものを検査して使うため）。 */
+export function deploymentRuntimeConfigOfDocument(
+  document: Record<string, unknown>,
+  env: Readonly<Record<string, string | undefined>>,
+  options: RuntimeConfigOptions = {},
+): DeploymentRuntimeConfig {
   if (routerEnvironmentOf(document["router"]) === "mainnet") {
     return { environment: "mainnet", config: mainnetRuntimeConfigOfDocument(document, env, options) };
   }

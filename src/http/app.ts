@@ -51,10 +51,18 @@ export interface AppOptions {
    * route. `main.ts` binds this listener to 127.0.0.1 on its own port, so a proxy that forwards to the main port cannot reach it.
    */
   readonly factsOnly?: boolean;
+  /**
+   * 口の集合（`docs/mainnet-public-i1-design.md` §1.5）。`"mainnet"` は mainnet の形の合成だけが渡す: 署名を返す形の入口（`handover`）、一覧
+   * （`GET /v1/routes`。URL は全て `x402EntryBaseUrl`）、health（`GET /healthz`。固定の本文）だけを登録し、ほかの全てのパス（見積もり・購入・状態・
+   * 標準の入口・秘匿購入）は知らないパスと同じ 404 `not_found`。認証はどの口よりも前（testnet と同じ）。省略時は今のまま（testnet）。
+   */
+  readonly surface?: "mainnet";
 }
 
 /** R2 の body 上限。これを超える要求は読み切らずに切る。 */
 const MAX_BODY_BYTES = 16 * 1024;
+/** mainnet の形の health の本文（設計 §1.5）。固定の値だけ。 */
+export const MAINNET_HEALTH_BODY = Object.freeze({ status: "ok" });
 /** `source_offer_unavailable` に `retryAfterMs` が無いときの `Retry-After`（`docs/subetha-exact-inbound-design.md` §4.1）。 */
 const SOURCE_OFFER_RETRY_AFTER_MS = 30_000;
 
@@ -355,6 +363,33 @@ export function createRequestListener(options: AppOptions): http.RequestListener
       return;
     }
 
+    // mainnet の形（設計 §1.5）: 残る口は一覧と health だけ。ほかは登録しない（知らないパスと同じ 404。下の分岐に入らない）。
+    if (options.surface === "mainnet") {
+      if (segments.length === 2 && segments[0] === "v1" && segments[1] === "routes") {
+        if (request.method !== "GET") {
+          sendError(response, 405, "method_not_allowed", {}, { allow: "GET" });
+          return;
+        }
+        // 一覧の URL は全て公開の https の origin（設定の検査済み）。内部の canonical（loopback・port・userinfo・クエリ）を一覧に出さない。
+        const publicOrigin = options.x402EntryBaseUrl;
+        if (publicOrigin === undefined) throw new Error("mainnet surface requires x402EntryBaseUrl");
+        sendJson(response, 200, routeListBody(options.config, publicOrigin, publicOrigin, options.handover?.describe()));
+        return;
+      }
+      // health: 認証の後ろ（mainnet の形の Router は loopback で listen し、前に立つ supervisor・proxy は principal の token を持つ。
+      // 認証の無い要求は、どのパスも同じ 401 = 口があることも知らせない）。本文は固定の小さな値だけ（版・設定・network・journal・依存先の状態を出さない）。
+      if (segments.length === 1 && segments[0] === "healthz") {
+        if (request.method !== "GET") {
+          sendError(response, 405, "method_not_allowed", {}, { allow: "GET" });
+          return;
+        }
+        sendJson(response, 200, MAINNET_HEALTH_BODY);
+        return;
+      }
+      sendError(response, 404, "not_found");
+      return;
+    }
+
     // 標準の x402 クライアント用の入口（`docs/x402-standard-entry-design.md` §2）: GET /x402/v1/routes/{routeId}/resource。ほかの分岐には触れない。
     if (segments[0] === X402_ENTRY_PREFIX) {
       await handleX402Entry(request, response, {
@@ -371,11 +406,7 @@ export function createRequestListener(options: AppOptions): http.RequestListener
 
     // R1: GET /v1/routes
     if (segments.length === 2 && segments[0] === "v1" && segments[1] === "routes") {
-      if (request.method !== "GET") {
-        sendError(response, 405, "method_not_allowed", {}, { allow: "GET" });
-        return;
-      }
-      sendJson(response, 200, routeListBody(options.config, options.canonicalBaseUrl, options.x402EntryBaseUrl, options.handover?.describe()));
+      handleRouteList(request, response);
       return;
     }
 
@@ -426,6 +457,15 @@ export function createRequestListener(options: AppOptions): http.RequestListener
     }
 
     sendError(response, 404, "not_found");
+  }
+
+  /** R1: GET /v1/routes（testnet の形。mainnet の形は上の分岐が公開の origin で答える）。 */
+  function handleRouteList(request: http.IncomingMessage, response: http.ServerResponse): void {
+    if (request.method !== "GET") {
+      sendError(response, 405, "method_not_allowed", {}, { allow: "GET" });
+      return;
+    }
+    sendJson(response, 200, routeListBody(options.config, options.canonicalBaseUrl, options.x402EntryBaseUrl, options.handover?.describe()));
   }
 
   async function handleQuote(

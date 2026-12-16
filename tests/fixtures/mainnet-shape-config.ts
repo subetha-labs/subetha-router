@@ -104,6 +104,7 @@ export function validMainnetEnv(): Record<string, string> {
     ROUTER_INBOUND_FACILITATOR_TOKEN: "test-inbound-facilitator-token-0123456789abcdef",
     ROUTER_INBOUND_EVIDENCE_RPC_URL: "https://evidence-rpc.example/v1/test-key",
     ROUTER_JOURNAL_PATH: "runtime/mainnet-journal.ndjson",
+    ROUTER_PRINCIPAL_TOKENS: "buyer:test-principal-token-0123456789",
   };
 }
 
@@ -147,14 +148,19 @@ export function syntheticMainnetRouterConfig(): MainnetRouterConfig {
   };
 }
 
+/** 合成の構成の principal（試験だけの値）。 */
+export const TEST_PRINCIPAL_ID = "buyer";
+export const TEST_PRINCIPAL_TOKEN = "test-principal-token-0123456789";
+
 /** 検査済みの合成の `MainnetRuntimeConfig`（同上）。 */
 export function syntheticMainnetRuntimeConfig(): MainnetRuntimeConfig {
   const evidence = validMainnetX402Raw()["inboundEvidence"][MAINNET_NETWORK];
   return {
     environment: "mainnet",
     router: syntheticMainnetRouterConfig(),
-    http: { host: "127.0.0.1", port: 8500, canonicalBaseUrl: "http://127.0.0.1:8500", x402EntryBaseUrl: "https://router.example", refundOperatorPort: 8510 },
+    http: { host: "127.0.0.1", port: 8500, x402EntryBaseUrl: "https://router.example", refundOperatorPort: 8510 },
     journalPath: "runtime/mainnet-journal.ndjson",
+    principals: new Map([[TEST_PRINCIPAL_ID, TEST_PRINCIPAL_TOKEN]]),
     inboundFacilitator: { network: MAINNET_NETWORK, kind: "x402", url: TEST_FACILITATOR_ORIGIN, tokenEnv: "ROUTER_INBOUND_FACILITATOR_TOKEN" },
     inboundEvidence: { network: MAINNET_NETWORK, ...evidence, expectedImplementation: String(evidence.expectedImplementation).toLowerCase(), rpcUrlEnv: "ROUTER_INBOUND_EVIDENCE_RPC_URL" },
   };

@@ -159,6 +159,9 @@ reviewer は全て Codex CLI `gpt-6.3-astra`（read-only）。
 | R-b（P-T2a の分）1 回目 | 2026-12-16 | **REVISE**（必須 4、推奨 4、細部 3）。必須: 混ざった network の拒否が、表を渡さない読み取りと合成モードで抜ける。予算の区分と facilitator の鍵が対象に無い。禁じる環境変数に、送信の鍵・Tempo の RPC・レールの有効化が無い。mainnet の形の読み取りが印を自分で確かめていない。全て反映 |
 | R-b（P-T2a の分）2 回目 | 2026-12-16 | **REVISE**（必須 3、推奨 2、細部 1）。必須: 証跡の読み取りの欄の鍵が対象に無い。testnet の読み取りの本体を直接呼ぶと印の検査を通らない。合成モードの例外は設計が認めていない（合成モードでも受信の credential は facilitator に送られる）。全て反映（例外は外した） |
 | R-b（P-T2a の分）3 回目 | 2026-12-17 | **APPROVE**（必須なし、推奨なし、細部 1）。変更の前後の読み取り結果を 248 通りで比べ、差なし |
+| R-b（P-T2b の分）1 回目 | 2026-12-17 | **REVISE**（必須 3、推奨 4、細部 1）。必須: 設計が求める死活確認の口が無い。経路の一覧が内部の URL を返す。直接起動の拒否と起動が、設定を別々に読む。全て反映 |
+| R-b（P-T2b の分）2 回目 | 2026-12-17 | **REVISE**（必須 1、推奨 2、細部 2）。必須: 束との照合が見るプロファイルと、部品を組むプロファイルが別。照合を 1 つの関数にまとめ、設定の読み取りと合成の両方が通る形に直した |
+| R-b（P-T2b の分）3 回目 | 2026-12-17 | **APPROVE**（必須なし、推奨なし、細部 2）。細部の 1 つ（env の名前の拒否が、env を読む前であることを記録つきの Proxy で確かめる試験）は未対応。P-T9a で起動の入口の試験と一緒に足す |
 
 P-T1 で触ったファイル: 新規 `docs/mainnet-public-i1-records.md`、`src/core/mainnet-records.ts`、`src/shared/facilitator-profile.ts`、`tests/unit/mainnet-facilitator-profile.test.ts`、`tests/unit/mainnet-records.test.ts`（最後の 1 つはタスクの表に無い追加。記録の決まりの型の試験）。既存の試験の期待は変えていない。
 
@@ -179,3 +182,19 @@ P-T2a で変えた既存の試験:
 | `tests/fixtures/known-networks.ts` | 合成の network に `environment: "testnet"` | 表の `environment` |
 
 P-T2a の後の全体の試験: 型は通る。5,802 件のうち 5,733 件が通り、落ちたのは 4 件（`guarded-transport` の 3 件と、上の「既知のゆらぎ」の 1 件）。mainnet の形の設定は、試験用の束でも、上流の一覧（P-T7）と上限（P-T8）の仮の拒否で止まる。
+
+P-T2b で触ったファイル: `src/main.ts`、`src/core/orchestrator.ts`、`src/http/app.ts`、新規 `tests/unit/mainnet-compose.test.ts`。タスクの表に無い追加: `src/config-mainnet.ts`（principal の読み取り、束との照合の関数、内部の URL の env の拒否）、`src/config.ts`（principal の解析の export だけ）、`tests/fixtures/mainnet-shape-config.ts`。`src/core/budget.ts` と `tools/remote-mcp.ts` は触っていない（静的な予算を作らない分岐は core の側。MCP の口は P-T9a・P-T10）。既存の試験の期待は変えていない。
+
+P-T2b で決めたこと:
+
+- mainnet の形の HTTP の口は、署名を返す購入の入口・経路の一覧・死活確認（`GET /healthz`、応答は `{"status":"ok"}` だけ）。どれも認証の後ろ（Router は loopback だけで待ち、呼ぶのは手前の proxy と監視）。認証の無い要求は、どの道でも同じ 401。ほかの口（見積もり、購入、状態、秘匿、MCP、標準の x402 の入口）は無く、知らない道と同じ 404。
+- 内部の URL（`ROUTER_CANONICAL_BASE_URL`）は mainnet の形では使わない。与えたら拒む。一覧の URL は公開の https の URL からだけ作る。
+- 束との照合（`assertMainnetConfigMatchesConstants`）は、設定の読み取りと、部品を組む直前の両方が通る。部品は、照合を通ったプロファイルそのものからだけ組む。
+- 拒否の順: 本番の束と直接起動の拒否は、秘密の env を読む前。上流の一覧と上限の仮の拒否は、行ごとの検査（token の長さなど）の後（値は結果に持たない）。
+
+**後のタスクで閉じる項目**（R-b の指摘）:
+
+- **P-T9a**: 配備で使う起動の入口（`tools/remote-router-process.ts`）は、直接起動の拒否（`startRouterDirect`）を通らない。`tools/rails-entry.ts` は、Router の設定の拒否より前に鍵を読み、送信の部品を組める。今は本番の束が mainnet を拒むので起動できないが、P-T9a で、設定の種別を鍵より先に見る形にする。process の env `SUBETHA_X402_OUTBOUND_NETWORK` も network を名指す（同じ入口の検査の対象）。
+- **P-T10**: 手前の proxy の principal を配る。死活確認も認証の後ろなので、監視の側もこの値を持つ。
+
+P-T2b の後の全体の試験: 型は通る。5,843 件のうち 5,774 件が通り、落ちたのは 4 件（`guarded-transport` の 3 件と、既知のゆらぎの `sign-diagnostics-entry` の 1 件）。途中の実行で `tests/wire/router-drain.test.ts` の 1 件が全体の実行でだけ落ちた（単独では 3 回とも通る。負荷のゆらぎ）。
