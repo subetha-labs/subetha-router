@@ -994,7 +994,7 @@ export function subjectMismatches(response: Record<string, unknown>, planned: Pl
     const extra = isRecord(o["extra"]) ? o["extra"] : {};
     expect(`${label}.extra.fundsMoveOnCredential`, extra["fundsMoveOnCredential"], false);
     expect(`${label}.extra.challengeNonce = quoteId`, extra["challengeNonce"], subject["quoteId"]);
-    const known = knownAssetOf(knownNetworkOf(KNOWN_NETWORKS, planned.source.network) ?? { network: "", family: "evm", inbound: [], outbound: [], assets: [] }, planned.source.asset);
+    const known = knownAssetOf(knownNetworkOf(KNOWN_NETWORKS, planned.source.network) ?? { network: "", family: "evm", environment: "testnet", inbound: [], outbound: [], assets: [] }, planned.source.asset);
     if (known?.domain === undefined) problems.push(`${label}: the table has no EIP-712 domain for the planned asset`);
     else {
       expect(`${label}.extra.name (table domain)`, extra["name"], known.domain.name);

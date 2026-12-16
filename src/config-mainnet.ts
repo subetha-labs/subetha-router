@@ -1,0 +1,572 @@
+/**
+ * mainnet の形の設定（`docs/mainnet-public-i1-design.md` §1.1〜§1.4、タスク P-T2a）。
+ *
+ * - **testnet の型（`RouterConfig`・`RuntimeConfig`）とは別の型**（`MainnetRouterConfig`・`MainnetRuntimeConfig`）。既存の読む側は testnet の型だけを見る
+ *   （合わせ込みは P-T2b）。`parseRouterConfig`／`loadRuntimeConfig` は `router.environment: "mainnet"` を testnet の解析の前に振り分け、ここの検査を通す。
+ *   通っても testnet の型にはしない（拒む）。mainnet の形を読むのは `loadMainnetRuntimeConfig` か、種別で分かれた結果を返す `loadDeploymentRuntimeConfig`。
+ * - **本番の拒否**: 束に mainnet の形が無ければ（本番の束）、設定の中身も env も読む前に `mainnet is not enabled` で拒む（P-T13 まで）。
+ * - 設計 §1.1 の表の各行は、それぞれ別の検査で、別の文言の `ConfigError`（`mainnet shape ...`）。値（URL・token・アドレス）はメッセージに出さない。
+ * - **仮の拒否**: 上流の一覧（P-T7）と上限の検査（P-T8）はまだ無いので、ほかの検査が全て通った後に `mainnet shape is not yet supported: ...` で拒む。
+ *   P-T2a の間は、どの束でも mainnet の形の設定は読み込みに成功しない（意図どおり）。
+ */
+import { REFUND_OPERATOR_TOKEN_MIN_BYTES } from "./http/refund-operator.js";
+import {
+  ConfigError,
+  KNOWN_NETWORKS,
+  MAX_TIMER_DURATION_MS,
+  assertAbsoluteHttpUrl,
+  parseHandover,
+  parsePort,
+  parseRefunds,
+  readConfigDocument,
+  refuseMainnetWithoutShape,
+  routerEnvironmentOf,
+  testnetRuntimeConfigOfDocument,
+  validateTermsAgainstTable,
+  type HandoverConfig,
+  type HandoverProfile,
+  type HandoverSourceRule,
+  type HandoverX402Profile,
+  type HttpConfig,
+  type RefundsConfig,
+  type RuntimeConfig,
+  type RuntimeConfigOptions,
+} from "./config.js";
+import { PRODUCTION_DEPLOYMENT_CONSTANTS, type DeploymentConstants, type MainnetShapeConstants } from "./deployment-constants.js";
+import { eip3009DomainOfTable, type Eip3009Domain } from "./shared/eip3009.js";
+import { evmChainIdOf, knownAssetOf, knownNetworkOf, type KnownNetwork } from "./shared/networks.js";
+import {
+  SUBETHA_EXACT_ETH_PRICE_AT_ENV,
+  SUBETHA_EXACT_ETH_PRICE_ENV,
+  SUBETHA_EXACT_FACILITATOR_URL_ENV,
+  SUBETHA_EXACT_OFFER_SECONDS_ENV,
+  SUBETHA_EXACT_SETTLE_FACILITATOR_URL_ENV,
+  SUBETHA_EXACT_SETTLE_TOKEN_FILE_ENV,
+  SUBETHA_EXACT_TOKEN_FILE_ENV,
+} from "./shared/subetha-exact.js";
+
+/** mainnet の形の Router の設定（`router` の節）。 */
+export interface MainnetRouterConfig {
+  readonly environment: "mainnet";
+  /** 検査に使った束の名前。 */
+  readonly constantsId: string;
+  /** この口の設定。プロファイルはちょうど 1 つ（`profile`）。上流の一覧（`handover.upstreams`）は P-T7 が足す。 */
+  readonly handover: HandoverConfig;
+  readonly profile: HandoverX402Profile;
+  readonly refunds: RefundsConfig & { readonly policy: "manual"; readonly contact: string };
+  /** journal の配備の id（設計 §2.4。16 バイトの小文字の hex）。 */
+  readonly deploymentId: string;
+  /** 受信の資産の EIP-3009 domain（設計 §1.3。表が権威）。 */
+  readonly inboundDomain: Eip3009Domain;
+}
+
+/** `x402.inboundEvidence["<network>"]`（設計 §2.2）。 */
+export interface InboundEvidenceConfig {
+  readonly network: string;
+  readonly confirmations: number;
+  readonly pollMs: number;
+  readonly budgetMs: number;
+  readonly searchReserveMs: number;
+  readonly rpcTimeoutMs: number;
+  readonly blockSkewToleranceSeconds: number;
+  readonly logWindowBlocks: number;
+  readonly logChunkBlocks: number;
+  readonly maxAncestryBlocks: number;
+  readonly expectedImplementation: string;
+}
+
+/** mainnet の形のランタイム構成。**秘密の値は持たない**（token と RPC の URL は env の名前だけ。値は合成が env から読む）。 */
+export interface MainnetRuntimeConfig {
+  readonly environment: "mainnet";
+  readonly router: MainnetRouterConfig;
+  readonly http: HttpConfig & { readonly x402EntryBaseUrl: string; readonly refundOperatorPort: number };
+  readonly journalPath: string;
+  readonly inboundFacilitator: { readonly network: string; readonly kind: "x402"; readonly url: string; readonly tokenEnv: string };
+  readonly inboundEvidence: InboundEvidenceConfig & { readonly rpcUrlEnv: string };
+}
+
+/** 種別で分かれた読み込みの結果（P-T2b の合成が使う）。testnet の側は今の `RuntimeConfig` のまま。 */
+export type DeploymentRuntimeConfig = { readonly environment: "testnet"; readonly config: RuntimeConfig } | { readonly environment: "mainnet"; readonly config: MainnetRuntimeConfig };
+
+/**
+ * mainnet の形で与えてはいけない env（設計 §1.1 の表の 2 行目）: SubEtha の facilitator、`subetha-exact` の全て（`ROUTER_SUBETHA_EXACT_` で始まるものも全て）、
+ * 84532 の x402 受信の facilitator、MPP の受信、Solana の RPC。
+ */
+export const MAINNET_FORBIDDEN_ENV: readonly string[] = Object.freeze([
+  "ROUTER_SUBETHA_FACILITATOR_URL",
+  SUBETHA_EXACT_FACILITATOR_URL_ENV,
+  SUBETHA_EXACT_TOKEN_FILE_ENV,
+  SUBETHA_EXACT_OFFER_SECONDS_ENV,
+  SUBETHA_EXACT_SETTLE_FACILITATOR_URL_ENV,
+  SUBETHA_EXACT_SETTLE_TOKEN_FILE_ENV,
+  SUBETHA_EXACT_ETH_PRICE_ENV,
+  SUBETHA_EXACT_ETH_PRICE_AT_ENV,
+  "ROUTER_X402_INBOUND_FACILITATOR_URL",
+  "ROUTER_MPP_INBOUND_SECRET",
+  "ROUTER_MPP_INBOUND_OFFER_SECONDS",
+  "ROUTER_MPP_INBOUND_RPC_URL",
+  "ROUTER_SOLANA_RPC_URL",
+]);
+const MAINNET_FORBIDDEN_ENV_PREFIX = "ROUTER_SUBETHA_EXACT_";
+
+/**
+ * mainnet の形で与えてはいけない Router の process の入力（`tools/rails-entry.ts` の `routerProcessCapabilitiesOf` が読む）: MPP の送信鍵、Tempo の RPC、
+ * Solana の送信鍵。どれも段階 A に無いレールの能力を作る。設定の検査は、これらが env に**ある**ことを拒む。
+ * なお、process の入口（`tools/remote-router-process.ts`）は設定を読む前に鍵を読む。その順序の拒否は入口の門（後のタスク）が受け持つ。
+ */
+export const MAINNET_FORBIDDEN_PROCESS_ENV: readonly string[] = Object.freeze(["SUBETHA_OUTBOUND_MPP_KEY", "SUBETHA_TEMPO_RPC_URL", "SUBETHA_OUTBOUND_SOLANA_KEY"]);
+/**
+ * 多レールの有効化（`tools/rails-entry.ts` の `activationFromEnv`）。空でない値は全て、段階 A に無い testnet のレール（Arc・Solana・EVM testnet・SubEtha・
+ * Base Sepolia の facilitator）を有効にするか、形の違う値として起動を止める。mainnet の形が許すレールは無いので、空でない値を拒む（空 = 何も有効にしない）。
+ */
+export const RAILS_ACTIVATION_ENV_NAME = "SUBETHA_RAILS_ACTIVATION";
+
+/**
+ * 仮の拒否（タスク P-T2a）の順の一覧。それぞれ別に外す: 上流の一覧の検査ができたら P-T7 が `upstream allowlist` を、上限の検査ができたら P-T8 が
+ * `limits` を一覧から外す。試験が各々を直接呼べるように export する（本番の拒否を飛ばす道は export しない）。
+ */
+export const MAINNET_SHAPE_PENDING_REFUSALS: readonly { readonly name: "upstream allowlist" | "limits"; readonly refuse: () => void }[] = Object.freeze([
+  Object.freeze({ name: "upstream allowlist" as const, refuse: refuseUpstreamAllowlistUntilSupported }),
+  Object.freeze({ name: "limits" as const, refuse: refuseLimitsUntilSupported }),
+]);
+
+/** mainnet の形の `router` が持てる欄。 */
+const MAINNET_ROUTER_KEYS: readonly string[] = Object.freeze(["environment", "routes", "handover", "refunds", "deploymentId"]);
+/** mainnet の形の `router` に書いてはいけない欄（設計 §1.1 の表の 1 行目）。 */
+const MAINNET_FORBIDDEN_ROUTER_KEYS: readonly string[] = Object.freeze(["dynamic", "private", "budget", "approvalTtlMs"]);
+/** 文書の節のうち mainnet の形で使わないもの。 */
+const MAINNET_FORBIDDEN_SECTIONS: readonly string[] = Object.freeze(["synthetic", "subethaExact"]);
+const MAINNET_X402_KEYS: readonly string[] = Object.freeze(["inboundFacilitators", "inboundEvidence", "upstreams"]);
+const LOOPBACK_LISTEN_HOSTS: ReadonlySet<string> = Object.freeze(new Set(["127.0.0.1", "::1"]));
+const LOOPBACK_URL_HOSTS: ReadonlySet<string> = Object.freeze(new Set(["127.0.0.1", "localhost", "[::1]"]));
+const DEPLOYMENT_ID_PATTERN = /^[0-9a-f]{32}$/;
+const ADDRESS_PATTERN = /^0x[0-9a-fA-F]{40}$/;
+const INBOUND_EVIDENCE_INT_KEYS = ["confirmations", "pollMs", "budgetMs", "searchReserveMs", "rpcTimeoutMs", "blockSkewToleranceSeconds", "logWindowBlocks", "logChunkBlocks", "maxAncestryBlocks"] as const;
+const INBOUND_EVIDENCE_MS_KEYS: readonly string[] = Object.freeze(["pollMs", "budgetMs", "searchReserveMs", "rpcTimeoutMs"]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** `parseRouterConfig`／`loadRuntimeConfig` が、mainnet の形の検査を通った設定を testnet の型にしない時の拒否。 */
+export function mainnetConfigNotTestnetError(): ConfigError {
+  return new ConfigError('router.environment "mainnet" cannot be read as a testnet config (use loadMainnetRuntimeConfig or loadDeploymentRuntimeConfig)');
+}
+
+/**
+ * mainnet の形の `router` の節を読む（設計 §1.1 の表の、`router` の節に関わる行）。本番の束は最初に拒む。最後に仮の拒否（上流の一覧・上限）。
+ * P-T2a の間は成功しない。
+ */
+export function parseMainnetRouterConfig(raw: unknown, constants: DeploymentConstants, networks: readonly KnownNetwork[] = KNOWN_NETWORKS): MainnetRouterConfig {
+  const shape = refuseMainnetWithoutShape(constants);
+  const router = mainnetRouterConfigOf(raw, shape, constants.id, networks);
+  refuseNotYetSupported();
+  return router;
+}
+
+/**
+ * 仮の拒否（タスク P-T2a）。それぞれ別に外す: 上流の一覧の検査ができたら P-T7 が 1 つ目を、上限の検査ができたら P-T8 が 2 つ目を外す。
+ */
+function refuseNotYetSupported(): void {
+  for (const pending of MAINNET_SHAPE_PENDING_REFUSALS) pending.refuse();
+}
+
+function refuseUpstreamAllowlistUntilSupported(): void {
+  throw new ConfigError("mainnet shape is not yet supported: upstream allowlist (handover.upstreams is checked from task P-T7)");
+}
+
+function refuseLimitsUntilSupported(): void {
+  throw new ConfigError("mainnet shape is not yet supported: limits (the approved limits are checked from task P-T8)");
+}
+
+/** 参照する network と資産の綴りの検査（設計 §1.1 の表の 4 行目）。 */
+function assertMainnetReference(at: string, record: Record<string, unknown>, shape: MainnetShapeConstants, networks: readonly KnownNetwork[]): void {
+  const network = record["network"];
+  if (typeof network !== "string") return; // 形の欠けは、後の解析が今の文言で拒む。
+  const entry = knownNetworkOf(networks, network);
+  if (entry === undefined || entry.environment !== shape.networkEnvironment) {
+    throw new ConfigError(`mainnet shape: ${at}.network is not a mainnet network in the network table`);
+  }
+  if (network !== shape.network) {
+    throw new ConfigError(`mainnet shape: ${at}.network is not the approved network`);
+  }
+  const asset = record["asset"];
+  if (typeof asset !== "string") return;
+  const known = knownAssetOf(entry, asset);
+  // 予算の勘定は綴りを区別する（`budget.ts`）ので、表と 1 文字も違わないこと（大文字小文字も）。
+  if (known === undefined || known.id !== asset) {
+    throw new ConfigError(`mainnet shape: ${at}.asset must be spelled exactly as in the network table`);
+  }
+  if (asset !== shape.usdc.asset) {
+    throw new ConfigError(`mainnet shape: ${at}.asset is not the approved asset`);
+  }
+}
+
+function mainnetRouterConfigOf(raw: unknown, shape: MainnetShapeConstants, constantsId: string, networks: readonly KnownNetwork[]): MainnetRouterConfig {
+  if (!isRecord(raw)) throw new ConfigError("router must be an object");
+  // 印は省けない（省略・testnet の設定を mainnet の検査に通して読まない）。
+  if (raw["environment"] !== "mainnet") {
+    throw new ConfigError('mainnet shape requires router.environment "mainnet" (omitted or "testnet" is a testnet config)');
+  }
+  // 1. 静的 route は無い（設計 §1.1: 欄は明示し、空の object）。
+  const routes = raw["routes"];
+  if (routes === undefined) {
+    throw new ConfigError("mainnet shape requires router.routes to be present as an empty object");
+  }
+  if (!isRecord(routes) || Object.keys(routes).length !== 0) {
+    throw new ConfigError("mainnet shape requires router.routes to be empty");
+  }
+  // 1. 動的・秘匿・静的の予算・承認の期限は持たない。
+  for (const key of MAINNET_FORBIDDEN_ROUTER_KEYS) {
+    if (Object.hasOwn(raw, key)) throw new ConfigError(`mainnet shape forbids router.${key}`);
+  }
+  for (const key of Object.keys(raw)) {
+    if (!MAINNET_ROUTER_KEYS.includes(key)) throw new ConfigError(`mainnet shape: router.${key} is not a known field`);
+  }
+  // 3. この口は必須で、プロファイルはちょうど 1 つ（pay usdc・rail x402・入口 usdc）。
+  const handover = raw["handover"];
+  if (handover === undefined) throw new ConfigError("mainnet shape requires router.handover");
+  if (!isRecord(handover)) throw new ConfigError("handover must be an object when present");
+  const rawProfiles = handover["profiles"];
+  if (!Array.isArray(rawProfiles) || rawProfiles.length !== 1) {
+    throw new ConfigError("mainnet shape requires exactly one handover profile");
+  }
+  const rawProfile: unknown = rawProfiles[0];
+  if (!isRecord(rawProfile)) throw new ConfigError("handover.profiles[0] must be an object");
+  if (rawProfile["pay"] !== shape.handoverProfile.pay) {
+    throw new ConfigError(`mainnet shape: the handover profile must have pay "${shape.handoverProfile.pay}"`);
+  }
+  if (rawProfile["rail"] !== undefined && rawProfile["rail"] !== shape.handoverProfile.rail) {
+    throw new ConfigError(`mainnet shape: the handover profile must have rail "${shape.handoverProfile.rail}"`);
+  }
+  if (rawProfile["entry"] !== undefined && rawProfile["entry"] !== shape.handoverProfile.entry) {
+    throw new ConfigError(`mainnet shape: the handover profile must have entry "${shape.handoverProfile.entry}"`);
+  }
+  // 4. 参照する network は全て表で mainnet、資産の綴りは表と同じ（受信・送信・この口の予算の区分）。
+  const source = isRecord(rawProfile["source"]) ? rawProfile["source"] : {};
+  const destination = isRecord(rawProfile["destination"]) ? rawProfile["destination"] : {};
+  assertMainnetReference("handover.profiles[0].source", source, shape, networks);
+  assertMainnetReference("handover.profiles[0].destination", destination, shape, networks);
+  const budget = isRecord(handover["budget"]) ? handover["budget"] : {};
+  const buckets: unknown[] = Array.isArray(budget["buckets"]) ? budget["buckets"] : [];
+  buckets.forEach((bucket, index) => {
+    if (isRecord(bucket)) assertMainnetReference(`handover.budget.buckets[${index}]`, bucket, shape, networks);
+  });
+  // 束そのものの組み合わせ（chain id）。
+  if (evmChainIdOf(shape.network) !== shape.chainId) {
+    throw new ConfigError("mainnet shape: chain id mismatch between the approved network and the approved constants");
+  }
+  // EIP-3009 の domain（設計 §1.3）: 受信の資産の domain は表から。表に無ければ起動しない。束・プロファイルの値と違えば `domain mismatch`。
+  const inboundDomain = eip3009DomainOfTable(networks, shape.network, shape.usdc.asset);
+  if (inboundDomain === undefined) {
+    throw new ConfigError("mainnet shape: the x402 inbound asset has no EIP-712 domain in the network table");
+  }
+  if (inboundDomain.name !== shape.usdc.domain.name || inboundDomain.version !== shape.usdc.domain.version) {
+    throw new ConfigError("mainnet shape: domain mismatch between the network table and the approved constants");
+  }
+  const rawDomain = destination["tokenDomain"];
+  if (isRecord(rawDomain) && (rawDomain["name"] !== inboundDomain.name || rawDomain["version"] !== inboundDomain.version)) {
+    throw new ConfigError("mainnet shape: handover.profiles[0].destination.tokenDomain domain mismatch with the network table");
+  }
+  // 6. 上流の一覧は必須（中身の検査は P-T7）。
+  if (handover["upstreams"] === undefined) {
+    throw new ConfigError("mainnet shape requires handover.upstreams (the approved upstream allowlist)");
+  }
+  // 署名を返す形の解析（設計 §1.2）: 買い手の network と資産は束から（testnet は Base Sepolia のまま）。
+  const tableEntry = knownNetworkOf(networks, shape.network);
+  const sourceRule: HandoverSourceRule = {
+    network: shape.network,
+    label: "approved mainnet",
+    assetOf: (pay) => (pay === shape.handoverProfile.pay && tableEntry !== undefined ? knownAssetOf(tableEntry, shape.usdc.asset) : undefined),
+  };
+  const { upstreams: _upstreams, ...handoverRest } = handover;
+  const parsedHandover = parseHandover(handoverRest, {}, undefined, sourceRule);
+  const profile = parsedHandover.profiles[0];
+  if (profile === undefined || profile.rail !== "x402" || profile.entry !== shape.handoverProfile.entry || profile.sourceRail !== "x402") {
+    throw new ConfigError("mainnet shape requires exactly one handover profile");
+  }
+  validateTermsAgainstTable("handover.profiles[0].source", { direction: "inbound", rail: profile.sourceRail, network: profile.source.network, asset: profile.source.asset, decimals: profile.source.decimals, ...(profile.source.payTo === undefined ? {} : { payTo: profile.source.payTo }) }, networks);
+  validateTermsAgainstTable("handover.profiles[0].destination", { direction: "outbound", rail: profile.rail, network: profile.destination.network, asset: profile.destination.asset, decimals: profile.destination.decimals, tokenDomain: profile.destination.tokenDomain }, networks);
+  if (profile.destination.scheme !== shape.scheme) {
+    throw new ConfigError(`mainnet shape: handover.profiles[0].destination.scheme must be "${shape.scheme}"`);
+  }
+  // 5. 手数料の決まりは承認した値と同じ。
+  if (profile.fee.flat !== shape.fee.flat || profile.fee.bps !== shape.fee.bps || profile.fee.min !== shape.fee.min) {
+    throw new ConfigError("mainnet shape: handover.profiles[0].fee must equal the approved fee rule");
+  }
+  // 7. 返金の方針は manual、連絡先は承認した値。
+  if (raw["refunds"] === undefined) throw new ConfigError('mainnet shape requires router.refunds.policy "manual"');
+  const refunds = parseRefunds(raw["refunds"]);
+  if (refunds.policy !== shape.refunds.policy || refunds.contact === undefined) {
+    throw new ConfigError('mainnet shape requires router.refunds.policy "manual"');
+  }
+  if (refunds.contact !== shape.refunds.contact) {
+    throw new ConfigError("mainnet shape: router.refunds.contact must be the approved contact");
+  }
+  // journal の配備の id（設計 §2.4。形だけ。journal との照合は P-T4a）。
+  const deploymentId = raw["deploymentId"];
+  if (typeof deploymentId !== "string" || !DEPLOYMENT_ID_PATTERN.test(deploymentId)) {
+    throw new ConfigError("mainnet shape requires router.deploymentId (32 lowercase hex characters)");
+  }
+  return {
+    environment: "mainnet",
+    constantsId,
+    handover: parsedHandover,
+    profile,
+    refunds: { policy: "manual", contact: refunds.contact },
+    deploymentId,
+    inboundDomain,
+  };
+}
+
+/** 受信の facilitator（設計 §1.1 の表の最後の行、§5）: ちょうど 1 つ、束の loopback の origin、URL に秘密なし。 */
+function parseMainnetInboundFacilitator(raw: unknown, shape: MainnetShapeConstants, networks: readonly KnownNetwork[]): MainnetRuntimeConfig["inboundFacilitator"] {
+  const network = shape.network;
+  if (!isRecord(raw) || Object.keys(raw).length !== 1 || !Object.hasOwn(raw, network)) {
+    throw new ConfigError(`mainnet shape requires exactly x402.inboundFacilitators["${network}"]`);
+  }
+  const value = raw[network];
+  if (!isRecord(value)) throw new ConfigError(`mainnet shape requires exactly x402.inboundFacilitators["${network}"]`);
+  for (const key of Object.keys(value)) {
+    if (key !== "kind" && key !== "url") throw new ConfigError(`mainnet shape: x402.inboundFacilitators["${network}"].${key} is not a known field`);
+  }
+  const kind = value["kind"];
+  if (kind !== shape.inboundFacilitator.kind || kind !== knownNetworkOf(networks, network)?.x402Facilitator) {
+    throw new ConfigError(`mainnet shape: the inbound facilitator kind must be "${shape.inboundFacilitator.kind}"`);
+  }
+  const text = value["url"];
+  let url: URL;
+  try {
+    if (typeof text !== "string") throw new Error("not a string");
+    url = new URL(text);
+  } catch {
+    throw new ConfigError("mainnet shape: the inbound facilitator URL must be an absolute URL");
+  }
+  // 秘密は header で渡す（token の env）。URL の path・query・userinfo・fragment は持たない（`?`・`#` は空でも拒む）。
+  const approved = new URL(shape.inboundFacilitator.origin);
+  if (approved.protocol !== "http:" || !LOOPBACK_URL_HOSTS.has(approved.hostname)) {
+    throw new ConfigError("mainnet shape: the approved inbound facilitator origin is not a loopback origin");
+  }
+  if (url.origin !== approved.origin) {
+    throw new ConfigError("mainnet shape: the inbound facilitator URL must be the approved loopback origin");
+  }
+  // 秘密は header で渡す（token の env）。**書かれた文字列そのもの**が承認した origin の綴り（末尾の `/` は 1 つまで）であること:
+  // 正規化で消える path（`/secret/..`）・userinfo・query・fragment を、解析の後の値では見逃さない。
+  if (text !== approved.origin && text !== `${approved.origin}/`) {
+    throw new ConfigError(`mainnet shape: the inbound facilitator URL must not carry a path, query, fragment or userinfo (the token goes in ${shape.inboundFacilitator.tokenEnv})`);
+  }
+  return { network, kind: shape.inboundFacilitator.kind, url: url.origin, tokenEnv: shape.inboundFacilitator.tokenEnv };
+}
+
+/** 受信の証拠の設定（設計 §2.2）。形だけを検査する（使うのは P-T3 以降）。 */
+/** 受信の証拠の節だけの解析（export は試験が境界の正規化を直接見るため。束の形を要るので本番の束では呼べない）。 */
+export function parseMainnetInboundEvidence(raw: unknown, shape: MainnetShapeConstants): InboundEvidenceConfig {
+  const network = shape.network;
+  if (!isRecord(raw) || Object.keys(raw).length !== 1 || !Object.hasOwn(raw, network)) {
+    throw new ConfigError(`mainnet shape requires exactly x402.inboundEvidence["${network}"]`);
+  }
+  const value = raw[network];
+  if (!isRecord(value)) throw new ConfigError(`mainnet shape requires exactly x402.inboundEvidence["${network}"]`);
+  for (const key of Object.keys(value)) {
+    if (!(INBOUND_EVIDENCE_INT_KEYS as readonly string[]).includes(key) && key !== "expectedImplementation") {
+      throw new ConfigError(`mainnet shape: x402.inboundEvidence.${key} is not a known field`);
+    }
+  }
+  const ints: Record<string, number> = {};
+  for (const key of INBOUND_EVIDENCE_INT_KEYS) {
+    const field = value[key];
+    if (typeof field !== "number" || !Number.isSafeInteger(field) || field < 1 || (INBOUND_EVIDENCE_MS_KEYS.includes(key) && field > MAX_TIMER_DURATION_MS)) {
+      throw new ConfigError(`mainnet shape: x402.inboundEvidence.${key} must be a positive integer`);
+    }
+    ints[key] = field;
+  }
+  if (ints["searchReserveMs"]! >= ints["budgetMs"]!) {
+    throw new ConfigError("mainnet shape: x402.inboundEvidence.searchReserveMs must be less than budgetMs");
+  }
+  if (ints["maxAncestryBlocks"]! < ints["confirmations"]! - 1) {
+    throw new ConfigError("mainnet shape: x402.inboundEvidence.maxAncestryBlocks must be at least confirmations - 1");
+  }
+  if (ints["logChunkBlocks"]! > ints["logWindowBlocks"]!) {
+    throw new ConfigError("mainnet shape: x402.inboundEvidence.logChunkBlocks must be at most logWindowBlocks");
+  }
+  const implementation = value["expectedImplementation"];
+  if (typeof implementation !== "string" || !ADDRESS_PATTERN.test(implementation) || implementation.toLowerCase() !== shape.usdc.expectedImplementation.toLowerCase()) {
+    throw new ConfigError("mainnet shape: x402.inboundEvidence.expectedImplementation must be the approved USDC implementation");
+  }
+  return {
+    network,
+    confirmations: ints["confirmations"]!,
+    pollMs: ints["pollMs"]!,
+    budgetMs: ints["budgetMs"]!,
+    searchReserveMs: ints["searchReserveMs"]!,
+    rpcTimeoutMs: ints["rpcTimeoutMs"]!,
+    blockSkewToleranceSeconds: ints["blockSkewToleranceSeconds"]!,
+    logWindowBlocks: ints["logWindowBlocks"]!,
+    logChunkBlocks: ints["logChunkBlocks"]!,
+    maxAncestryBlocks: ints["maxAncestryBlocks"]!,
+    // 境界で小文字に揃える（記録の型 `src/core/mainnet-records.ts` は実装のアドレスを小文字で持つ）。
+    expectedImplementation: implementation.toLowerCase(),
+  };
+}
+
+/** loopback の全体（127.0.0.0/8、::1、IPv4 を写した ::ffff:127.x、localhost とその下の名前）。`URL.hostname` の形で受ける。 */
+function isLoopbackHostname(hostname: string): boolean {
+  // 末尾の DNS の点（`localhost.`）は同じ名前。外してから比べる。
+  const host = hostname.toLowerCase().replace(/\.$/, "");
+  if (host === "localhost" || host.endsWith(".localhost") || host === "[::1]") return true;
+  if (/^127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$/.test(host)) return true;
+  // `URL` は `[::ffff:127.0.0.1]` を `[::ffff:7f00:1]` に直す（7f00::/8 の上位）。
+  return /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/.test(host);
+}
+
+function hasEnv(env: Readonly<Record<string, string | undefined>>, name: string): boolean {
+  const value = env[name];
+  return value !== undefined && value !== "";
+}
+
+/**
+ * mainnet の形のランタイム構成を、読んだ文書から作る。順: 本番の拒否（env を読む前）→ `router` の節 → 使わない節 → env の行 → `x402` の節 → 仮の拒否。
+ */
+export function mainnetRuntimeConfigOfDocument(
+  document: Record<string, unknown>,
+  env: Readonly<Record<string, string | undefined>>,
+  options: RuntimeConfigOptions,
+): MainnetRuntimeConfig {
+  const constants = options.constants ?? PRODUCTION_DEPLOYMENT_CONSTANTS;
+  const shape = refuseMainnetWithoutShape(constants);
+  const networks = options.networks ?? KNOWN_NETWORKS;
+  const router = mainnetRouterConfigOf(document["router"], shape, constants.id, networks);
+  for (const key of MAINNET_FORBIDDEN_SECTIONS) {
+    if (Object.hasOwn(document, key)) throw new ConfigError(`mainnet shape forbids the ${key} section`);
+  }
+  // env の行（設計 §1.1 の表の 2・8・9 行目と受信の facilitator の token、証拠の RPC）。値はここで検査するだけで結果に写さない。
+  const mode = env["ROUTER_ADAPTER_MODE"];
+  if (mode !== undefined && mode !== "real") throw new ConfigError("mainnet shape requires ROUTER_ADAPTER_MODE=real");
+  for (const name of MAINNET_FORBIDDEN_ENV) {
+    if (hasEnv(env, name)) throw new ConfigError(`mainnet shape forbids env ${name}`);
+  }
+  for (const name of Object.keys(env)) {
+    if (name.startsWith(MAINNET_FORBIDDEN_ENV_PREFIX) && hasEnv(env, name)) throw new ConfigError(`mainnet shape forbids env ${name}`);
+  }
+  for (const name of MAINNET_FORBIDDEN_PROCESS_ENV) {
+    if (hasEnv(env, name)) throw new ConfigError(`mainnet shape forbids env ${name}`);
+  }
+  // 生の空文字だけが「何も有効にしない」（空白だけの値は `activationFromEnv` が形の違う値として拒むので、ここでも拒む）。
+  if ((env[RAILS_ACTIVATION_ENV_NAME] ?? "") !== "") {
+    throw new ConfigError(`mainnet shape forbids env ${RAILS_ACTIVATION_ENV_NAME} with any rail (the mainnet shape activates none)`);
+  }
+  const host = env["ROUTER_HTTP_HOST"] ?? "127.0.0.1";
+  if (!LOOPBACK_LISTEN_HOSTS.has(host)) throw new ConfigError("mainnet shape: ROUTER_HTTP_HOST must be a loopback address");
+  const port = parsePort(env["ROUTER_HTTP_PORT"], 8500);
+  const canonicalBaseUrl = (env["ROUTER_CANONICAL_BASE_URL"] ?? "http://127.0.0.1:8500").replace(/\/$/, "");
+  try {
+    new URL(canonicalBaseUrl);
+  } catch {
+    throw new ConfigError("ROUTER_CANONICAL_BASE_URL must be an absolute URL");
+  }
+  // 公開の資源の origin は https（canonical に落とさない、loopback の http を受けない）。
+  const entryRaw = env["ROUTER_X402_ENTRY_BASE_URL"];
+  if (entryRaw === undefined || entryRaw === "") {
+    throw new ConfigError("mainnet shape requires ROUTER_X402_ENTRY_BASE_URL (the public https origin; no fallback to ROUTER_CANONICAL_BASE_URL)");
+  }
+  let entry: URL;
+  try {
+    entry = new URL(entryRaw);
+  } catch {
+    throw new ConfigError("mainnet shape: ROUTER_X402_ENTRY_BASE_URL must be an https origin that is not loopback, without path, query, fragment or userinfo");
+  }
+  if (entry.protocol !== "https:" || isLoopbackHostname(entry.hostname) || entry.pathname !== "/" || entry.search !== "" || entry.hash !== "" || entry.username !== "" || entry.password !== "") {
+    throw new ConfigError("mainnet shape: ROUTER_X402_ENTRY_BASE_URL must be an https origin that is not loopback, without path, query, fragment or userinfo");
+  }
+  // 返金の運用者の口（FR-P35）: port と token が無ければ起動しない。
+  const refundRaw = env["ROUTER_REFUND_OPERATOR_PORT"];
+  if (refundRaw === undefined || refundRaw === "") throw new ConfigError("mainnet shape requires ROUTER_REFUND_OPERATOR_PORT");
+  const refundPort = /^[0-9]{1,5}$/.test(refundRaw) ? Number(refundRaw) : Number.NaN;
+  if (!Number.isInteger(refundPort) || refundPort < 1 || refundPort > 65_535 || refundPort === port) {
+    throw new ConfigError("ROUTER_REFUND_OPERATOR_PORT must be an integer in 1..65535 other than ROUTER_HTTP_PORT");
+  }
+  if (Buffer.byteLength(env["ROUTER_REFUND_OPERATOR_TOKEN"] ?? "", "utf8") < REFUND_OPERATOR_TOKEN_MIN_BYTES) {
+    throw new ConfigError(`mainnet shape requires ROUTER_REFUND_OPERATOR_TOKEN (at least ${String(REFUND_OPERATOR_TOKEN_MIN_BYTES)} bytes)`);
+  }
+  const tokenEnv = shape.inboundFacilitator.tokenEnv;
+  if (Buffer.byteLength(env[tokenEnv] ?? "", "utf8") < REFUND_OPERATOR_TOKEN_MIN_BYTES) {
+    throw new ConfigError(`mainnet shape requires ${tokenEnv} (at least ${String(REFUND_OPERATOR_TOKEN_MIN_BYTES)} bytes)`);
+  }
+  const evidenceEnv = shape.evidenceRpcUrlEnv;
+  const evidenceRaw = env[evidenceEnv];
+  if (evidenceRaw === undefined || evidenceRaw === "" || !evidenceRaw.startsWith("https://")) {
+    throw new ConfigError(`mainnet shape requires ${evidenceEnv} (an https URL)`);
+  }
+  assertAbsoluteHttpUrl(evidenceRaw, evidenceEnv, true);
+  // `x402` の節: 受信の facilitator と証拠の設定だけ（静的 route が無いので上流の表は空）。
+  const x402 = document["x402"];
+  if (!isRecord(x402)) throw new ConfigError("mainnet shape requires the x402 section");
+  for (const key of Object.keys(x402)) {
+    if (!MAINNET_X402_KEYS.includes(key)) throw new ConfigError(`mainnet shape: x402.${key} is not a known field`);
+  }
+  const upstreams = x402["upstreams"];
+  if (upstreams !== undefined && (!isRecord(upstreams) || Object.keys(upstreams).length !== 0)) {
+    throw new ConfigError("mainnet shape requires x402.upstreams to be empty (there are no static routes)");
+  }
+  const inboundFacilitator = parseMainnetInboundFacilitator(x402["inboundFacilitators"], shape, networks);
+  const inboundEvidence = parseMainnetInboundEvidence(x402["inboundEvidence"], shape);
+  refuseNotYetSupported();
+  return {
+    environment: "mainnet",
+    router,
+    http: { host, port, canonicalBaseUrl, x402EntryBaseUrl: entry.origin, refundOperatorPort: refundPort },
+    journalPath: env["ROUTER_JOURNAL_PATH"] ?? "runtime/journal.ndjson",
+    inboundFacilitator,
+    inboundEvidence: { ...inboundEvidence, rpcUrlEnv: evidenceEnv },
+  };
+}
+
+/** mainnet の形のランタイム構成を読む（`router.environment: "mainnet"` の設定だけ）。束は選択肢の `constants`（省けば本番の束 = 拒否）。 */
+export function loadMainnetRuntimeConfig(
+  env: Readonly<Record<string, string | undefined>>,
+  readConfigFile: (path: string) => string,
+  options: RuntimeConfigOptions = {},
+): MainnetRuntimeConfig {
+  const document = readConfigDocument(env, readConfigFile);
+  if (routerEnvironmentOf(document["router"]) !== "mainnet") {
+    throw new ConfigError('loadMainnetRuntimeConfig requires router.environment "mainnet"');
+  }
+  return mainnetRuntimeConfigOfDocument(document, env, options);
+}
+
+/** 種別で振り分けて読む（testnet は `loadRuntimeConfig` と同じ結果）。 */
+export function loadDeploymentRuntimeConfig(
+  env: Readonly<Record<string, string | undefined>>,
+  readConfigFile: (path: string) => string,
+  options: RuntimeConfigOptions = {},
+): DeploymentRuntimeConfig {
+  const document = readConfigDocument(env, readConfigFile);
+  if (routerEnvironmentOf(document["router"]) === "mainnet") {
+    return { environment: "mainnet", config: mainnetRuntimeConfigOfDocument(document, env, options) };
+  }
+  return { environment: "testnet", config: testnetRuntimeConfigOfDocument(document, env, options) };
+}
+
+/* ──────────────────────────────────────────────────────────────────────────────
+ * 受取先の除外（設計 §1.4）。純粋関数。合成でのつなぎ込みは P-T2b。
+ * ────────────────────────────────────────────────────────────────────────────── */
+
+export type MainnetRecipientVerdict = { readonly ok: true } | { readonly ok: false; readonly reason: "handover_recipient_is_signer" };
+
+/**
+ * mainnet の形の受取先の検査: この口の受取先は、Router が持つ**全ての** EVM の署名者のアドレス（network を問わない）と違うこと
+ * （testnet の `checkHandoverRecipients` は同じ network の署名者とだけ比べる。testnet の検査は今のまま）。比較は大文字小文字を区別しない。
+ */
+export function checkMainnetHandoverRecipients(recipients: readonly string[], evmSignerAddresses: readonly string[]): MainnetRecipientVerdict {
+  const signers = new Set(evmSignerAddresses.map((address) => address.toLowerCase()));
+  return recipients.some((recipient) => signers.has(recipient.toLowerCase())) ? { ok: false, reason: "handover_recipient_is_signer" } : { ok: true };
+}
+
+/**
+ * 上流の `payTo` として受けないアドレスの集合（小文字、重複なし）: 渡された集合に、この口の**全ての**プロファイルの受取先を足す
+ * （Tempo の `handoverTempoOperatorAddressesOf` と同じ形）。
+ */
+export function mainnetUnacceptedPayToOf(profiles: readonly Pick<HandoverProfile, "source">[], others: readonly string[]): readonly string[] {
+  const recipients = profiles.flatMap((profile) => (profile.source.payTo === undefined ? [] : [profile.source.payTo]));
+  return [...new Set([...others, ...recipients].map((address) => address.toLowerCase()))];
+}

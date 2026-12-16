@@ -156,7 +156,26 @@ reviewer は全て Codex CLI `gpt-6.3-astra`（read-only）。
 | R-a（P-T1 と P-T0 の結果）1 回目 | 2026-12-16 | **REVISE**（必須 3、推奨 5、細部 3）。必須: SDK が chain の読み取りの失敗を「署名が無効」の理由で返すので、無効の一覧から外す。配備の全体の停止が新しい決済も止めること・前提の崩れ方の全ての場合・解除の条件を決める。SDK の理由の漏れを、SDK から独立に抜き出して数える。全て反映 |
 | R-a 2 回目 | 2026-12-16 | **REVISE**（必須 2、推奨 2、細部 2）。1 回目の必須は解決。必須: 足した決済の検査が最初の購入まで止めるので、受け付けと続きに分ける。予約と署名の前の記録に「今の状態が `source_settled`」を条件として足す。全て反映 |
 | R-a 3 回目 | 2026-12-16 | **APPROVE**（必須なし、推奨なし、細部 1）。実際の道での試験（試みの持ち主、再起動）は、計画どおり P-T5b |
+| R-b（P-T2a の分）1 回目 | 2026-12-16 | **REVISE**（必須 4、推奨 4、細部 3）。必須: 混ざった network の拒否が、表を渡さない読み取りと合成モードで抜ける。予算の区分と facilitator の鍵が対象に無い。禁じる環境変数に、送信の鍵・Tempo の RPC・レールの有効化が無い。mainnet の形の読み取りが印を自分で確かめていない。全て反映 |
+| R-b（P-T2a の分）2 回目 | 2026-12-16 | **REVISE**（必須 3、推奨 2、細部 1）。必須: 証跡の読み取りの欄の鍵が対象に無い。testnet の読み取りの本体を直接呼ぶと印の検査を通らない。合成モードの例外は設計が認めていない（合成モードでも受信の credential は facilitator に送られる）。全て反映（例外は外した） |
+| R-b（P-T2a の分）3 回目 | 2026-12-17 | **APPROVE**（必須なし、推奨なし、細部 1）。変更の前後の読み取り結果を 248 通りで比べ、差なし |
 
 P-T1 で触ったファイル: 新規 `docs/mainnet-public-i1-records.md`、`src/core/mainnet-records.ts`、`src/shared/facilitator-profile.ts`、`tests/unit/mainnet-facilitator-profile.test.ts`、`tests/unit/mainnet-records.test.ts`（最後の 1 つはタスクの表に無い追加。記録の決まりの型の試験）。既存の試験の期待は変えていない。
 
 P-T1 の後の全体の試験: 型は通る。5,674 件のうち 5,604 件が通り、落ちたのは 5 件。3 件は P-T0 で認めた `guarded-transport` の 3 件。残りの 2 件（`tests/unit/diagnostics-sink.test.ts` の event loop の遅れの上限、`tests/wire/sign-diagnostics-entry.test.ts` の期限の試験）は時間を測る試験で、単独で走らせると 2 ファイルの 51 件が全て通る（P-T1 の新しいファイルはまだどこからも呼ばれない）。**全体の実行でだけ落ちる時間の試験は、P-T0 の `handover-restart` と同じ扱い**: 単独で走らせて全て通ることを確かめ、名前を記録する。単独でも落ちるものは本物の失敗。
+
+**訂正（P-T2a の時に分かったこと）**: `tests/wire/sign-diagnostics-entry.test.ts` の「送出の後に応答が止まる」の試験は、単独で走らせても、落ちる時と通る時がある（続けて走らせて、半分ほど落ちる回もあった）。2 回の実行の stderr を丸ごと比べる試験で、差は node の内部の stack の行（timer から呼ばれたか、microtask から呼ばれたか）だけ。この増分の変更とは関わらない（P-T1 の時点でも落ちている）。**この 1 件は「既知の、時間によるゆらぎ」として扱う**: 落ちた時は、差が stack の行だけであることを確かめて記録する。試験そのものの直しは、この増分の外。
+
+P-T2a で触ったファイル: 新規 `src/deployment-constants.ts`、`src/config-mainnet.ts`、`tests/fixtures/mainnet-shape-config.ts`、`tests/unit/mainnet-config.test.ts`。変更 `src/shared/networks.ts`（と、買い手のパッケージの写し `packages/payer/src/vendor/networks.ts`。1 バイトも違わない写しを置く決まりのため。タスクの表に無い追加）、`src/config.ts`、`src/shared/eip3009.ts`、`tools/evm-testnets-e2e.ts`（型の欄の追加だけ）。
+
+P-T2a で変えた既存の試験:
+
+| 試験 | 変えたこと | 種類 |
+|---|---|---|
+| `tests/unit/network-table.test.ts` の「mainnet の最初の 1 経路」 | 本番の表で通る → `mixed networks` で拒む | 混ざった network を受ける試験 |
+| `tests/unit/mainnet-first-route.test.ts` | 本番の読み取りが `mixed networks` で拒む。生成した形は生成の結果で確かめ、送信先の桁は表の資産で確かめる | 10 月の実証の試験 |
+| `tests/unit/evm-testnets-table.test.ts` | 表の行の期待に `environment` を足す | 表の `environment` |
+| `tests/unit/dynamic-config.test.ts`、`tests/unit/handover-config.test.ts` | 指紋の変化を確かめる入力の「別の network」を、mainnet の id から testnet の id に替えた（確かめる内容は同じ） | 指紋の fixture |
+| `tests/fixtures/known-networks.ts` | 合成の network に `environment: "testnet"` | 表の `environment` |
+
+P-T2a の後の全体の試験: 型は通る。5,802 件のうち 5,733 件が通り、落ちたのは 4 件（`guarded-transport` の 3 件と、上の「既知のゆらぎ」の 1 件）。mainnet の形の設定は、試験用の束でも、上流の一覧（P-T7）と上限（P-T8）の仮の拒否で止まる。

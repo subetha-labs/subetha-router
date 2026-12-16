@@ -3,6 +3,7 @@
  * `subetha-exact` の受信 adapter にあったものを、x402（EVM）の受信 adapter と共有するために移した（挙動は同じ）。
  */
 import { getAddress, recoverTypedDataAddress, type Hex } from "viem";
+import { evmChainIdOf, knownAssetOf, knownNetworkOf, type KnownNetwork } from "./networks.js";
 
 const HEX32 = /^0x[0-9a-fA-F]{64}$/;
 const DIGITS = /^[0-9]{1,30}$/;
@@ -36,6 +37,19 @@ export interface Eip3009Domain {
   readonly chainId: number;
   /** token の address（`getAddress` で正規化する。形が違えば検査は false）。 */
   readonly verifyingContract: string;
+}
+
+/**
+ * 表（`KnownNetwork`）が権威の EIP-3009 の domain（`docs/mainnet-public-i1-design.md` §1.3）: 名前と版は表の資産の `domain`、chain id は network、
+ * `verifyingContract` は表の資産の id。表に network・資産・domain が無い、または EVM の chain id でなければ `undefined`（呼び出し側が拒む）。
+ */
+export function eip3009DomainOfTable(networks: readonly KnownNetwork[], network: string, asset: string): Eip3009Domain | undefined {
+  const entry = knownNetworkOf(networks, network);
+  if (entry === undefined || entry.family !== "evm") return undefined;
+  const known = knownAssetOf(entry, asset);
+  const chainId = evmChainIdOf(network);
+  if (known?.domain === undefined || chainId === undefined) return undefined;
+  return { name: known.domain.name, version: known.domain.version, chainId, verifyingContract: known.id };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

@@ -65,10 +65,18 @@ export interface KnownAsset {
   readonly rails?: { readonly inbound: readonly InboundRailName[]; readonly outbound: readonly OutboundRailName[] };
 }
 
+/**
+ * 配備の種別（`docs/mainnet-public-i1-design.md` §1.1）。表の各行が持つ。`mainnet` の network は、`router.environment: "mainnet"` の設定（定数の束を通した時だけ）
+ * からしか参照できない（testnet の設定が参照したら `mixed networks` で拒む）。
+ */
+export type DeploymentEnvironment = "testnet" | "mainnet";
+
 export interface KnownNetwork {
   /** CAIP-2。 */
   readonly network: string;
   readonly family: NetworkFamily;
+  /** 配備の種別（必須）。8453 と 4217 が `mainnet`、ほかは `testnet`。 */
+  readonly environment: DeploymentEnvironment;
   /** この network で許す受信レール（`sourceRail`）。 */
   readonly inbound: readonly InboundRailName[];
   /** この network で許す送信レール（静的の `rail`・動的の `rail`）。 */
@@ -82,6 +90,7 @@ export const KNOWN_NETWORKS: readonly KnownNetwork[] = Object.freeze([
   {
     network: "eip155:84532",
     family: "evm",
+    environment: "testnet",
     inbound: ["x402"],
     outbound: ["x402"],
     x402Facilitator: "x402",
@@ -100,6 +109,7 @@ export const KNOWN_NETWORKS: readonly KnownNetwork[] = Object.freeze([
   {
     network: "eip155:42431",
     family: "evm",
+    environment: "testnet",
     inbound: ["mpp"],
     outbound: ["mpp"],
     assets: [{ id: "0x20c0000000000000000000000000000000000000", decimals: 6 }],
@@ -108,6 +118,7 @@ export const KNOWN_NETWORKS: readonly KnownNetwork[] = Object.freeze([
     // Arc testnet（Circle）。送信（S-3）は x402（EIP-3009。送信の設計 §3）。
     network: "eip155:5042002",
     family: "evm",
+    environment: "testnet",
     inbound: ["x402"],
     outbound: ["x402"],
     x402Facilitator: "circle",
@@ -117,6 +128,7 @@ export const KNOWN_NETWORKS: readonly KnownNetwork[] = Object.freeze([
     // Solana devnet。送信（S-4）は x402 の SVM `exact`（送信の設計 §4）。MPP（S-5 受信・S-6 送信。`docs/mpp-solana-design.md` §1.1）も受信・送信とも許す。
     network: "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
     family: "svm",
+    environment: "testnet",
     inbound: ["x402", "mpp"],
     outbound: ["x402", "mpp"],
     x402Facilitator: "x402",
@@ -127,6 +139,7 @@ export const KNOWN_NETWORKS: readonly KnownNetwork[] = Object.freeze([
     // 受信は x402（facilitator kind `x402`: PayAI）、送信は x402（EIP-3009。同じ鍵）。設定生成の既定ではどの route・profile もこの network を使わない。
     network: "eip155:8453",
     family: "evm",
+    environment: "mainnet",
     inbound: ["x402"],
     outbound: ["x402"],
     x402Facilitator: "x402",
@@ -136,6 +149,7 @@ export const KNOWN_NETWORKS: readonly KnownNetwork[] = Object.freeze([
     // Tempo mainnet（同上）。USDC.e（Stargate の bridged USDC）。MPP の受信・送信。設定生成の既定では使わない。
     network: "eip155:4217",
     family: "evm",
+    environment: "mainnet",
     inbound: ["mpp"],
     outbound: ["mpp"],
     assets: [{ id: "0x20C000000000000000000000b9537d11c60E8b50", decimals: 6 }],
@@ -149,6 +163,7 @@ export const KNOWN_NETWORKS: readonly KnownNetwork[] = Object.freeze([
     // Robinhood Chain testnet。Paxos の USDG。`version()` を持たない: domain は `DOMAIN_SEPARATOR()` を name・`1`・chainId・address から再計算して一致を確認。EIP-3009 は facet が受ける。
     network: "eip155:46630",
     family: "evm",
+    environment: "testnet",
     inbound: ["x402"],
     outbound: ["x402"],
     x402Facilitator: "x402",
@@ -158,6 +173,7 @@ export const KNOWN_NETWORKS: readonly KnownNetwork[] = Object.freeze([
     // Arbitrum Sepolia。Circle の USDC（`name()` は `USD Coin`）。
     network: "eip155:421614",
     family: "evm",
+    environment: "testnet",
     inbound: ["x402"],
     outbound: ["x402"],
     x402Facilitator: "x402",
@@ -167,6 +183,7 @@ export const KNOWN_NETWORKS: readonly KnownNetwork[] = Object.freeze([
     // HyperEVM testnet。Circle の ERC-20 USDC（HyperCore の取引用 USDC ではない）。
     network: "eip155:998",
     family: "evm",
+    environment: "testnet",
     inbound: ["x402"],
     outbound: ["x402"],
     x402Facilitator: "x402",
@@ -176,6 +193,7 @@ export const KNOWN_NETWORKS: readonly KnownNetwork[] = Object.freeze([
     // Ethereum Sepolia。Circle の USDC。
     network: "eip155:11155111",
     family: "evm",
+    environment: "testnet",
     inbound: ["x402"],
     outbound: ["x402"],
     x402Facilitator: "x402",

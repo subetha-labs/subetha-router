@@ -51,8 +51,11 @@ import {
   type SubethaExactLimits,
 } from "./shared/subetha-exact.js";
 import { parseEthPrice, parseExactPricing, pricingTermsOf, type EthPrice, type ExactPricingConfig } from "./shared/exact-pricing.js";
+import { PRODUCTION_DEPLOYMENT_CONSTANTS, type DeploymentConstants } from "./deployment-constants.js";
+// mainnet の形の設定は別の型と別の module（`src/config-mainnet.ts`）。ここは `router.environment` で振り分けるだけ（循環 import は関数の中でだけ使う）。
+import { mainnetConfigNotTestnetError, mainnetRuntimeConfigOfDocument, parseMainnetRouterConfig } from "./config-mainnet.js";
 
-interface TermsToValidate {
+export interface TermsToValidate {
   readonly direction: "inbound" | "outbound";
   readonly rail: string;
   readonly network: string;
@@ -68,7 +71,7 @@ interface TermsToValidate {
  * 表との照合（設計 §1）。network・向きとレール・資産・桁・domain・feeAsset・受取先の形。SVM は token program（送信の設計 §1.1）。
  * 違いは `config_invalid`（`ConfigError`）。値はメッセージに出さない（設定の内容を起動ログに写さない）。
  */
-function validateTermsAgainstTable(at: string, terms: TermsToValidate, networks: readonly KnownNetwork[]): void {
+export function validateTermsAgainstTable(at: string, terms: TermsToValidate, networks: readonly KnownNetwork[]): void {
   const entry = knownNetworkOf(networks, terms.network);
   if (entry === undefined) {
     throw new ConfigError(`${at}.network is not a known network`);
@@ -115,6 +118,11 @@ function validateTermsAgainstTable(at: string, terms: TermsToValidate, networks:
 /** `parseRouterConfig` の選択肢。`networks` を渡したときだけ表と照合する。 */
 export interface RouterConfigOptions {
   readonly networks?: readonly KnownNetwork[];
+  /**
+   * 配備の定数の束（`src/deployment-constants.ts`）。**コードからだけ**渡す。省けば本番の束（`router.environment: "mainnet"` を拒む）。
+   * testnet の設定の解析には使わない（結果は束に依らない）。
+   */
+  readonly constants?: DeploymentConstants;
 }
 
 export interface SourceTerms {
@@ -1316,12 +1324,12 @@ function maxHandoverFeeOf(profile: Pick<HandoverProfile, "maxUpstreamAmount" | "
   return computed > min ? computed : min;
 }
 
-/** この口で買い手が払う network（要件 D-6: Base Sepolia だけ）。 */
+/** この口で買い手が払う network（要件 D-6: testnet では Base Sepolia だけ）。 */
 const HANDOVER_SOURCE_NETWORK = "eip155:84532";
 
 /**
  * この口で買い手が払える資産（要件 D-6）: `usdc` は x402 で受ける EIP-712 domain `USDC`/`2` の資産、`zusdc` は `subetha-exact` で受ける資産。
- * アドレスと桁は本番の表（`KNOWN_NETWORKS`）から引く（ここに 2 度書かない）。
+ * アドレスと桁は本番の表（`KNOWN_NETWORKS`）から引く（ここに 2 度書かない）。testnet の選び方は今のまま。mainnet の形は束の資産の id で選ぶ（`src/config-mainnet.ts`）。
  */
 function handoverSourceAssetOf(pay: "usdc" | "zusdc"): KnownAsset | undefined {
   const entry = knownNetworkOf(KNOWN_NETWORKS, HANDOVER_SOURCE_NETWORK);
@@ -1332,7 +1340,19 @@ function handoverSourceAssetOf(pay: "usdc" | "zusdc"): KnownAsset | undefined {
   });
 }
 
-function parseHandoverProfile(value: unknown, index: number, routes: Readonly<Record<string, unknown>>, dynamic: DynamicConfig | undefined): HandoverProfile {
+/**
+ * この口で買い手が払う network と資産の選び方（設計 §1.2）。testnet は Base Sepolia（今のまま）、mainnet の形は定数の束の network と資産
+ * （`src/config-mainnet.ts` が束から作る）。`label` はメッセージに出す network の名前。
+ */
+export interface HandoverSourceRule {
+  readonly network: string;
+  readonly label: string;
+  readonly assetOf: (pay: "usdc" | "zusdc") => KnownAsset | undefined;
+}
+
+const TESTNET_HANDOVER_SOURCE: HandoverSourceRule = Object.freeze({ network: HANDOVER_SOURCE_NETWORK, label: "Base Sepolia", assetOf: handoverSourceAssetOf });
+
+function parseHandoverProfile(value: unknown, index: number, routes: Readonly<Record<string, unknown>>, dynamic: DynamicConfig | undefined, sourceRule: HandoverSourceRule): HandoverProfile {
   const at = `handover.profiles[${index}]`;
   if (!isRecord(value)) {
     throw new ConfigError(`${at} must be an object`);
@@ -1423,16 +1443,16 @@ function parseHandoverProfile(value: unknown, index: number, routes: Readonly<Re
   // `rail: "mpp"` は動的 MPP のプロファイルと同じ関数を通す（`feeAsset`・`maxFee` 必須、`feeMargin` の既定と範囲、`feeAsset = asset`、桁が同じ）。
   const body = parseProfileBody(value, at, rail === "mpp" ? "mpp" : "x402", source, sourceNetwork);
   // 買い手が払える資産は 2 つだけ（要件 D-6）。表の引数が無くても検査する（受信は EIP-3009 の Base Sepolia だけを実装している）。
-  const approved = handoverSourceAssetOf(pay);
+  const approved = sourceRule.assetOf(pay);
   const approvedName = pay === "usdc" ? "USDC" : "zUSDC";
   if (approved === undefined) {
-    throw new ConfigError(`${at}.pay "${pay}" has no Base Sepolia ${approvedName} in the network table`);
+    throw new ConfigError(`${at}.pay "${pay}" has no ${sourceRule.label} ${approvedName} in the network table`);
   }
-  if (body.source.network !== HANDOVER_SOURCE_NETWORK) {
-    throw new ConfigError(`${at}.source.network must be "${HANDOVER_SOURCE_NETWORK}" when pay is "${pay}" (a handover profile is paid with Base Sepolia ${approvedName})`);
+  if (body.source.network !== sourceRule.network) {
+    throw new ConfigError(`${at}.source.network must be "${sourceRule.network}" when pay is "${pay}" (a handover profile is paid with ${sourceRule.label} ${approvedName})`);
   }
-  if (assetKeyOf(HANDOVER_SOURCE_NETWORK, body.source.asset) !== assetKeyOf(HANDOVER_SOURCE_NETWORK, approved.id)) {
-    throw new ConfigError(`${at}.source.asset must be the Base Sepolia ${approvedName} when pay is "${pay}"`);
+  if (assetKeyOf(sourceRule.network, body.source.asset) !== assetKeyOf(sourceRule.network, approved.id)) {
+    throw new ConfigError(`${at}.source.asset must be the ${sourceRule.label} ${approvedName} when pay is "${pay}"`);
   }
   if (body.source.decimals !== approved.decimals) {
     throw new ConfigError(`${at}.source.decimals must be ${String(approved.decimals)} when pay is "${pay}"`);
@@ -1568,7 +1588,7 @@ function requireBoundedInt(source: Record<string, unknown>, key: string, at: str
  * `router.handover`（`docs/credential-handover-design.md` §2、要件 FR-H3・SR-H2）。`router.dynamic`・`router.private` に依らない。
  * Router の送信鍵のアドレスと journal の履歴に対する受取先の検査は合成の時（`isHandoverRecipientDedicated`）。
  */
-function parseHandover(raw: unknown, routes: Readonly<Record<string, RouteConfig>>, dynamic: DynamicConfig | undefined): HandoverConfig {
+export function parseHandover(raw: unknown, routes: Readonly<Record<string, RouteConfig>>, dynamic: DynamicConfig | undefined, sourceRule: HandoverSourceRule = TESTNET_HANDOVER_SOURCE): HandoverConfig {
   const at = "handover";
   if (!isRecord(raw)) {
     throw new ConfigError(`${at} must be an object when present`);
@@ -1583,7 +1603,7 @@ function parseHandover(raw: unknown, routes: Readonly<Record<string, RouteConfig
   if (!Array.isArray(rawProfiles) || rawProfiles.length === 0) {
     throw new ConfigError(`${at}.profiles must be a non-empty array`);
   }
-  const profiles = rawProfiles.map((profile, index) => parseHandoverProfile(profile, index, routes, dynamic));
+  const profiles = rawProfiles.map((profile, index) => parseHandoverProfile(profile, index, routes, dynamic, sourceRule));
   profiles.forEach((profile, index) => {
     if (profiles.findIndex((other) => other.profileId === profile.profileId) !== index) {
       throw new ConfigError(`${at}.profiles[${index}].id repeats another handover profile id`);
@@ -1664,13 +1684,47 @@ function parseDynamic(value: unknown, routes: Readonly<Record<string, unknown>>)
   };
 }
 
-/** allowlist・上限・canonical だけを持つ非秘密の構成ファイル。 */
+/**
+ * `router.environment`（`docs/mainnet-public-i1-design.md` §1.1）。省略時 `testnet`。値を検査するだけで、testnet の解析結果には欄を足さない
+ * （省略した設定の結果・golden・指紋は今と同じ）。`router` が object でなければ `testnet`（今の解析が今の文言で落とす）。
+ */
+export function routerEnvironmentOf(raw: unknown): "testnet" | "mainnet" {
+  if (!isRecord(raw)) return "testnet";
+  const value = raw["environment"];
+  if (value === undefined || value === "testnet") return "testnet";
+  if (value === "mainnet") return "mainnet";
+  throw new ConfigError('router.environment must be "testnet" or "mainnet" when present');
+}
+
+/**
+ * 本番の拒否（設計 §6「組み上がるまで起動しない」。P-T13 まで外さない）: mainnet の形を持たない束（本番の束）では `environment: "mainnet"` を拒む。
+ * 設定・env の中身を読む前に呼ぶ。
+ */
+export function refuseMainnetWithoutShape(constants: DeploymentConstants): NonNullable<DeploymentConstants["mainnetShape"]> {
+  if (constants.mainnetShape === undefined) {
+    throw new ConfigError('router.environment "mainnet" is refused: mainnet is not enabled in this build');
+  }
+  return constants.mainnetShape;
+}
+
+/**
+ * allowlist・上限・canonical だけを持つ非秘密の構成ファイル（testnet の形）。
+ * `router.environment: "mainnet"` は testnet の解析に入る前に振り分ける: 本番の束では拒み、mainnet の形の束では mainnet の検査（`parseMainnetRouterConfig`）を
+ * 全て通す。通っても結果は `RouterConfig`（testnet の型）にはならないので拒む（mainnet の形は `parseMainnetRouterConfig` で読む）。
+ */
 export function parseRouterConfig(raw: unknown, options: RouterConfigOptions = {}): RouterConfig {
+  if (routerEnvironmentOf(raw) === "mainnet") {
+    // 本番の拒否は `parseMainnetRouterConfig` の最初（設定の中身を読む前）。
+    parseMainnetRouterConfig(raw, options.constants ?? PRODUCTION_DEPLOYMENT_CONSTANTS, options.networks ?? KNOWN_NETWORKS);
+    throw mainnetConfigNotTestnetError();
+  }
   const router = parseRouterConfigUnchecked(raw);
   if (options.networks !== undefined) {
     validateRouterConfigAgainstTable(router, options.networks);
     return withDestinationDecimals(router, options.networks);
   }
+  // 表との照合は任意だが、mainnet の network の拒否は任意にしない（設計 §1.1）: 表を渡さない呼び出し（`tools/refunds.ts` など）は本番の表で照らす。
+  assertNoMainnetNetwork(router, KNOWN_NETWORKS);
   return router;
 }
 
@@ -1736,6 +1790,54 @@ export function validateRouterConfigAgainstTable(router: RouterConfig, networks:
       validateTermsAgainstTable(`${at}.destination`, { direction: "outbound", rail: profile.rail, network: profile.destination.network, asset: profile.destination.asset, decimals: profile.destination.decimals, tokenDomain: profile.destination.tokenDomain }, networks);
     }
   });
+  assertNoMainnetNetwork(router, networks);
+}
+
+/**
+ * testnet の設定（この型の設定は全て testnet）は、表で `mainnet` の network を参照できない（`docs/mainnet-public-i1-design.md` §1.1。
+ * 印の無い mainnet の設定を通す例外は作らない）。範囲は network を名指す全ての欄: 静的 route・動的プロファイル（秘匿のプロファイルを含む）・この口の
+ * プロファイルの受信と送信、静的・動的・この口の予算の区分。`x402.inboundFacilitators` と `x402.inboundEvidence` の鍵は `assertNoMainnetX402Keys`。表に無い network は
+ * ここでは見ない（ほかの検査が決める）。ほかの検査の後に置く（既存の拒否の文言を変えない。新しい拒否は、ほかで受け入れられていた設定にだけ出る）。
+ */
+export function assertNoMainnetNetwork(router: RouterConfig, networks: readonly KnownNetwork[]): void {
+  const referenced: { readonly at: string; readonly network: string }[] = [];
+  const buckets = (at: string, budget: BudgetLimits | undefined): void => {
+    (budget?.buckets ?? []).forEach((bucket, index) => referenced.push({ at: `${at}.buckets[${index}]`, network: bucket.network }));
+  };
+  buckets("budget", router.budget);
+  buckets("dynamic.budget", router.dynamic?.budget);
+  buckets("handover.budget", router.handover?.budget);
+  for (const route of Object.values(router.routes)) {
+    referenced.push({ at: `routes.${route.routeId}.source`, network: route.source.network }, { at: `routes.${route.routeId}.destination`, network: route.destination.network });
+  }
+  for (const profile of Object.values(router.dynamic?.profiles ?? {})) {
+    referenced.push({ at: `dynamic.profiles.${profile.profileId}.source`, network: profile.source.network }, { at: `dynamic.profiles.${profile.profileId}.destination`, network: profile.destination.network });
+  }
+  (router.handover?.profiles ?? []).forEach((profile, index) => {
+    referenced.push({ at: `handover.profiles[${index}].source`, network: profile.source.network }, { at: `handover.profiles[${index}].destination`, network: profile.destination.network });
+  });
+  for (const { at, network } of referenced) {
+    if (knownNetworkOf(networks, network)?.environment === "mainnet") {
+      throw new ConfigError(`${at}.network is a mainnet network in a testnet config (mixed networks are not allowed; router.environment is "testnet")`);
+    }
+  }
+}
+
+/**
+ * `x402` の節で鍵が network を名指す欄: `inboundFacilitators`（使わない facilitator でも）と `inboundEvidence`（testnet の解析は読まない）。
+ * 表で mainnet なら testnet の設定では拒む。節・欄が無い、object でない場合は何もしない（形の検査はほかが決める。今の挙動を変えない）。鍵は値として出さない。
+ */
+function assertNoMainnetX402Keys(x402: unknown, networks: readonly KnownNetwork[]): void {
+  if (!isRecord(x402)) return;
+  for (const field of ["inboundFacilitators", "inboundEvidence"] as const) {
+    const section = x402[field];
+    if (!isRecord(section)) continue;
+    Object.keys(section).forEach((network, index) => {
+      if (knownNetworkOf(networks, network)?.environment === "mainnet") {
+        throw new ConfigError(`x402.${field}[#${index + 1}] is a mainnet network in a testnet config (mixed networks are not allowed; router.environment is "testnet")`);
+      }
+    });
+  }
 }
 
 function parseRouterConfigUnchecked(raw: unknown): RouterConfig {
@@ -1779,7 +1881,7 @@ function parseRouterConfigUnchecked(raw: unknown): RouterConfig {
 }
 
 /** 返金の方針（`docs/refund-design.md` §9）。`manual` は返金用の連絡先が必須。知らない欄は拒否する（書き間違いで方針が既定に落ちないように）。 */
-function parseRefunds(raw: unknown): RefundsConfig {
+export function parseRefunds(raw: unknown): RefundsConfig {
   if (!isRecord(raw)) throw new ConfigError("router.refunds must be an object");
   for (const key of Object.keys(raw)) {
     if (key !== "policy" && key !== "contact") throw new ConfigError(`router.refunds.${key} is not a known field`);
@@ -2290,7 +2392,7 @@ function parseOfferSeconds(raw: string | undefined, name: string): number | unde
   return parsed;
 }
 
-function parsePort(raw: string | undefined, fallback: number): number {
+export function parsePort(raw: string | undefined, fallback: number): number {
   if (raw === undefined || raw === "") {
     return fallback;
   }
@@ -2311,13 +2413,12 @@ function parsePort(raw: string | undefined, fallback: number): number {
  */
 export interface RuntimeConfigOptions {
   readonly networks?: readonly KnownNetwork[];
+  /** 配備の定数の束（`RouterConfigOptions.constants` と同じ。コードからだけ渡す。省けば本番の束）。 */
+  readonly constants?: DeploymentConstants;
 }
 
-export function loadRuntimeConfig(
-  env: Readonly<Record<string, string | undefined>>,
-  readConfigFile: (path: string) => string,
-  options: RuntimeConfigOptions = {},
-): RuntimeConfig {
+/** 設定ファイルを読む（env は `ROUTER_CONFIG_PATH` だけを見る）。文言は今の `loadRuntimeConfig` のまま。 */
+export function readConfigDocument(env: Readonly<Record<string, string | undefined>>, readConfigFile: (path: string) => string): Record<string, unknown> {
   const configPath = env["ROUTER_CONFIG_PATH"];
   if (configPath === undefined || configPath === "") {
     throw new ConfigError("ROUTER_CONFIG_PATH is required");
@@ -2331,7 +2432,40 @@ export function loadRuntimeConfig(
   if (!isRecord(document)) {
     throw new ConfigError("config file must contain a JSON object");
   }
+  return document;
+}
 
+/**
+ * testnet の形のランタイム構成（`RuntimeConfig`）。`router.environment: "mainnet"` は testnet の解析の前に振り分け、本番の束では
+ * `mainnet is not enabled` で拒む（ほかの env を読む前）。mainnet の形の束では mainnet の検査を全て通し、通っても `RuntimeConfig` にはしない
+ * （mainnet の形は `loadMainnetRuntimeConfig`／`loadDeploymentRuntimeConfig`。`src/config-mainnet.ts`）。
+ */
+export function loadRuntimeConfig(
+  env: Readonly<Record<string, string | undefined>>,
+  readConfigFile: (path: string) => string,
+  options: RuntimeConfigOptions = {},
+): RuntimeConfig {
+  const document = readConfigDocument(env, readConfigFile);
+  if (routerEnvironmentOf(document["router"]) === "mainnet") {
+    mainnetRuntimeConfigOfDocument(document, env, options);
+    throw mainnetConfigNotTestnetError();
+  }
+  return testnetRuntimeConfigOfDocument(document, env, options);
+}
+
+/**
+ * `loadRuntimeConfig` の testnet の本体。直接呼ばれても印 `mainnet` の文書は testnet として読まない（本番の束では `mainnet is not enabled` を先に、
+ * mainnet の形の束では mainnet の形の型を使う旨で拒む）。
+ */
+export function testnetRuntimeConfigOfDocument(
+  document: Record<string, unknown>,
+  env: Readonly<Record<string, string | undefined>>,
+  options: RuntimeConfigOptions,
+): RuntimeConfig {
+  if (routerEnvironmentOf(document["router"]) === "mainnet") {
+    refuseMainnetWithoutShape(options.constants ?? PRODUCTION_DEPLOYMENT_CONSTANTS);
+    throw mainnetConfigNotTestnetError();
+  }
   const mode = env["ROUTER_ADAPTER_MODE"] ?? "real";
   if (mode !== "real" && mode !== "synthetic") {
     throw new ConfigError("ROUTER_ADAPTER_MODE must be 'real' or 'synthetic'");
@@ -2339,7 +2473,8 @@ export function loadRuntimeConfig(
   // real モードの既定は本番の表（設計 §1）。試験の起動側は `knownNetworksForTest`（`src/main.ts`）で差し替える。
   const networks = mode === "real" ? (options.networks ?? KNOWN_NETWORKS) : undefined;
   // 表との照合は、実レールの env・設定（facilitator の URL 等）の不足を先に報告してから行う（既存の起動失敗の文言を変えない）。
-  const router = parseRouterConfig(document["router"]);
+  // 表の照合と mainnet の network の拒否は下（env の不足の後）。ここでは解析だけ（`parseRouterConfig` の表なしの拒否を先に出さない）。
+  const router = parseRouterConfigUnchecked(document["router"]);
   const canonicalBaseUrl = (env["ROUTER_CANONICAL_BASE_URL"] ?? "http://127.0.0.1:8500").replace(
     /\/$/,
     "",
@@ -2394,7 +2529,13 @@ export function loadRuntimeConfig(
     : { real: parseReal(document["x402"], router, env, networks, document["subethaExact"]) };
   if (networks !== undefined) {
     validateRouterConfigAgainstTable(router, networks);
+  } else {
+    // 合成レールも mainnet の network を拒む（設計 §1.1 は例外を置かない。合成の受信も facilitator の /verify・/settle に資格を渡す）。
+    // 表の照合はしない（今のまま）。照らす表は呼び出し側が渡した表、無ければ本番の表（env で切り替える道は無い）。
+    assertNoMainnetNetwork(router, options.networks ?? KNOWN_NETWORKS);
   }
+  // `x402` の節の network の鍵（facilitator・受信の証拠）。testnet の解析は `inboundEvidence` を使わないが、mainnet を名指す鍵は拒む。
+  assertNoMainnetX402Keys(document["x402"], networks ?? options.networks ?? KNOWN_NETWORKS);
   // Payer follow-up FR-F4: the production (real) path must also copy destination decimals from the table, as
   // `parseRouterConfig(…, { networks })` does (H-1). Display only; validation above is unchanged.
   const tabled = networks === undefined ? router : withDestinationDecimals(router, networks);

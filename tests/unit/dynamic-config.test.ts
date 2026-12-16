@@ -197,7 +197,8 @@ test("指紋はプロファイルのどの欄を変えても、enabled を変え
     // mpp 送信は受信と送信の桁が同じでなければならないので、両方を一緒に変える。
     ["source.decimals と destination.decimals", withProfilePatch((p) => { p["source"] = { ...(p["source"] as object), decimals: 18 }; p["destination"] = { ...(p["destination"] as object), decimals: 18 }; })],
     ["source.payTo", withProfilePatch((p) => { p["source"] = { ...(p["source"] as object), payTo: "0x000000000000000000000000000000000000dEaD" }; })],
-    ["destination.network", withProfilePatch((p) => { p["destination"] = { ...(p["destination"] as object), network: "eip155:4217" }; })],
+    // 違う network の値は testnet の設定で書ける値（表で mainnet の 4217 は、testnet の設定では mixed networks として拒まれる）。表に無い開発用の chain id。
+    ["destination.network", withProfilePatch((p) => { p["destination"] = { ...(p["destination"] as object), network: "eip155:31337" }; })],
     // mpp 送信は feeAsset が送信資産そのものでなければならないので、両方を一緒に変える。
     ["destination.asset と feeAsset", withProfilePatch((p) => { p["destination"] = { ...(p["destination"] as object), asset: USDC, feeAsset: USDC }; })],
     ["destination.decimals（受信と同時に）", withProfilePatch((p) => { p["source"] = { ...(p["source"] as object), decimals: 8 }; p["destination"] = { ...(p["destination"] as object), decimals: 8 }; })],

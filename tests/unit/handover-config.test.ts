@@ -352,7 +352,8 @@ describe("指紋（handoverAuthoritativeTermsOf）", () => {
   test.each<[string, Doc]>([
     ["id", { id: "ho-usdc-b" }],
     ["受取先", { source: { network: NETWORK, asset: USDC, decimals: 6, payTo: "0x00000000000000000000000000000000000C0FF0" } }],
-    ["送信の network", { destination: { ...destination(), network: "eip155:8453" } }],
+    // testnet の設定で書ける別の network（表で mainnet の 8453 は mixed networks として拒まれる）。
+    ["送信の network", { destination: { ...destination(), network: "eip155:11155111" } }],
     ["送信の資産", { destination: { ...destination(), asset: "0x0000000000000000000000000000000000005ce7" } }],
     ["domain の name", { destination: { ...destination(), tokenDomain: { name: "USD Coin", version: "2" } } }],
     ["domain の version", { destination: { ...destination(), tokenDomain: { name: "USDC", version: "3" } } }],
