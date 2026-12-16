@@ -1,0 +1,135 @@
+# mainnet の最初の公開 — 増分 I-1 のタスク v2.1（独立レビュー済み。オーナーの確認の前）
+
+入力: 要件 `docs/mainnet-public-requirements.md`（以下 R。Q2 は 2026-12-16 に改め）、設計 `docs/mainnet-public-i1-design.md` v5.2（以下 D。2026-12-16 にオーナーが D1〜D8 を確認）。
+branch は task 用のもの（基点 `origin/main` `341137b`）。書き手は 1 人。
+v1 は独立レビューで REVISE（必須 3、推奨 14、細部 3）。v2 は全件を反映した（末尾の表）。
+
+**このタスク書が許すもの**: 手元でのコードの変更、試験（合成の chain と試験用の鍵だけ）、鍵を使わない公開 RPC の読み取り。
+**許さないもの**（それぞれ別の承認が要る）: mainnet の取引、本物の鍵の使用、口座への入金、配備、公開、実購入（testnet を含む）、push と PR、マージ。
+
+## 進め方
+
+- **順序**: P-T0 → P-T12 は上から順に 1 つずつ。P-T13 と P-T14 は、条件が満たされた時に別々に行う。
+- **各タスクの完了**: 書いた試験が通る。表の sabotage（守りを 1 つ外した版）で、名指しの試験が落ちる。`npm run types` が通る。既存の試験が、P-T0 で控えた「基点で既に落ちる試験」を除いて全て通る。それ以外の失敗が 1 件でもあれば完了にしない。基点で落ちる試験が、同じ名前のまま別の理由で落ちていないことを、失敗の理由の文で比べる。
+- **期待を変えてよい既存の試験**は D §8 の末尾の 4 種だけ（指紋の fixture、表の fixture の `environment`、混ざった network を受ける試験、10 月の実証の試験）。変えた試験は、タスクごとに名前と理由を記録する。
+- **testnet の動きを変えない**: mainnet の形は、定数の束（D §1.1）を通した時だけ働く。testnet の journal・設定・応答が変わらないことを、タスクごとに既存の試験で示す。
+- **本番の拒否（P-T13 まで外さない）は 3 か所に独立に置く**: (1) Router の設定の検査（`environment: "mainnet"`）、(2) 起動側（`tools/remote-mcp.ts`。鍵を読む前・子プロセスを作る前）、(3) facilitator の実行ファイルそのもの（鍵を読む前・listen の前・送る前）。P-T13 までの mainnet の形の試験は、**試験の入口だけが差し込める束と、合成の transport** で行う。本物の RPC に送る道の門は 2 つで、互いに別: **8453 は P-T13 の承認まで、どの入口からも作らない**。**84532 は P-T14 の承認の後に、P-T14 の中でだけ**、試験用の束に結び付ける（P-T11 と P-T12 は本物の送信ができない）。起動側の拒否には専用の試験を置く: 拒否を外した版で「launcher refuses mainnet」が落ち、鍵の読み取り・子プロセスの作成・listen・送信がどれも 0 回であることを、Router と facilitator の拒否に頼らずに示す（P-T9a）。
+- **先に書く試験と、つないだ後の試験**: 作る側がまだ無い時点の試験は、組み立てた行と、差し替えた相手（送信の spy など）で書く。作る側ができたタスクで、同じ主張を実際の道でもう一度示す（P-T4c → P-T5b・P-T5d、P-T5c → P-T5d、P-T9b → P-T9c）。
+- **レビューの区切り**（Codex CLI、read-only。指摘を直してからコミット）: R-a = P-T1、R-b = P-T2a〜b、R-c = P-T3、R-d1 = P-T4a、R-d2 = P-T4b、R-d3 = P-T4c、R-e1 = P-T5a、R-e2 = P-T5b、R-e3 = P-T5c、R-e4 = P-T5d、R-f = P-T6〜P-T8、R-g = P-T9a、R-h = P-T9b、R-i = P-T9c、R-j = P-T10〜P-T11、R-k = P-T12（全体）、R-l = P-T13 の差分。
+- sabotage は実装のタスク（P-T2a〜P-T11）に適用する。確認・文書・通し・実測のタスクには適用しない。
+- 新しいファイルの置き場所: chain の読み取りは `src/adapters/chain/`、口は `src/ports/`、道具は `tools/`、試験は `tests/unit/`（名前は `mainnet-` か `evm-facilitator-mainnet-` で始める）と `tests/wire/`、fixture は `tests/fixtures/`。
+
+## タスク
+
+### 準備
+
+| # | 内容（D の節） | 触る所 | 完了の条件 |
+|---|---|---|---|
+| P-T0 | **基準と未確認の解消**（コードは変えない。記録は手元の作業用の場所）。 | なし | 下の (1)〜(6) のそれぞれに、答え・試した手順・日付がある。**成り立たないものがあれば、実装に進まずに設計へ戻す** |
+| | (1) 基準: 基点の commit、`npm run types`・`npm test` の結果を試験の名前つきで。落ちる試験は、名前・失敗の理由の文・基点で再現した証拠。設定の golden と指紋の控え | | |
+| | (2) **旧い実行ファイルが新しい journal を黙って受けないこと**（D §2.4）。【事実】今の journal の読み取りは、知らない名前の行を受け、注文に結び付かない行を無視する。基点のままの実行ファイルに、印の行を足した journal を読ませる実験をして、**旧い実行ファイルが起動に失敗する書き方**（行の枠の形）を決める | | |
+| | (3) chain の読み取り（鍵を使わない公開 RPC）: D §2.2 が要る各メソッドと引数の形（hash で固定した状態・storage・log の読み取り、正規かどうか、`finalized` の anchor、古い取り込みの確かめ）が使えるか、過去のどこまで読めるか、探索が不完全な時の応答、離れた祖先を辿る手段。使えない能力は、設計に戻す条件 | | |
+| | (4) USDC の proxy の前提: 実装の入れ替えの不変の条件を、公開されているコードか、十分に確かめた bytecode から立てる（過去の `Upgraded` の log だけでは証明にならない） | | |
+| | (5) **L1 の分の上限**: oracle の契約と版、入力の作り方、上限の前提、ほかに掛かる手数料の成分、receipt の欄。過去の receipt と公開の読み取りで比べる。**公開の読み取りで言えることと、言えないこと（保証）を分けて書く**。送信の見積もり `maxFeePerGas` の出方（優先分と余裕） | | |
+| | (6) 合成の RPC で: viem で nonce と手数料を明示して手元で署名し、hash を先に計算し、生の取引を再送なしで送れること。欄の欠けた receipt、予約を超える実費、古い見積もり、transport の再送の再現ができること | | |
+| P-T1 | **記録と決まりを文書と型で決める**（D §2.4・§5.4・§3）: journal の初期化と印（P-T0 (2) の枠）、行の遷移の表、外への見え方の表、時間の模型（G0〜G3 の不等式）。**facilitator の応答の決まり（版 1）の全体**: 状態・body の欄・理由の組ごとの読み方、欄の有無と検査、理由の無い無効の扱い、3 つの理由の一覧（「未使用と読み直して断った」「送る前に断った」「署名・条件が無効」）。持ち越しの点 1（発行してよい条件を journal の行だけから計算する形: 検証の結果の持ち方、前提が崩れた状態の配備全体での停止と解除の行、再生での再現）と 4（束縛の行の時刻の書式） | 新規 `docs/mainnet-public-i1-records.md`、新規 `src/core/mainnet-records.ts`・`src/shared/facilitator-profile.ts`（型と表。まだ誰も呼ばない）、新規 `tests/unit/mainnet-facilitator-profile.test.ts` | 文書の各表が D の該当の節と 1 対 1 で対応する。型が通る。既存の試験が変更なし。応答の決まりの表が、今の facilitator の全ての状態と理由（`tools/evm-facilitator.ts` と `src/shared/payment-reasons.ts`）を 1 行ずつ分類している（分類の漏れを数える試験） |
+
+### Router の側
+
+| # | 内容（D の節） | 触る所 | 完了の条件 |
+|---|---|---|---|
+| P-T2a | **配備の種別: 表・設定・型**（D §1.1〜§1.4）: network の表の `environment`、設定の `router.environment`、定数の束（試験の入口だけが差し込める）、mainnet の形の設定の検査（D §1.1 の表の各行。静的な予算と facilitator の設定を必須にしている今の検査の扱いを含む）、署名を返す形の解析、EIP-3009 の domain、受取先の除外。**上流の一覧と上限の検査は、P-T7・P-T8 まで「mainnet の形では未対応として拒む」仮の拒否を置く**。10 月の実証の設定を読む既存の試験の期待をここで直す（生成の退役は P-T10）。**型の移り方**: testnet の設定の型と読み取りの約束は今のまま保ち、mainnet の形は別の型として足す（読む側が P-T2b で合わせるまで、既存の読む側は testnet の型だけを見る）。仮の拒否がある間の合成の試験のために、**検査済みの合成の設定の fixture**（試験の入口だけ）を用意する | `src/shared/networks.ts`、`src/config.ts`、`src/shared/eip3009.ts`、`tests/fixtures/known-networks.ts`、`tests/unit/network-table.test.ts`・`tests/unit/mainnet-first-route.test.ts`（期待の変更）、新規 `tests/fixtures/mainnet-shape-config.ts`、新規 `tests/unit/mainnet-config.test.ts` | D §1.1 の表の各行の違反を 1 件ずつ拒む。P-T0 の golden と指紋が、期待を変えてよい fixture を除いて 1 バイトも変わらない。無関係な mainnet の env があっても通常の生成が同じ。sabotage: 混在の検査を外す → 「mixed networks」; 本番の束の拒否を外す → 「production bundle refuses mainnet」; domain の照合を外す → 「domain mismatch」 |
+| P-T2b | **配備の種別: 合成と入口**（D §1.1・§1.5）: 設定を読む側の合わせ込み（mainnet の形で使わない依存を作らない）、Router の入口の絞り込み（見積もり・購入・秘匿・MCP の口が無い）、Router を直接起動するすり抜けの拒否 | `src/main.ts`、`src/core/orchestrator.ts`、`src/core/budget.ts`、`src/http/app.ts`、新規 `tests/unit/mainnet-compose.test.ts` | mainnet の形で、使わない口が 404。直接の起動を拒む。既存の合成の試験が変更なし。sabotage: 入口の絞り込みを外す → 「quote route absent」 |
+| P-T3 | **チェーンの fixture と証拠の読み取り**（D §2.2・§8）: block の列・receipt・log・`authorizationState`・実装の slot と `Upgraded`・`safe`／`finalized`・載り直し・複数の node の食い違い・壊れた応答・範囲の拒否と打ち切りを仕込める JSON-RPC の stub。`EvmEvidenceReader`（anchor を先に、祖先の検証、hash に固定した読み取り、実装の確かめ、log の厳密な復号、探す検索と確かめる読み取りの区別）。起動時の検査 | 新規 `tests/fixtures/chain-rpc.ts`、新規 `src/adapters/chain/evm-evidence-reader.ts`、新規 `src/ports/evidence.ts`、新規 `tests/unit/mainnet-evidence-reader.test.ts` | D §8 の「証拠」の行の、読み取りに関わる全ての場合。読み取りは許可したメソッドだけ（一覧に無いメソッドは接続の前に拒む）。sabotage: 祖先の検証を外す → 「foreign fork」; 実装の確かめを外す → 「implementation changed」; `removed` の検査を外す → 「removed log」 |
+| P-T4a | **journal の枠・初期化・進み具合の控え**（D §2.4）: 初期化は別の道具、P-T0 (2) で決めた枠と `journal_feature`・`deploymentId`、控えの順序（不可逆の動きの前に同期）、起動時の検査 | `src/core/journal.ts`、`src/core/store.ts`、新規 `tools/journal-init.ts`、新規 `tests/unit/mainnet-journal-init.test.ts` | **基点の実行ファイルが、印のある journal（ほかは正しい）を、1 行も追記する前に拒む**ことを実演する。既存の journal の fixture がそのまま再生できる。起動の拒否: 無い・空・id 違い・行の境で切れた・控えが無い・控えより短い・書きかけの末尾・**journal が控えより長い所での digest の違い**。控えより進んだ正しい journal は回復する。sabotage: 控えの照合を外す → 「truncated at line boundary」; id の照合を外す → 「wrong deployment」 |
+| P-T4b | **記録の全体の reducer と再生の不変の条件**（D §2.4 の行の表の全部。証拠・見届け・返金の事実の行を含む）: **組み立てた行だけ**で、鎖の検査（欠け・順序・重複・版・印の欠けた `created`・前の行の無い決着）、発行してよい条件の述語（行だけから計算。各時点の答えを再生で再現）、前提が崩れた状態の配備全体での停止と解除、別名の一括の更新、2 つの作業の列（発行の続きと見届け）を再生から別々に組み直すこと。束縛の行の時刻の、印のある journal だけの 10 進の文字列と、数値の境界での検査つきの変換。まだ行を作る側は無い | `src/core/store.ts`、`src/core/intent.ts`、`src/core/mainnet-records.ts`、新規 `tests/unit/mainnet-record-reducer.test.ts` | D §8 の「記録」の行の、鎖の違反の全て。旧い journal の再生が変わらない。決着の後の再起動、各境での再起動で同じ状態。sabotage: 順序の検査を外す → 「settled before acknowledged」; 予約の消費を再生で無視 → 「consumed reservation survives replay」 |
+| P-T4c | **支払いの同一性と、署名の境目**（D §2.5・§2.4・§3 の「鍵を呼ぶ」）: 持ち主の索引（`authKey`。印のある journal だけ）、予約の鍵、`handover_authorization`（署名する文の全体と `signingDigest`）、`created` の `outboundSigner`（必須で正しいアドレス）。**送信の口と adapter を直す**: 【事実】今の署名の口は 5 つの欄だけを記録し、記録の待ちの後は期限だけを確かめる。→ 署名する文の全体を渡して記録し、**鍵の呼び出しと同じ同期の区間に、最後の守りの口**を置く（ここでは枠と、記録・控えの検査。述語・時計・上流の検査は P-T5b・P-T6・P-T7 がここに足す）。credential から署名者を独立に復元して照らす。署名者の入れ替え: 取る時点、前の署名者に結び付いた注文は決済の前に断る、前の署名者での再生と返金 | `src/ports/outbound.ts`、`src/adapters/outbound/x402-dynamic.ts`、`src/core/store.ts`、`src/core/handover.ts`、`src/core/handover-types.ts`、新規 `tests/unit/mainnet-identity.test.ts`・`mainnet-signing-boundary.test.ts` | 同じ authorization を別の digest で 2 つの注文に同時に出すと、印のある journal では断り、testnet の journal では今のまま進む。credential と `signingDigest` の違い、別の鍵の署名を拒む。保管のファイルが消えた後のすり替えた nonce を拒む。**記録の待ちの間に守りの条件が変わると、鍵の呼び出しが 0 回**。昇格の前・束縛の後の署名者の入れ替え。載り直し・同時の注文・再起動をまたいで、署名は高々 1 回。sabotage: 索引の検査を外す → 「same authorization two orders」; `signingDigest` の照合を外す → 「digest mismatch」; 発行の同一性を取引の hash に戻す → 「one signature across re-inclusion」; 最後の守りを待ちの前に移す → 「guard changes during write」 |
+| P-T5a | **証拠の候補の確かめと探索**（D §2.3）: 分類 X・a〜d、成功の receipt が必須、着いた block の番号、置き換えの探索（範囲・拒否・打ち切り・重複・食い違う候補）、不完全な探索は発行に進めない | `src/core/handover.ts`（証拠の部分は新規 `src/core/mainnet-evidence.ts` に分ける）、新規 `tests/unit/mainnet-evidence-classify.test.ts` | D §8 の「証拠」の残りのうち、分類と探索の全て。sabotage: 不完全な探索を完全として受ける → 「incomplete replacement search」; 失敗の receipt + 一致する log を受ける → 「failed receipt with matching log」 |
+| P-T5b | **受け入れと発行の直列の流れ**（D §2.3・§2.4）: `source_acknowledged`（成功の応答だけ）、書く直前の確かめ直し、`source_settled rv:3`、`source_displaced`・`source_realiased`、**発行してよい条件を 4 か所で使う**（`source_settled` を書く時・予約を書く時・署名の前の記録を書く時・鍵を呼ぶ直前 = P-T4c の最後の守り）。止める条件を見つけたら先にその行を書く | `src/core/handover.ts`、`src/core/store.ts`、新規 `tests/unit/mainnet-accept-issue.test.ts` | D §8 の「数える」。facilitator の成功だけ（証拠なし）では、予約も鍵の呼び出しも 0 回。別の注文で前提の崩れを見た直後に、鍵の直前で止まる。動いている間の実装の変更、2 回目の読み取りで log が変わる、書く直前に正規でなくなる。P-T4c の主張（載り直しと再起動をまたいで署名は高々 1 回）を、実際の別名の付け替えの道で示す。sabotage: facilitator の成功だけで進める → 「no issuance without evidence」; 不完全な探索のまま進める → 「incomplete search blocks issuance」（予約と鍵の呼び出しが 0 回）; 確かめ直しを外す → 「non-canonical before commit」; 述語を外す → 4 つの試験「predicate at settled」「predicate at reservation」「predicate at authorization record」「predicate at signer」のそれぞれ |
+| P-T5c | **発行しない見届け・別名・外への見え方**（D §2.4）: `source_reconciled`（4 つの決着）、`source_reconcile_escalated`、`handover_closed`（決着と、注文を終わらせることは独立）、運用者が取引の hash を示して解く道具と口、`paid_finalized` が返金の事実を作る（前に失敗した注文でも）、買い手に見せる状態の表 | `src/core/handover.ts`、`src/core/store.ts`、`src/core/intent.ts`、`src/http/handover-entry.ts`、`src/http/refund-operator.ts`、`tools/refunds.ts`、新規 `tests/unit/mainnet-reconcile.test.ts`・`mainnet-disclosure.test.ts` | D §8 の「見届け」の行の全て。再生と、同時に動く操作（見届けと発行、見届けと返金）のそれぞれの試験。**載り直しで外れた注文・受け付けただけの注文は、成功の `PAYMENT-RESPONSE` を出さない**。診断と、認証の無い応答に、秘密・URL・署名が無い。sabotage: `paid_finalized` の後の発行の拒否を外す → 「no issue after paid_finalized」; 束縛だけの注文の見届けを外す → 「bound and abandoned」 |
+| P-T5d | **返金とのつなぎ込み**（D §2.6・§7.2）: 返金の側も Router が chain を読む（受信と送信の両方）、集合の保留、衝突の決まり、受取先の履歴、実行済みの送金の記録、署名の許しの前に解く。**`quoteFingerprint` を、未払いの台帳と昇格した journal の両方の記録で計算し直す。申告だけの対象に、署名を返す形の受取先を足す**。1 つの取引につき返金は 1 回の制限 | `src/core/refund.ts`、`src/core/refund-eligibility.ts`、`src/core/refund-env.ts`、`src/core/inbound-key.ts`、`src/core/store.ts`、`src/core/handover.ts`、新規 `tests/unit/mainnet-refund.test.ts` | D §8 の「返金」の行の全て。offer を変えたのに指紋が同じ、を拒む。版 3 は旧い例外を通らない。x402 の区分と保留の既存の試験が変更なしで通る。返金の署名の許しで、控えの書き込みが**失敗・遅れ・不確か**のそれぞれ。前の署名者での返金と、見届けと返金が同時に動く場合を、実際の道で示す（P-T4c・P-T5c の主張の続き）。sabotage: 送信の側の読み取りを外す → 「unused claim alone」; 集合の保留を外す → 「hold set」 |
+| P-T6 | **Router の側の応答の決まり、時計、書き込みの遅れ**（D §5.4・§3・§2.4）: P-T1 の表のとおりに verify と settle の応答を読む（証拠を要る注文だけ）、token は束が示す 1 つの origin の verify と settle にだけ付ける、時間の不等式の起動時の検査（`src/config.ts`）、各境の時刻の検査を最後の守りに足す、遅れて終わる書き込み。署名の前の記録と credential の公開で、控えの書き込みが**失敗・遅れ・不確か**のそれぞれ | `src/adapters/inbound/x402.ts`、`src/core/handover.ts`、`src/config.ts`、`src/main.ts`（渡し方）、新規 `tests/unit/mainnet-facilitator-contract.test.ts`・`mainnet-timing.test.ts` | D §5.4 の 2 つの表の全ての行と、状態と body が食い違う組、成功の応答で hash が空、認証を付ける先の違い。D §8 の「時間」の行のうち Router の中で決まるもの。**成功の応答の後に facilitator が落ちる: 証拠が足りる時はちょうど 1 回だけ発行、足りない時は発行なし、どちらも決済をもう一度試みない**。testnet の adapter の既存の試験が変更なし。sabotage: 503 `facilitator_not_ready` を拒否に読む → 「not ready is not invalid」; 一覧に無い 5xx を拒否に読む → 「unknown stays unknown」; 不確かな控えの完了を無視 → 「uncertain checkpoint no key call」と「uncertain checkpoint prevents publication」; 時刻の検査を外す → 「late result never reaches signer」 |
+| P-T7 | **承認した上流だけ**（D §4）: `handover.upstreams`（origin・path・受取先）、正規化、3 つの読み取りの境と最後の守り。正規化した一覧の digest を `termsFingerprint` に入れる（一覧がある時だけ）。P-T2a の仮の拒否を外す | `src/config.ts`、`src/core/handover.ts`、`src/adapters/outbound/x402-dynamic.ts`、新規 `tests/unit/mainnet-upstreams.test.ts` | 許可の外の資源に読み取りの要求が 0 回、許可の外の受取先で決済と署名が 0 回、符号化と正規化のすり抜け、検査の間の一覧の変更。一覧が無い時の testnet の指紋が変わらない。一覧を変えた後の古い未払いの注文は断り、発行済みの署名は取り直せる。D §4 の 4 つの失敗の結果のそれぞれ。sabotage: 受取先の検査を外す → 「payTo not allowed」; digest を指紋から外す → 「stale order after allowlist change」 |
+| P-T8 | **上限**（D §7.3）: 件数 200・1 件の上限・手数料・区分の上限（203,000 と 40,600,000）が、承認した値から計算した値と同じであること。A と B の合算の形。P-T2a の仮の拒否を外す | `src/core/budget.ts`、`src/config.ts`、新規 `tests/unit/mainnet-limits.test.ts` | 200 件目と 201 件目（再起動をまたいで）、形の違う予約の行、計算した値と違う設定の拒否。sabotage: 再起動の後の数え直しを外す → 「201st after restart」; 片方の足だけ数える・区分の名前の綴り違いを受ける → 「exact bucket limits」 |
+
+### 自前の facilitator
+
+| # | 内容（D の節） | 触る所 | 完了の条件 |
+|---|---|---|---|
+| P-T9a | **枠と、本番の拒否**（D §5.2 の「対象」「額」「守り」「起動」「認証」「準備ができていない時の verify」「検査の順」「RPC」「鍵」）: **facilitator の実行ファイルと起動側に、mainnet の本番の拒否を置く**（鍵を読む前）。mainnet の形は試験の入口と合成の transport でだけ動く。`eip155:8453` だけ・testnet との混在の拒否、額 103,000、全ての守りの対象、**確かめてから listen**（chain id・頭の新しさ・proxy と実装・domain・期待する署名者のアドレス・Router と testnet のアドレスとの別）、header の認証と `127.0.0.1` だけ、verify・settle の token と準備の口の token の別、準備ができていない時は 503、条件の検査を照合の前に、RPC は env で必須。応答は P-T1 の表のとおり | `tools/evm-facilitator.ts`、新規 `tools/evm-facilitator-mainnet.ts`、`src/shared/self-facilitator.ts`、`tools/remote-mcp.ts`（拒否だけ）、新規 `tests/unit/evm-facilitator-mainnet-frame.test.ts` | D §8 の「自前の facilitator」の行のうち枠に関わるもの。**実行ファイルを直接 mainnet の設定で起動すると、鍵を読む前に拒む**。**testnet の facilitator の既存の試験が期待を変えずに通る**（重ね合わせ、指紋の衝突の拒否、一致する `Transfer` がちょうど 1 つ、を含む）。sabotage: 実行ファイルの拒否を外す → 「standalone refuses mainnet」（送信 0 回）; 起動側の拒否を外す → 「launcher refuses mainnet」（鍵の読み取り・子の作成・listen・送信が 0 回）; 混在の拒否を外す → 「mixed with testnet」; path の token を受ける → 「token in path」; 起動の確かめを待たない → 「listen before preflight」; 額の上限を外す → 「103001」 |
+| P-T9b | **gas と費用**（送信の変更より先に置く。D §5.2 の「gas の見積もり」「値段の上限」「累計の上限と残高」「記録」、§7.3）: L1 の分の上限を送る前に読む（P-T0 (5) の手段と前提）、手数料の成分ごとの新しい見積もりと追加の分の上限、実費を成分ごとに記録、L1 の欄が無い・予約を超えた・勘定の形を確かめられない時の止めと、解き方（原因を記録した運用者の解決だけ）、値段の上限（見積もりの値に掛ける）、1 件の gas の上限、累計の支出の上限、**入れた額の通算の枠**（今の残高とは別に数える）、準備の余裕（L1 を含む 5 件分）、上限を上げるのは停止中の道具だけ、誤った注釈の直し、1 件ごとの費用の記録（鍵・署名・token を入れない） | `tools/evm-facilitator.ts`、`tools/evm-facilitator-mainnet.ts`、新規 `tests/unit/evm-facilitator-mainnet-gas.test.ts` | gas の値段の上限・1 件の gas の上限・累計の上限・残高の不足のそれぞれで、送信が 0 件。上限に達した後の再起動。L1 の欄が無い receipt、予約を超える実費、古い見積もり。枠を超える補充の後の起動。失敗した取引の実費と未解決の予約が、再起動と運用者の解決をまたいで残る。費用の記録に秘密が無い（目印の値）。準備の余裕が L1 を含む 5 件分であること、上限を上げられるのは停止中の承認した操作だけで、その行も控えに載ること、receipt の取り込みや費用が後で変わった時に見抜くこと。**このタスクでは、送信の spy と、組み立てた記録の上の勘定で示す**（実際の送信と復旧の道での再確認は P-T9c）。sabotage: 値段の上限を外す → 「zero broadcasts when expensive」; 未解決の予約を数えない → 「unresolved reservation counted」; L1 の欄の欠けを 0 と読む → 「missing l1 fee」; 失敗の実費か入金の履歴を捨てる → 「spent capacity never restored」 |
+| P-T9c | **送信と復旧**（D §5.2 の「送信」「復旧」「journal」「送る前の順序」）: 取引の nonce を明示・手元で署名・hash を計算、**意図の行（nonce と hash）を同期 → 控えを同期 → 準備の条件をその場で読み直す → 送る**、再送と置き換えなし（transport の再送も切る）、生の取引は保存しない。復旧は、買い手の支払いの結果と自分の取引の結果を別に決める。receipt の無い取引は未解決のまま止め、予約を保つ（期限だけでは解かない）。receipt は記録した hash・署名者・block に結び付け、取り込みと費用の変化を見抜く。journal の印（配備の id・chain・token・署名者・方針）と控え。運用者の解決の行（同じ順序で残す）。列の待ちから receipt までを facilitator の期限に収める | `tools/evm-facilitator.ts`、`tools/evm-facilitator-mainnet.ts`、新規 `tests/unit/evm-facilitator-mainnet-send.test.ts`・`evm-facilitator-mainnet-recovery.test.ts` | 送る直前・送った直後・receipt の後で記録の前・意図の行と控えの間・控えと送信の間、のそれぞれで落とす（送り直さない。十分な証拠から結果を決めるか、未解決の止めを保つ）。控えの書き込みが失敗・遅れ・不確か、のそれぞれで送らない。期限の後に取り込まれて失敗する取引。署名者の nonce が進んでいるのに receipt が無い。ほかの誰かが先に実行して自分の取引が失敗する。行の境で切れた journal の拒否。P-T9b の主張（上限での送信 0 件、再起動と運用者の解決をまたぐ勘定）を、実際の送信と復旧の道でもう一度示す。sabotage: 意図の行の前に送る → 「intent before broadcast」; 期限で解く → 「expiry does not resolve」; transport の再送を入れる・再起動の後に未解決の意図を送り直す → 「at most one broadcast」; 記録の後に古い準備の値を使う → 「readiness changes during write」 |
+
+### つなぎ込み
+
+| # | 内容（D の節） | 触る所 | 完了の条件 |
+|---|---|---|---|
+| P-T10 | **設定生成と入口**（D §6・§1.5）: `mainnetPublicConfigOf`、env `SUBETHA_MAINNET_PUBLIC=1` の branch（loopback で起動、ほかの branch の env との同時の指定を拒む。本番の拒否は残す）、route が 0 本でも proxy を作る、入口の名前の文法、MCP の handler を無効に、運用者の口が公開の入口から届かない、入口 `usdc-mpp` の拒否、運用者の口を買い手の口より先に listen、facilitator の子と Router の子の env の組み立て、**鍵の分離**（両向き）、送信用の RPC と証拠の RPC の host の比較（事業者が別であることの確認は、配備の手順に別の欄で記録）、初期化の道具のつなぎ込み。D6 のとおり 10 月の実証の構成の生成と起動の branch を退役 | `tools/remote-mcp.ts`、`tools/remote-mcp-config.ts`、`tools/rails-entry.ts`、`src/main.ts`、`src/mcp/ingress.ts`、`src/mcp/x402-proxy.ts`、`src/http/app.ts`、新規 `tests/fixtures/config-golden/` の mainnet の golden、新規 `tests/unit/mainnet-entry-config.test.ts`。退役で期待を直す既存の試験: `tests/unit/config-golden.test.ts`・`tests/unit/evm-testnets-config.test.ts`・`tests/unit/mainnet-first-route.test.ts`（通常の生成の golden の比べは保ち、10 月の実証に固有の主張は「退役した・合わない設定として拒む」に置き換える） | D §8 の「配備」と「分離」の行の全て。生成した JSON と、2 つの子の env を、bytes で golden と比べる。A で Tempo の依存も、証拠の RPC 以外の chain の依存も無い。sabotage: gas の鍵を Router の子に渡す → 「gas key not in router env」; Router の鍵を facilitator の子に渡す → 「router key not in facilitator env」; 準備の口の token で settle を受ける → 「readiness token not for settle」; host の比較を外す → 「same rpc host」; 同時の指定の拒否を外す → 「other branch env」 |
+| P-T11 | **回復だけの状態と、testnet 用の試験の束**（D §6）: facilitator が立たない・落ちる・準備ができていない・上限を使い切った、のどれでも Router は立つ。新しい購入は settle を呼ぶ手前で断り、成立の読み取り・見届け・取り直し・返金の運用者の口は動く。facilitator だけを立て直す（送り直しなし）。戻った後の次の購入が通る。**84532 用の、試験の入口だけの束とプロセスの harness**（P-T14 のため。mainnet の形と同じ守りを 84532 で動かす。合成の chain での通しと、本番の束から届かないことの試験） | `tools/remote-mcp.ts`、`src/main.ts`、新規 `tests/fixtures/mainnet-shape-host.ts`、新規 `tests/wire/mainnet-recovery-only.test.ts` | D §8 の「回復だけの状態」の行の全て（listen の前に落ちる場合を含む）。sabotage: facilitator の終了で入口を止める → 「router survives facilitator exit」; 準備を起動の条件に戻す → 「starts without facilitator」 |
+| P-T12 | **全体の通し**（手元の実装の完了）: 実プロセスの Router と facilitator を、試験用の束を差し込んだ mainnet の形で起動し、チェーンの fixture で、購入 → 証拠 → 発行 → 見届けを通す。途中の SIGKILL。proxy の切断と drain、買い手に示す待ち時間を、実プロセスで測る。**D §8 の全ての場合（D-R4 で足した行を含む）と、通った試験の名前の対応の表**を作る。全試験を P-T0 の基準と比べる。Codex の実装レビュー（全体）と反映。本書に実施の記録 | 新規 `tests/wire/mainnet-shape-flow.test.ts`・`mainnet-shape-restart.test.ts`、本書 | 対応の表に空きが無い（当てはまらない場合は理由を書く）。R §4.1 の各要求（FR-P1〜P14・P16・P16b と P35 の起動の条件）に試験が対応する。失敗する試験が P-T0 の一覧の内で、理由も同じ。実装レビューが必須の指摘なし |
+
+### 承認が要るもの
+
+| # | 内容 | 触る所 | 完了の条件 |
+|---|---|---|---|
+| P-T13 | **実測と値の出し直し、本番の拒否を外す**（**P-T12 の後。オーナーの承認が要る**）: 鍵を使わない読み取りと、P-T12 の実プロセスの測定で、確定までの深さと時間、祖先の読み取りと応答の遅れ、見積もりの出方、L1 の分を測る。D3（確認の深さ）、D8（ETH の上限）、**G0〜G3 の全ての関係**（確定の遅れと、offer の安定・買い手の待ち時間の関係を含む）を出し直す。公開の読み取りでは測れないもの（自前の決済の道の全体）は、残る不確かさとして書く。**承認を得てから**、3 か所の本番の拒否を外す（入口は loopback のまま）。外した差分は、別の独立レビュー（R-l）を受け、拒否の試験を、新しい門の試験（承認した値の束だけを受ける）に置き換え、全試験をもう一度走らせる | `src/` の定数の束、`tools/remote-mcp.ts`、`tools/evm-facilitator.ts`、本書 | 出し直した値と根拠がある。値と、拒否を外すことへのオーナーの承認の記録がある。R-l が必須の指摘なし。**外した後も、配備・鍵の使用・入金・取引は、それぞれ別の承認が要る** |
+| P-T14 | **testnet（84532）の実購入**（**P-T12 の後。P-T13 には依らない**）: P-T11 の試験用の束で、証拠つきの購入と見届けを通す。**署名・送信・入金・購入の範囲（件数・額・鍵・上流）を先に本書に書き、それぞれの承認の記録を残してから**。上流の一覧は D7 の承認の後。**承認の後に、試験用の束を 84532 の本物の transport に結び付ける入口を足す**（8453・本番の入口・承認の記録が無い実行を拒む） | 新規 `tools/mainnet-shape-testnet.ts`（試験用の入口）と、その拒否の試験。記録は本書 | 1 件ごとに: 買い手の支払いの取引、Router の証拠の行、発行、上流の領収、見届けの決着が互いに合う。facilitator の費用の記録が receipt と合う |
+
+## 設計の要求との対応
+
+| D・R | タスク |
+|---|---|
+| FR-P1〜P5、P11、P12（配備の種別、domain、設定） | P-T2a、P-T2b、P-T10 |
+| FR-P6・P8・P10（受信の成立の確かめ） | P-T3、P-T5a、P-T5b、P-T5c |
+| FR-P7（facilitator）と Q2 の改め | P-T1（決まり）、P-T6（Router の側）、P-T9a〜c、P-T11 |
+| FR-P9（期限） | P-T1（模型）、P-T6（Router の中）、P-T9c（facilitator の期限）、P-T12（実プロセス）、P-T13（出し直し） |
+| FR-P13（記録と同一性） | P-T4a、P-T4b、P-T4c |
+| FR-P14（返金との継ぎ目） | P-T5c（`paid_finalized` の事実）、P-T5d |
+| FR-P16・D5（鍵の渡し方） | P-T10 |
+| FR-P16b（承認した上流） | P-T7 |
+| FR-P35 の起動の条件 | P-T2a、P-T4a、P-T10 |
+| D §7.3 の上限（USDC と ETH） | P-T8、P-T9b、P-T13 |
+| D-R5 の持ち越し 1〜4 | 1 → P-T1・P-T4b・P-T5b、2 → P-T4a・P-T5d・P-T6、3 → P-T4c、4 → P-T1・P-T4b |
+| D-R6 の推奨（応答の決まりの全体、送る前の順序、入れた額の枠、見積もりへの上限） | P-T1、P-T9c、P-T9b |
+| D-R8 の推奨（応答の後に facilitator が落ちる） | P-T6 |
+| D §2.4 の「旧い実行ファイルが黙って受けない」 | P-T0 (2)、P-T4a |
+
+## やらないこと
+
+止める口（I-2）、通知（I-3）、流動性の検査とバックアップ・復元（I-4）、鍵を起動側に読ませない渡し方（I-5）、規制と規約（I-6）、段階 B（Tempo の MPP の上流）、第三者の facilitator、facilitator を他者に開くこと・課金・まとめ送り・手数料の付け替え、手数料の式の変更、公開の入口（この増分は loopback だけ）。
+
+## オーナーに戻す点
+
+- P-T0 で未確認の点のどれかが成り立たない場合（設計に戻す）。特に、L1 の分の上限を送る前に読めない場合、proxy の実装の前提が成り立たない場合、旧い実行ファイルを確実に拒ませる枠が作れない場合。
+- P-T13: 出し直した値（確認の深さ、時間の関係、ETH の上限、gas の値段の上限）の承認と、本番の拒否を外すこと。
+- P-T14: testnet の実購入の範囲。
+- D7（最初に許可する上流の一覧と、専用の受取先のアドレス）は、生きた設定を作る前に別に伺う。このタスク書の範囲では、試験用の値だけを使う。
+- push と PR、マージ。
+
+## 独立レビューの記録
+
+| # | 日付 | reviewer | 結果 |
+|---|---|---|---|
+| T-R1 | 2026-12-16 | Codex CLI `gpt-6.3-astra`（read-only。v1） | **REVISE**（必須 3、推奨 14、細部 3）。v2 で反映（下の表） |
+
+| T-R1 の指摘 | v2 |
+|---|---|
+| 必須 1: 旧い実行ファイルが新しい journal を黙って受ける | P-T0 (2) の実験と枠の決定、P-T4a の実演 |
+| 必須 2: 署名の境目に実装の持ち主が無い | P-T4c（口と adapter、最後の守り）。P-T5b・P-T6・P-T7 が検査を足す |
+| 必須 3: 本番の拒否が facilitator を守っていない | 「進め方」の 3 か所の拒否、P-T9a。gas の守り（P-T9b）を送信（P-T9c）の前に |
+| 4・5: RPC の確かめと L1 の上限の証拠 | P-T0 (3)〜(6) |
+| 6: 設定の変更と、読む側・移行の順 | P-T2a・P-T2b に分け、仮の拒否と、10 月の実証の試験の期待の変更 |
+| 7: 再生と返金の依存が逆 | P-T4b（reducer を先に、組み立てた行で）、P-T5a〜d に分け、返金を最後に。レビューも分ける |
+| 8: 持ち越しの点の完了の条件 | P-T4a・P-T4b・P-T4c・P-T5d・P-T6 |
+| 9: 見届け・別名・見え方 | P-T4b・P-T5c |
+| 10: FR-P14 の 2 つの義務 | P-T5d |
+| 11: 期限の持ち主と測定 | P-T6・P-T9c・P-T12・P-T13 |
+| 12: 上流の一覧の指紋と古い注文 | P-T7 |
+| 13: 復旧と支出の試験 | P-T9b・P-T9c |
+| 14: 入口のつなぎ込み | P-T10・P-T11 |
+| 15: sabotage の不足 | 各タスクに追加 |
+| 16: 受入が弱い | P-T12（対応の表）、P-T13（R-l、門の試験の置き換え、再実行） |
+| 17: testnet の実購入の道が無い | P-T11（84532 用の試験の束）、P-T14 |
+| 細部 18〜19 | 基準の出どころ（P-T0 (1)。基点は commit の完全な id で記録する）、ファイルの置き場所と名前 |
+
+| T-R2 | 2026-12-16 | 同上（v2） | **APPROVE WITH CHANGES**（必須なし、推奨 7、細部 2）。必須 3 件は解決。推奨は全て反映した: 2 つの送信の門の区別と P-T14 の入口、設定の型の移り方と合成の fixture、先に書く試験とつないだ後の試験の対、P-T9b の spy と P-T9c での再確認、起動側の拒否の専用の試験、退役で直す既存の試験、sabotage 2 件。反映の後の再レビューはしていない |
