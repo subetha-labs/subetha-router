@@ -163,6 +163,9 @@ reviewer は全て Codex CLI `gpt-6.3-astra`（read-only）。
 | R-b（P-T2b の分）2 回目 | 2026-12-17 | **REVISE**（必須 1、推奨 2、細部 2）。必須: 束との照合が見るプロファイルと、部品を組むプロファイルが別。照合を 1 つの関数にまとめ、設定の読み取りと合成の両方が通る形に直した |
 | R-b（P-T2b の分）3 回目 | 2026-12-17 | **APPROVE**（必須なし、推奨なし、細部 2）。細部の 1 つ（env の名前の拒否が、env を読む前であることを記録つきの Proxy で確かめる試験）は未対応。P-T9a で起動の入口の試験と一緒に足す |
 
+| R-c（P-T3）1〜7 回目 | 2026-12-17 | 全て **REVISE**。必須の数は 7 → 6 → 4 → 4 → 2 → 1 → 1。主な必須: block がその取引を含むことの確かめ、receipt の log の番号の連続、`Upgraded` の log の出どころ、`finalized` と `latest` の矛盾、期限を過ぎた結果を捨てること、送る直前の要求そのものの検査（1 回目）。続きの起点を基準の block に結び付けること、同じ block の実装の読み取りの食い違いを X にしないこと、送金の log を承認との組と別に返すこと（2 回目）。3 回目の後で、決まりを 3 つ（block の事実の表、続きの起点、log が取引に属する条件）にまとめ、どの経路も通る形に作り直した。設定を作る時に写して固定すること（5 回目）。結果を返す直前に基準の block を番号で読み直すこと（6・7 回目）。全て反映 |
+| R-c（P-T3）8 回目 | 2026-12-17 | **APPROVE WITH CHANGES**（必須なし、推奨 1、細部 2）。推奨（1 ミリ秒未満の期限の丸め）と細部（時刻の順の検査の単独の試験）は反映。reviewer は検査を 1 つずつ外す確かめを 56 通り行い、55 通りで試験が落ちた |
+
 P-T1 で触ったファイル: 新規 `docs/mainnet-public-i1-records.md`、`src/core/mainnet-records.ts`、`src/shared/facilitator-profile.ts`、`tests/unit/mainnet-facilitator-profile.test.ts`、`tests/unit/mainnet-records.test.ts`（最後の 1 つはタスクの表に無い追加。記録の決まりの型の試験）。既存の試験の期待は変えていない。
 
 P-T1 の後の全体の試験: 型は通る。5,674 件のうち 5,604 件が通り、落ちたのは 5 件。3 件は P-T0 で認めた `guarded-transport` の 3 件。残りの 2 件（`tests/unit/diagnostics-sink.test.ts` の event loop の遅れの上限、`tests/wire/sign-diagnostics-entry.test.ts` の期限の試験）は時間を測る試験で、単独で走らせると 2 ファイルの 51 件が全て通る（P-T1 の新しいファイルはまだどこからも呼ばれない）。**全体の実行でだけ落ちる時間の試験は、P-T0 の `handover-restart` と同じ扱い**: 単独で走らせて全て通ることを確かめ、名前を記録する。単独でも落ちるものは本物の失敗。
@@ -198,3 +201,18 @@ P-T2b で決めたこと:
 - **P-T10**: 手前の proxy の principal を配る。死活確認も認証の後ろなので、監視の側もこの値を持つ。
 
 P-T2b の後の全体の試験: 型は通る。5,843 件のうち 5,774 件が通り、落ちたのは 4 件（`guarded-transport` の 3 件と、既知のゆらぎの `sign-diagnostics-entry` の 1 件）。途中の実行で `tests/wire/router-drain.test.ts` の 1 件が全体の実行でだけ落ちた（単独では 3 回とも通る。負荷のゆらぎ）。
+
+P-T3 で触ったファイル: 新規 `src/ports/evidence.ts`、`src/adapters/chain/evm-evidence-reader.ts`、`tests/fixtures/chain-rpc.ts`、`tests/unit/mainnet-evidence-reader.test.ts`、`tests/unit/chain-rpc-fixture.test.ts`（最後の 1 つはタスクの表に無い追加。試験用の代役そのものの試験）。既存のファイルは触っていない。本物の RPC にはつないでいない。
+
+P-T3 で決めたこと:
+
+- **呼べるメソッド**は 7 つ（`eth_chainId`、`eth_getBlockByNumber`、`eth_getBlockByHash`、`eth_getTransactionReceipt`、`eth_call`、`eth_getLogs`、`eth_getStorageAt`）。送る直前の本文そのものを検査する。状態の読み取りは block の hash に固定したものだけ。`eth_call` の先は USDC と履歴の contract だけで、calldata は形と長さが決まったものだけ。再試行と batch はしない。
+- **結果は 3 種**: 観測（`observed`）、まだ（`not_yet`。理由つき）、前提の崩れ（`assumption_broken`）。読めない・古い・食い違うは「まだ」で、「未使用」「無い」「前提の崩れ」にしない。検索の結果は手がかり（`hint`）で、観測にしない。
+- **3 つの決まり**: (a) header は全て、操作ごとの block の事実の表を通る（hash と高さは互いに 1 対 1、親の hash も事実として登録、取引は 1 つの block にだけ載る、時刻は高さの順）。(b) 続きの起点は、読み取りの部品が出したものだけを受け、出した時の基準の block に結び付ける。(c) log が取引に属すると言えるのは、その block の header が、その位置にその取引を載せている時だけ。
+- **結果を返す直前に、基準の block を番号で読み直す**（公開の 6 つの操作の全て）。残る隙間（読み直しの後）は、発行の直前の確かめ（D §2.2。P-T5a）が受ける。
+- **実装の slot の値が壊れている時**は、同じ読み取りを 2 回行い、1 バイトも違わない時だけ前提の崩れとする（D の「壊れた値は X」を、一度の壊れた応答で配備が止まらない形に狭めた）。
+- **祖先の確かめ**: 近い所は親の hash を辿り、遠い所は履歴の contract（EIP-2935）を鎖にする。1 回の操作で届かない所は、続きの起点を返して次の呼び出しで続ける（`finalized` の基準の時だけ）。
+- **receipt の最初の log の番号**: 「block の最初の取引なら 0 から始まる」だけを確かめる（block の log の読み取りは USDC の分に絞っているので、後ろの取引の始まりの番号は決められない）。
+- **RPC を信頼する点**（D §11 の範囲。コードに明記）: block の hash を header から計算し直さない、`finalized` の指定、検索の結果の黙った欠け、receipt の成否、`authorizationState` の値。提供者の選定（P-T13）で扱う。log の `removed` の欄が無い応答は形の崩れとして扱うので、提供者がこの欄を必ず返すことも P-T13 で確かめる。
+
+全体の実行でだけ落ちた試験（P-T3 の間。どれも単独では通る。この増分で触っていない部品）: `tests/wire/multirail-compose.test.ts`、`tests/wire/entry-drain.test.ts`、`tests/unit/evm-facilitator.test.ts`、`tests/unit/diagnostics-sink.test.ts`。**単独でも時々落ちる試験**が 1 つ増えた: `tests/wire/mcp-ingress.test.ts` の「本文が期限までに届かない要求は 408 で切る」（単独で 9 回走らせて 2 回落ちた。時間を測る試験）。`sign-diagnostics-entry` と同じ扱い。
