@@ -5,6 +5,8 @@
 import type { ClientEvmSigner } from "@x402/evm";
 import type { Account, Client } from "viem";
 
+import type { Eip3009Statement } from "../shared/eip3009.js";
+
 /**
  * 送信レール A（x402 / EVM）の**署名能力**。Router はこの中身を持たず、起動時に外から
  * 注入されたものだけを使う（設計 §4.2 の受け皿 B にあたる guarded signer の入口）。
@@ -96,6 +98,36 @@ export class DynamicTargetUnsupportedError extends Error {
   }
 }
 
+/**
+ * 署名する文の全体（`docs/mainnet-public-i1-design.md` §2.4、タスク P-T4c）。x402（EVM）の署名の口が、**鍵に渡す値そのもの**から作る。
+ * 正準の形だけ（アドレスと nonce は小文字の hex、数は 10 進の文字列）。`signingDigest` は、鍵に渡す typed data の EIP-712 の digest（小文字の hex）。
+ */
+export interface SigningStatement extends Eip3009Statement {
+  /** CAIP-2 の network。 */
+  readonly network: string;
+  /** 資産（token の contract）。小文字。 */
+  readonly asset: string;
+  readonly signingDigest: string;
+}
+
+/**
+ * 最後の守りの 1 つの検査（同 §3 の「鍵を呼ぶ」）。`holds` は**同期**で、`true` を返した時だけ通る（`true` 以外の値——Promise を含む——と例外は、
+ * 全て「通らない」）。`name` は診断の符号（小文字・数字・`_`）。
+ */
+export interface SigningGuardCheck {
+  readonly name: string;
+  readonly holds: (statement: SigningStatement) => boolean;
+}
+
+/**
+ * 最後の守り: 検査の列。署名の口は、署名の前の記録の待ちが終わった後、**鍵の呼び出しと同じ同期の区間**で、この列を順に全て確かめ、全てが通った時だけ、
+ * 間に待ちを挟まずに鍵を呼ぶ。検査を足すタスク（述語・時計・上流の範囲）は、この列に検査を足すだけでよい（署名の口の構造は変えない）。
+ */
+export type SigningLastGuard = readonly SigningGuardCheck[];
+
+/** 最後の守りが通らなかった時の、署名の拒否の理由。 */
+export const SIGNING_GUARD_REFUSED_REASON = "destination_signing_guard_refused";
+
 /** message の hash の予約の結果（送信の設計 §2.5、FR-37）。`collision` は同じ message に二度署名しないための拒否。 */
 export type MessageReservation = "reserved" | "collision" | "unavailable";
 
@@ -151,8 +183,11 @@ export interface SentAuthorization {
 /**
  * 署名の前の記録（`docs/refund-design.md` §4.1）。「この値の署名が存在しうる」を耐久に書けた時だけ `recorded`。
  * それ以外（`unavailable`・例外）なら、呼び出した rail は署名しない。
+ *
+ * `statement` は署名する文の全体（タスク P-T4c）。x402（EVM）の組み直しの署名器は、必ず渡す。印のある journal の記録（`handover_authorization`）は
+ * これを行に書く（無ければ書かない = 署名しない）。testnet の記録は今までどおり `sent` の 5 つの欄だけを書く。
  */
-export type RecordAuthorization = (sent: SentAuthorization) => Promise<"recorded" | "unavailable">;
+export type RecordAuthorization = (sent: SentAuthorization, statement?: SigningStatement) => Promise<"recorded" | "unavailable">;
 
 /** 記録が無い・書けないために署名しなかった時の理由（`not_sent`）。 */
 export const AUTHORIZATION_UNRECORDED_REASON = "destination_authorization_unrecorded";

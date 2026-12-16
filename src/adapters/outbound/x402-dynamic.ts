@@ -22,9 +22,10 @@ import { DYNAMIC_RESPONSE_LIMITS, readJsonObjectBody } from "../../net/bounded-b
 import { discardBody, type GuardedTransport } from "../../net/guarded-fetch.js";
 import { parseUpstreamUrl } from "../../net/upstream-url.js";
 import { base58ByteLength, EVM_RECEIPT_FORM, receiptClassOfHeader, type ReceiptClassResult, type ReceiptForm } from "../../shared/x402-receipt.js";
-import type { DestinationOffer, EvmSigningCapability, PayRequest, PayResult, RecordAuthorization, SentAuthorization, UpstreamTarget } from "../../ports/outbound.js";
-import { AUTHORIZATION_UNRECORDED_REASON } from "../../ports/outbound.js";
+import type { DestinationOffer, EvmSigningCapability, PayRequest, PayResult, RecordAuthorization, SentAuthorization, SigningLastGuard, SigningStatement, UpstreamTarget } from "../../ports/outbound.js";
+import { AUTHORIZATION_UNRECORDED_REASON, SIGNING_GUARD_REFUSED_REASON } from "../../ports/outbound.js";
 import type { DiagnosticsSink } from "../../shared/diagnostics.js";
+import { EIP3009_AUTHORIZATION_TYPES, eip3009SigningOf } from "../../shared/eip3009.js";
 import { diagStart, evmCidInputOf, outboundDiagnosticsEnabled, recordChallengeFailure, recordPaid, recordPayTransportFailure, recordSignNotSent, type PayDiagnostics } from "./outbound-diagnostics.js";
 
 // 領収の形は診断の後回しの処理と共有する（`src/shared/x402-receipt.ts`。値は従来と同じ）。
@@ -209,22 +210,11 @@ const TOP_LEVEL_KEYS: ReadonlySet<string> = new Set([...REQUIRED_KEYS, ...DESCRI
 // `breakdown`・`totalUsd`・`acceptId` は説明だけの欄（Exa などが付ける。値は読まない。`docs/dynamic-upstream-post-design.md` FR-P4）。
 const EXTRA_KEYS: ReadonlySet<string> = new Set(["name", "version", "bazaar", "decimals", "breakdown", "totalUsd", "acceptId"]);
 
-/** EIP-3009 の型定義。**上流と SDK のどちらが何を渡しても、署名に使うのはこれ。** */
-const TRANSFER_WITH_AUTHORIZATION = [
-  { name: "from", type: "address" },
-  { name: "to", type: "address" },
-  { name: "value", type: "uint256" },
-  { name: "validAfter", type: "uint256" },
-  { name: "validBefore", type: "uint256" },
-  { name: "nonce", type: "bytes32" },
-] as const;
-const EIP712_DOMAIN = [
-  { name: "name", type: "string" },
-  { name: "version", type: "string" },
-  { name: "chainId", type: "uint256" },
-  { name: "verifyingContract", type: "address" },
-] as const;
-const SDK_TYPES_JSON = stableJson({ TransferWithAuthorization: TRANSFER_WITH_AUTHORIZATION });
+/**
+ * EIP-3009 の型定義は `src/shared/eip3009.ts` の 1 つだけ（**上流と SDK のどちらが何を渡しても、署名に使うのはそれ**。鍵に渡す typed data も、
+ * そこの `eip3009SigningOf` が作る）。ここは、SDK が渡した型定義がそれと同じことを確かめるための写しだけを持つ。
+ */
+const SDK_TYPES_JSON = stableJson(EIP3009_AUTHORIZATION_TYPES);
 const DOMAIN_KEYS = ["chainId", "name", "verifyingContract", "version"] as const;
 const MESSAGE_KEYS = ["from", "nonce", "to", "validAfter", "validBefore", "value"] as const;
 
@@ -361,6 +351,7 @@ export class SigningRefusedError extends Error {
 export async function recordBeforeSigning(
   args: { readonly recordAuthorization?: RecordAuthorization | undefined; readonly requireAuthorizationRecord?: boolean | undefined },
   sent: SentAuthorization,
+  statement?: SigningStatement,
 ): Promise<void> {
   if (args.recordAuthorization === undefined) {
     if (args.requireAuthorizationRecord === true) throw new SigningRefusedError(AUTHORIZATION_UNRECORDED_REASON);
@@ -368,11 +359,84 @@ export async function recordBeforeSigning(
   }
   let recorded: unknown;
   try {
-    recorded = await args.recordAuthorization(sent);
+    recorded = await args.recordAuthorization(sent, statement);
   } catch {
     throw new SigningRefusedError(AUTHORIZATION_UNRECORDED_REASON);
   }
   if (recorded !== "recorded") throw new SigningRefusedError(AUTHORIZATION_UNRECORDED_REASON);
+}
+
+/** 最後の守りの答え。**通ったかどうか（`ok`）と、診断の名前は別**: 名前の無い・形の違う検査が「通った」と読まれることは無い。 */
+export type SigningGuardDecision = { readonly ok: true } | { readonly ok: false; readonly name: string };
+
+/** 写した 1 つの検査。`holds` が `undefined` の検査は、形が違った検査（必ず通らない）。 */
+interface SnapshotCheck {
+  readonly name: string;
+  readonly holds: ((statement: SigningStatement) => unknown) | undefined;
+}
+
+/**
+ * 最後の守りの列の写し（この module が作る、ふつうの配列）。呼ぶ側の列・検査の object には、写した後は触れない（列の差し替え・検査の足し引き・
+ * 名前や関数の書き換えは、写しに届かない）。
+ */
+export interface SigningGuardSnapshot {
+  readonly checks: readonly SnapshotCheck[];
+}
+
+/**
+ * 最後の守りの列を写す（呼ぶ側の列と検査の object を読むのは、ここだけ。それぞれの欄は 1 度だけ読む）。
+ * - 列が配列でない・空・読めない: 必ず通らない検査 1 つの写し（`guard_list_malformed`）。**渡された列が空なら署名しない**（守りを渡した発行は、
+ *   守りが 1 つも無いまま鍵に届かない）。
+ * - 検査が object でない・`holds` が関数でない・`name` が空でない文字列でない: その検査は必ず通らない（診断の名前は `malformed_check_<位置>`）。
+ */
+export function signingGuardSnapshotOf(guard: unknown): SigningGuardSnapshot {
+  const malformed: SigningGuardSnapshot = Object.freeze({ checks: Object.freeze([Object.freeze({ name: "guard_list_malformed", holds: undefined })]) });
+  try {
+    if (!Array.isArray(guard)) return malformed;
+    const length: unknown = guard.length;
+    if (typeof length !== "number" || !Number.isSafeInteger(length) || length < 1) return malformed;
+    const checks: SnapshotCheck[] = [];
+    for (let index = 0; index < length; index += 1) {
+      const entry: unknown = guard[index];
+      const fallback = Object.freeze({ name: `malformed_check_${index}`, holds: undefined });
+      if (typeof entry !== "object" || entry === null) {
+        checks.push(fallback);
+        continue;
+      }
+      const name: unknown = (entry as { name?: unknown }).name;
+      const holds: unknown = (entry as { holds?: unknown }).holds;
+      if (typeof name !== "string" || name === "" || typeof holds !== "function") {
+        checks.push(fallback);
+        continue;
+      }
+      checks.push(Object.freeze({ name, holds: (statement: SigningStatement): unknown => Reflect.apply(holds, entry, [statement]) }));
+    }
+    return Object.freeze({ checks: Object.freeze(checks) });
+  } catch {
+    return malformed;
+  }
+}
+
+/**
+ * 最後の守り（`docs/mainnet-public-i1-design.md` §3 の「鍵を呼ぶ」、タスク P-T4c）の写しを、順に全て確かめる。**同期**（待ちを挟まない）。
+ * 全ての検査が `true` をそのまま返した時だけ `{ ok: true }`。`true` 以外の答え（Promise を返す検査を含む）・例外・形の違った検査は
+ * `{ ok: false, name }`。添え字で回す（呼ぶ側の iterator を使わない）: 最後の検査が返った後に、呼ぶ側の code は走らない。
+ */
+export function signingGuardDecisionOf(snapshot: SigningGuardSnapshot, statement: SigningStatement): SigningGuardDecision {
+  const { checks } = snapshot;
+  for (let index = 0; index < checks.length; index += 1) {
+    const check = checks[index]!;
+    let held: unknown = false;
+    if (check.holds !== undefined) {
+      try {
+        held = check.holds(statement);
+      } catch {
+        held = false;
+      }
+    }
+    if (held !== true) return { ok: false, name: check.name };
+  }
+  return { ok: true };
 }
 
 export interface RebuildingSigner {
@@ -401,6 +465,11 @@ export function createRebuildingSigner(args: {
   readonly recordAuthorization?: RecordAuthorization | undefined;
   /** `true` なら、`recordAuthorization` が無い時に署名しない（本番の合成が立てる。秘匿購入の発行と試験の fixture は立てない）。 */
   readonly requireAuthorizationRecord?: boolean | undefined;
+  /**
+   * 最後の守り（タスク P-T4c）。あれば、署名の前の記録の待ちが終わった後、元の署名器の呼び出しと同じ同期の区間で全て確かめ、1 つでも通らなければ
+   * 署名しない。無ければ今までどおり（期限だけ）。
+   */
+  readonly lastGuard?: SigningLastGuard | undefined;
 }): RebuildingSigner {
   const { destination, offer } = args;
   const tokenDomain = destination.tokenDomain;
@@ -409,14 +478,31 @@ export function createRebuildingSigner(args: {
   }
   const chainId = evmChainIdOf(destination.network);
   const verifyingContract = getAddress(destination.asset);
-  const from = getAddress(args.signer.address);
+  /*
+   * 呼ぶ側の object から読むものは、ここ（組み立ての時）で 1 度だけ読んで、手元の値にする: 署名器のアドレスと署名の関数（元の署名器に束ねる）、
+   * 時計、期限、最後の守りの列の写し。鍵の呼び出しと同じ同期の区間は、ここで取った値だけを使う（署名器の getter・列の iterator・後からの
+   * 書き換えは、区間の中で走らない）。最後の守りの列は**ここで写す**: 合成の時に足した検査は必ず入り、写した後の列の書き換えは届かない。
+   */
+  const original = args.signer;
+  const signerAddress = original.address;
+  const delegate: unknown = original.signTypedData;
+  if (typeof delegate !== "function") {
+    throw new Error("x402 signer has no signTypedData");
+  }
+  const callKey = (typedData: unknown): Promise<`0x${string}`> => Reflect.apply(delegate, original, [typedData]) as Promise<`0x${string}`>;
+  const now = args.now;
+  const deadlineMs = args.deadlineMs;
+  // 渡された列は 1 度だけ読む（「あるか」と「中身」を、同じ 1 回の読みで決める）。
+  const givenGuard: unknown = args.lastGuard;
+  const guard = givenGuard === undefined ? undefined : signingGuardSnapshotOf(givenGuard);
+  const from = getAddress(signerAddress);
   const to = getAddress(offer.payTo);
   const value = BigInt(offer.amount);
   let armed = false;
   let signatures = 0;
 
   const signer = {
-    address: args.signer.address,
+    address: signerAddress,
     async signTypedData(message: {
       domain: Record<string, unknown>;
       types: Record<string, unknown>;
@@ -428,7 +514,7 @@ export function createRebuildingSigner(args: {
       }
       armed = false;
       // 承認の期限は署名口の入口（実際の署名の委譲の前。arm の後に SDK が待っても期限後には署名しない。送信の設計 §2.4）。
-      if (args.deadlineMs !== undefined && !(args.now() < args.deadlineMs)) {
+      if (deadlineMs !== undefined && !(now() < deadlineMs)) {
         throw new SigningRefusedError("destination_deadline");
       }
       if (!isRecord(message) || message.primaryType !== "TransferWithAuthorization") {
@@ -463,7 +549,7 @@ export function createRebuildingSigner(args: {
       const validAfter = inner["validAfter"];
       const validBefore = inner["validBefore"];
       const nonce = inner["nonce"];
-      const nowSeconds = BigInt(Math.floor(args.now() / 1000));
+      const nowSeconds = BigInt(Math.floor(now() / 1000));
       if (
         typeof validAfter !== "bigint" ||
         typeof validBefore !== "bigint" ||
@@ -476,22 +562,37 @@ export function createRebuildingSigner(args: {
       ) {
         throw new SigningRefusedError("destination_signing_validity_out_of_range");
       }
+      // 署名する文の全体（正準の形）。鍵に渡す typed data と digest は、この文から、共有の 1 つの組み立て（`eip3009SigningOf`）が作る
+      // （型定義も typed data の形も、ここでは持たない）。typed data は全体が凍っていて、記録の後に組み直さない。
+      const message712 = Object.freeze({ from: from.toLowerCase(), to: to.toLowerCase(), value: value.toString(), validAfter: validAfter.toString(), validBefore: validBefore.toString(), nonce: nonce.toLowerCase() });
+      const domain712 = Object.freeze({ name: tokenDomain.name, version: tokenDomain.version, chainId: String(chainId), verifyingContract: verifyingContract.toLowerCase() });
+      const signing = eip3009SigningOf({ domain: domain712, message: message712 });
+      if (signing === undefined) {
+        throw new SigningRefusedError("destination_signing_args_mismatch");
+      }
+      const typedData = signing.typedData;
+      const statement: SigningStatement = Object.freeze({ network: destination.network, asset: verifyingContract.toLowerCase(), domain: domain712, message: message712, signingDigest: signing.signingDigest });
+      // 渡された最後の守りの列が形の違うもの（空を含む）なら、記録を書く前に断る（署名の前の記録を無駄に書かない。下の区間でも必ず通らない）。
+      if (guard !== undefined && guard.checks.some((check) => check.holds === undefined)) {
+        throw new SigningRefusedError(SIGNING_GUARD_REFUSED_REASON);
+      }
       // 署名の前の記録（`docs/refund-design.md` §4.1）: 全ての検査を通った値を、元の署名器に渡す前に耐久に書く。書けなければ署名しない。
-      await recordBeforeSigning(args, { network: destination.network, asset: destination.asset, from, nonce: nonce.toLowerCase(), validBefore: validBefore.toString() });
+      await recordBeforeSigning(args, { network: destination.network, asset: destination.asset, from, nonce: nonce.toLowerCase(), validBefore: validBefore.toString() }, statement);
+      /*
+       * ── 鍵の呼び出しと同じ同期の区間（`docs/mainnet-public-i1-design.md` §3 の「鍵を呼ぶ」）。ここから鍵の呼び出しまで、`await` を置かない
+       * （microtask にも譲らない）。使うのは手元の値だけ: 組み立ての時に取った時計・期限・守りの写し・署名の関数と、上で作った凍った文と
+       * typed data。呼ぶ側の object の欄は読まない。順は「期限（時計を読む）→ 最後の守りの写し（添え字で回す）→ 数える → 鍵」で、最後の検査が
+       * 返った後に走る呼ぶ側の code は、鍵そのものだけ。記録の待ちの間に変わった条件は、ここで見る。検査を足す時は、最後の守りの列に足す。
+       */
       // 検査と記録の間に期限を越えたかもしれない。**実際の委譲の直前**にもう一度（送信の設計 §2.4）。
-      if (args.deadlineMs !== undefined && !(args.now() < args.deadlineMs)) {
+      if (deadlineMs !== undefined && !(now() < deadlineMs)) {
         throw new SigningRefusedError("destination_deadline");
       }
+      if (guard !== undefined && !signingGuardDecisionOf(guard, statement).ok) {
+        throw new SigningRefusedError(SIGNING_GUARD_REFUSED_REASON);
+      }
       signatures += 1;
-      return args.signer.signTypedData({
-        domain: { name: tokenDomain.name, version: tokenDomain.version, chainId, verifyingContract },
-        types: {
-          EIP712Domain: EIP712_DOMAIN.map((field) => ({ ...field })),
-          TransferWithAuthorization: TRANSFER_WITH_AUTHORIZATION.map((field) => ({ ...field })),
-        },
-        primaryType: "TransferWithAuthorization",
-        message: { from, to, value, validAfter, validBefore, nonce: nonce as `0x${string}` },
-      });
+      return callKey(typedData);
     },
   };
   return {
@@ -605,7 +706,7 @@ export function createX402ChallengeReader(deps: { readonly transport: GuardedTra
 
 export type X402SignOnlyResult =
   | { readonly ok: true; readonly payload: PaymentPayloadLike; readonly headers: Record<string, string>; readonly validBefore: bigint }
-  | { readonly ok: false; readonly reason: "destination_deadline" | "destination_not_signed" | "destination_offer_changed" | "destination_payload_mismatch" | typeof AUTHORIZATION_UNRECORDED_REASON; readonly payload?: PaymentPayloadLike };
+  | { readonly ok: false; readonly reason: "destination_deadline" | "destination_not_signed" | "destination_offer_changed" | "destination_payload_mismatch" | typeof AUTHORIZATION_UNRECORDED_REASON | typeof SIGNING_GUARD_REFUSED_REASON; readonly payload?: PaymentPayloadLike };
 
 export interface PaymentPayloadLike {
   readonly x402Version: number;
@@ -627,6 +728,8 @@ export async function signX402PaymentOnly(args: {
   readonly deadlineMs: number;
   readonly recordAuthorization?: RecordAuthorization | undefined;
   readonly requireAuthorizationRecord?: boolean | undefined;
+  /** 最後の守り（`createRebuildingSigner` にそのまま渡す）。 */
+  readonly lastGuard?: SigningLastGuard | undefined;
 }): Promise<X402SignOnlyResult> {
   const { capability, profile, approved, challenge, now } = args;
   const approvedJson = stableJson(approved);
@@ -638,7 +741,7 @@ export async function signX402PaymentOnly(args: {
   // SDK には写しを渡す（SDK が書き換えても、照合に使う値は変わらない）。
   const selected = JSON.parse(JSON.stringify(current)) as PaymentRequired["accepts"][number];
 
-  const guard = createRebuildingSigner({ signer: capability.signer, destination: profile.destination, offer: approved, now, deadlineMs: args.deadlineMs, recordAuthorization: args.recordAuthorization, requireAuthorizationRecord: args.requireAuthorizationRecord });
+  const guard = createRebuildingSigner({ signer: capability.signer, destination: profile.destination, offer: approved, now, deadlineMs: args.deadlineMs, recordAuthorization: args.recordAuthorization, requireAuthorizationRecord: args.requireAuthorizationRecord, lastGuard: args.lastGuard });
   const client = new x402Client((_version, requirements) => {
     if (requirements.length !== 1 || stableJson(requirements[0]) !== approvedJson) {
       throw new SigningRefusedError("destination_selected_offer_mismatch");
@@ -665,7 +768,8 @@ export async function signX402PaymentOnly(args: {
     payload = await httpClient.createPaymentPayload({ x402Version: 2, resource: challenge.resource, accepts: [selected] } as PaymentRequired);
   } catch (error) {
     // payload 生成の失敗は送信前。署名の境界で止めた場合もここに来る。期限の拒否は理由をそのまま出す。
-    return { ok: false, reason: isSigningRefusal(error, AUTHORIZATION_UNRECORDED_REASON) ? AUTHORIZATION_UNRECORDED_REASON : isSigningRefusal(error, "destination_deadline") ? "destination_deadline" : "destination_not_signed" };
+    const refusal = [AUTHORIZATION_UNRECORDED_REASON, SIGNING_GUARD_REFUSED_REASON, "destination_deadline"] as const;
+    return { ok: false, reason: refusal.find((reason) => isSigningRefusal(error, reason)) ?? "destination_not_signed" };
   }
   const like = payload as unknown as PaymentPayloadLike;
   if (guard.signatures() !== 1 || stableJson((payload as { accepted?: unknown }).accepted) !== approvedJson || payload.x402Version !== 2) {

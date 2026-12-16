@@ -23,6 +23,7 @@ import {
   DEPLOYMENT_ROW_ID,
   EVIDENCE_ROW_RULES,
   MAX_OBSERVED_ALIASES,
+  authKeyOf,
   emptyMarkedLedger,
   issuanceReservationKeyOf,
   reduceMarkedRow,
@@ -39,6 +40,7 @@ import {
   type HandoverCreatedInput,
 } from "../../src/core/store.js";
 import { openMainnetRouter } from "../../src/main.js";
+import { eip3009SigningDigestOf } from "../../src/shared/eip3009.js";
 import { createRealEvmCapability } from "../../tools/real-evm-capability.js";
 import { initMainnetJournal } from "../../tools/journal-init.js";
 import { MAINNET_NETWORK, MAINNET_USDC, TEST_HANDOVER_RECIPIENT, TEST_MAINNET_SHAPE_CONSTANTS, syntheticMainnetRuntimeConfig } from "../fixtures/mainnet-shape-config.js";
@@ -190,10 +192,35 @@ function markedCreated(n: number, mark: unknown = 1): Record<string, unknown> {
     handover: { orderDigest, pay: "usdc", profileId: "usdc-base", url: URL_A, gen: GEN, upstreamOffer: UPSTREAM, pricing: { upstreamAmount: "100000", converted: "100000", fee: "3000", total: "103000" }, acceptBy: 1_800_000_050_000, issueBy: 1_800_000_080_000, termsFingerprint: `sha256:${"7".repeat(64)}` },
   };
   const patch = handoverCreatedPatch(input) as Record<string, unknown>;
-  const handover = { ...(patch["handover"] as Record<string, unknown>) };
+  // 印のある `created` は、この注文で署名に使う署名者を持つ（P-T4c）。
+  const handover: Record<string, unknown> = { ...(patch["handover"] as Record<string, unknown>), outboundSigner: SIGNER };
   if (mark !== undefined) handover["evidence"] = mark;
   return { ...patch, handover };
 }
+
+/** 署名の前の記録の行（P-T4c: 署名する文の全体と、その digest）。`change` は行の欄、`domain` は domain の欄を置き換える。digest は置き換えた後の文から計算する。 */
+function authorizationPatch(n: number, change: Record<string, unknown> = {}, domain: Record<string, unknown> = {}): Record<string, unknown> {
+  const row: Record<string, unknown> = {
+    orderDigest: orderDigestOf(n),
+    authKey: authKeyOf({ network: NET, asset: USDC, from: fromOf(n), nonce: nonceOf(n) }),
+    network: NET,
+    asset: USDC,
+    from: SIGNER,
+    to: UPSTREAM.payTo,
+    value: UPSTREAM.amount,
+    validAfter: "0",
+    validBefore: "1800000200",
+    nonce: `0x${hex(`out-${n}`)}`,
+    domain: { name: UPSTREAM.extra.name, version: UPSTREAM.extra.version, chainId: NET.slice("eip155:".length), verifyingContract: USDC, ...domain },
+    ...change,
+  };
+  const d = row["domain"] as Record<string, string>;
+  const digest = eip3009SigningDigestOf({ domain: { name: d["name"]!, version: d["version"]!, chainId: d["chainId"]!, verifyingContract: d["verifyingContract"]! }, message: { from: row["from"] as string, to: row["to"] as string, value: row["value"] as string, validAfter: row["validAfter"] as string, validBefore: row["validBefore"] as string, nonce: row["nonce"] as string } });
+  return { signingDigest: digest ?? `0x${"0".repeat(64)}`, ...row };
+}
+
+/** 注文 `n` の正しい署名の前の記録の digest（発行の行が持つ値）。 */
+const signingDigestOf = (n: number): string => authorizationPatch(n)["signingDigest"] as string;
 
 function boundPatch(n: number, change: Record<string, unknown> = {}): Record<string, unknown> {
   return { digest: hex(`digest-${n}`), payer: fromOf(n), network: NET, asset: USDC, from: fromOf(n), to: PAY_TO, value: "103000", validAfter: "0", validBefore: "1800000100", nonce: nonceOf(n), ...change };
@@ -237,9 +264,9 @@ function happyRow(n: number, event: (typeof HAPPY)[number]): Row {
     case "handover_issuance_reserved":
       return r(n, event, { orderDigest: orderDigestOf(n), inboundIdentity: issuanceReservationKeyOf({ network: NET, asset: USDC, from: fromOf(n), nonce: nonceOf(n) }) });
     case "handover_authorization":
-      return r(n, event, { network: NET, asset: USDC, from: SIGNER, nonce: `0x${hex(`out-${n}`)}`, validBefore: "1800000200" });
+      return r(n, event, authorizationPatch(n));
     case "handover_issued":
-      return r(n, event, { headerName: "PAYMENT-SIGNATURE", headerSha256: "e".repeat(64), expiresAtMs: 1_800_000_200_000, storedBytes: 612 });
+      return r(n, event, { headerName: "PAYMENT-SIGNATURE", headerSha256: "e".repeat(64), expiresAtMs: 1_800_000_200_000, storedBytes: 612, signingDigest: signingDigestOf(n) });
   }
 }
 
@@ -657,22 +684,35 @@ describe("行ごとの条件", () => {
   });
 
   test("consumed reservation survives replay", async () => {
-    // 2 つの注文が同じ authorization に結び付いた場合（持ち主の索引は P-T4c）でも、消費した予約の鍵は再生の後も消費したまま。
+    // 消費した予約の鍵は、再生の後も消費したまま: 同じ鍵の 2 つ目の予約は `reservation_consumed`。
+    // 2 つの注文が同じ authorization を持つ記録は、store の口からは作れない（持ち主の索引が 2 つ目の束縛を拒む。P-T4c）。そこで、journal の行で
+    // 鍵を消費し（注文 1 の予約）、別の authorization で決済した注文 2 を書き、**再生で作った記録**の上で、注文 2 の束縛だけを注文 1 のものに
+    // 置き換えた記録を手で組む（索引とは別の守り: 予約の鍵の消費そのものを確かめる）。
+    const KEY = issuanceReservationKeyOf({ network: NET, asset: USDC, from: fromOf(1), nonce: nonceOf(1) });
+    const reserve = r(2, "handover_issuance_reserved", { orderDigest: orderDigestOf(2), inboundIdentity: KEY });
+    /** 再生・追記で作った記録の、注文 2 の束縛を注文 1 のものにした記録の上で、注文 2 が同じ鍵を予約しようとした答え。 */
+    const secondReservation = (ledger: MarkedLedger) => {
+      const shared = { ...ledger.orders.get(pid(2))!, bound: ledger.orders.get(pid(1))!.bound! };
+      return reduceMarkedRow({ ...ledger, orders: new Map([...ledger.orders, [pid(2), shared]]) }, { seq: 99, ...reserve }, { status: "source_settled", refundHeld: () => false });
+    };
     const { config, journal } = await freshMarked();
-    const store = await IntentStore.load(journal);
-    for (const row of happyTo(1, "handover_issuance_reserved")) await store.append(row.paymentId, row.event, row.patch);
-    const second = [...happyTo(2, "source_acknowledged").map((row) => (row.event === "source_credential_bound" ? r(2, row.event, boundPatch(2, { from: fromOf(1), payer: fromOf(1), nonce: nonceOf(1) })) : row)), r(2, "source_settled", settledPatch(2, { eventId: nonceOf(1), payer: fromOf(1) }))];
-    for (const row of second) await store.append(row.paymentId, row.event, row.patch);
-    const reserveLive = r(2, "handover_issuance_reserved", { orderDigest: orderDigestOf(2), inboundIdentity: issuanceReservationKeyOf({ network: NET, asset: USDC, from: fromOf(1), nonce: nonceOf(1) }) });
-    await expect(store.append(reserveLive.paymentId, reserveLive.event, reserveLive.patch)).rejects.toThrow(expect.objectContaining({ violation: "reservation_consumed" }));
+    const store = await loadLive(journal);
+    for (const row of [...happyTo(1, "handover_issuance_reserved"), ...happyTo(2, "source_settled")]) await store.append(row.paymentId, row.event, row.patch);
+    // 走っている間の記録。
+    expect(secondReservation(store.markedLedger!)).toEqual({ ok: false, violation: "reservation_consumed" });
     await journal.close();
     const reopened = await openMarked(config);
+    // 再生（開き直した journal の行だけから）: 鍵は消費したままで、2 つ目の予約を拒む。
     const restored = IntentStore.replayMarked(reopened.records);
-    expect(restored.markedLedger!.consumed.has(issuanceReservationKeyOf({ network: NET, asset: USDC, from: fromOf(1), nonce: nonceOf(1) }))).toBe(true);
-    const reserve = r(2, "handover_issuance_reserved", { orderDigest: orderDigestOf(2), inboundIdentity: issuanceReservationKeyOf({ network: NET, asset: USDC, from: fromOf(1), nonce: nonceOf(1) }) });
-    expect(() => IntentStore.replayMarked([...reopened.records, { seq: reopened.records.length + 1, at: AT, ...reserve }])).toThrow(expect.objectContaining({ violation: "reservation_consumed" }));
-    // 起動の道（照合の行を書いた後）でも、追記は 1 バイトも書かずに断る。
+    expect(restored.markedLedger!.consumed.has(KEY)).toBe(true);
+    expect(secondReservation(restored.markedLedger!)).toEqual({ ok: false, violation: "reservation_consumed" });
+    // 対照: 鍵を消費した行（注文 1 の予約）の無い再生では、同じ記録の同じ予約は通る（拒む理由は、消費だけ）。
+    const unconsumed = IntentStore.replayMarked(recordsOf([...happyTo(1, "source_settled"), ...happyTo(2, "source_settled")]));
+    expect(unconsumed.markedLedger!.consumed.has(KEY)).toBe(false);
+    expect(secondReservation(unconsumed.markedLedger!).ok).toBe(true);
+    // 起動の道（照合の行を書いた後）でも、鍵は消費したままで、追記は 1 バイトも書かずに断る。
     const loaded = await IntentStore.load(reopened);
+    expect(secondReservation(loaded.markedLedger!)).toEqual({ ok: false, violation: "reservation_consumed" });
     const bytes = readFileSync(config.journalPath).toString("hex");
     expect(loaded.statusOf(pid(2))).toBe("paid_undelivered");
     await expect(loaded.append(reserve.paymentId, reserve.event, reserve.patch)).rejects.toThrow(MarkedRowRefusedError);
@@ -937,7 +977,7 @@ describe("配備の全体の停止と解除", () => {
 
   test("通常の起動は停止を解かない（再起動をまたいで停止が続く）", async () => {
     const { config, journal } = await freshMarked();
-    const store = await IntentStore.load(journal);
+    const store = await loadLive(journal);
     for (const row of [happyRow(1, "created"), haltRow()]) await store.append(row.paymentId, row.event, row.patch);
     await journal.close();
     const reloaded = await IntentStore.load(await openMarked(config));
@@ -1067,6 +1107,13 @@ async function openMarked(config: MainnetRuntimeConfig, checked = true): Promise
   return journal;
 }
 
+/** 生きた追記をする store（今の設定の署名者を置く。P-T4c: 置かない store は、署名者に結び付いた行を書かない）。 */
+async function loadLive(journal: Journal): Promise<IntentStore> {
+  const store = await IntentStore.load(journal);
+  store.setLiveOutboundSigner(SIGNER);
+  return store;
+}
+
 function bytesOf(config: MainnetRuntimeConfig): { journal: string; checkpoint: string } {
   return { journal: readFileSync(config.journalPath).toString("hex"), checkpoint: readFileSync(config.checkpointPath).toString("hex") };
 }
@@ -1074,7 +1121,7 @@ function bytesOf(config: MainnetRuntimeConfig): { journal: string; checkpoint: s
 describe("走っている間の追記", () => {
   test("受けない行は 1 バイトも書かずに断り、状態も変えない。断りは行の連番を持つ", async () => {
     const { config, journal } = await freshMarked();
-    const store = await IntentStore.load(journal);
+    const store = await loadLive(journal);
     for (const row of happyTo(1, "handover_budget_reserved")) await store.append(row.paymentId, row.event, row.patch);
     const before = { bytes: bytesOf(config), state: markedStateOf(store), rows: journal.records.length };
     for (const row of [happyRow(1, "source_settled"), r(1, "source_mystery"), r(9, "source_pending"), r(1, "source_acknowledged", { ackTxRef: txOf(1, 0) })]) {
@@ -1093,11 +1140,11 @@ describe("走っている間の追記", () => {
 
   test("store の既存の行の検査（保管の記録の形・受取先など）も書く前の遷移の中: 0 バイトで断り、以後も書け、journal は開き直せる", async () => {
     const { config, journal } = await freshMarked();
-    const store = await IntentStore.load(journal);
+    const store = await loadLive(journal);
     for (const row of happyTo(1, "handover_authorization")) await store.append(row.paymentId, row.event, row.patch);
     const before = { bytes: bytesOf(config), state: markedStateOf(store), rows: journal.records.length };
     // 発行の記録の形（保管の記録）は store の既存の検査が持つ。
-    await expect(store.append(pid(1), "handover_issued", { headerName: "PAYMENT-SIGNATURE" })).rejects.toThrow("journal: malformed handover_issued row");
+    await expect(store.append(pid(1), "handover_issued", { headerName: "PAYMENT-SIGNATURE", signingDigest: signingDigestOf(1) })).rejects.toThrow("journal: malformed handover_issued row");
     // 返金の予定の形（store の既存の検査）。
     await expect(store.append(pid(1), "refund_planned", { refundId: "not-a-uuid" })).rejects.toThrow();
     expect({ bytes: bytesOf(config), state: markedStateOf(store), rows: journal.records.length }).toEqual(before);
@@ -1110,7 +1157,7 @@ describe("走っている間の追記", () => {
 
   test("書くのは、遷移を作った正準の写しのバイト列（呼ぶ側の object を後で変えても、書いた行と状態は同じ）", async () => {
     const { config, journal } = await freshMarked();
-    const store = await IntentStore.load(journal);
+    const store = await loadLive(journal);
     const patch = markedCreated(1);
     let reads = 0;
     // 読むたびに値の変わる欄（2 度直列化すると、確かめた行と書く行が違う）。
@@ -1128,7 +1175,7 @@ describe("走っている間の追記", () => {
 
   test("遷移を作った後に書けなければ（journal を閉じた）、状態は前のまま（遷移の後の状態は書けた時だけ公開する）", async () => {
     const { journal } = await freshMarked();
-    const store = await IntentStore.load(journal);
+    const store = await loadLive(journal);
     for (const row of happyTo(1, "source_acknowledged")) await store.append(row.paymentId, row.event, row.patch);
     const before = markedStateOf(store);
     await journal.close();
@@ -1139,7 +1186,7 @@ describe("走っている間の追記", () => {
 
   test("同時に呼んだ追記は 1 つずつ（遷移と書き込みが重ならない）: 両方の状態が正しく、書いたバイト列の再生と同じ", async () => {
     const { config, journal } = await freshMarked();
-    const store = await IntentStore.load(journal);
+    const store = await loadLive(journal);
     const rows = [happyRow(1, "created"), happyRow(2, "created"), r(1, "source_mystery"), happyRow(1, "source_credential_bound"), happyRow(2, "source_credential_bound")];
     const results = await Promise.allSettled(rows.map((row) => store.append(row.paymentId, row.event, row.patch)));
     expect(results.map((result) => result.status)).toEqual(["fulfilled", "fulfilled", "rejected", "fulfilled", "fulfilled"]);
@@ -1157,7 +1204,7 @@ describe("走っている間の追記", () => {
 
   test("store の既存の検査が、索引を一部変えた後に投げても、状態は前と同じで 0 バイト", async () => {
     const { config, journal } = await freshMarked();
-    const store = await IntentStore.load(journal);
+    const store = await loadLive(journal);
     await store.append(pid(1), "created", markedCreated(1));
     const before = { bytes: bytesOf(config), state: markedStateOf(store), rows: journal.records.length, quote: store.byQuoteId("0xq-2") };
     // `created` の反映は、注文の表を足した後に、見積りの索引を足す。後の方で投げさせる（索引の一部だけが変わった状態で失敗する）。
@@ -1206,7 +1253,7 @@ describe("走っている間の追記", () => {
 
   test("書いた行の反映は、書く前の確かめと同じ reducer（予約の口も同じ道）", async () => {
     const { journal } = await freshMarked();
-    const store = await IntentStore.load(journal);
+    const store = await loadLive(journal);
     for (const row of happyTo(1, "source_settled")) await store.append(row.paymentId, row.event, row.patch);
     // 既存の予約の口は、行の形を自分で作る（印のある journal の鍵の形でない）: reducer が断り、`unavailable`。
     expect(await store.reserveHandoverIssuance(pid(1), orderDigestOf(1), `x402|${NET}|${txOf(1, 0)}|${nonceOf(1)}`)).toBe("unavailable");
@@ -1279,14 +1326,30 @@ function storeViewOf(store: IntentStore, orders: readonly OrderModel[]): unknown
 /** 受けられない行の候補（違反の種類つき）。どれも、書かずに断り、状態を変えないこと。 */
 function invalidCandidatesOf(orders: readonly OrderModel[], halted: number | undefined): Array<{ kind: string; row: Row }> {
   const out: Array<{ kind: string; row: Row }> = [{ kind: "orphan", row: r(9, "source_pending") }, { kind: "halt_state", row: halted === undefined ? releaseRow(1) : haltRow() }];
+  // P-T4c: 署名者の無い `created`、今の設定の署名者と違う署名者の `created`（生きた追記の決まり）。
+  const unsigned = markedCreated(8);
+  delete (unsigned["handover"] as Record<string, unknown>)["outboundSigner"];
+  out.push({ kind: "created_without_signer", row: r(8, "created", unsigned) });
+  const rotated = markedCreated(8);
+  (rotated["handover"] as Record<string, unknown>)["outboundSigner"] = fromOf(8);
+  out.push({ kind: "created_other_signer", row: r(8, "created", rotated) });
   for (const o of orders) {
     out.push({ kind: "duplicate_created", row: happyRow(o.n, "created") }, { kind: "unknown_event", row: r(o.n, "source_mystery") });
     if (o.stage === 0) out.push({ kind: "non_canonical_payer", row: r(o.n, "source_credential_bound", boundPatch(o.n, { payer: fromOf(o.n).toUpperCase().replace("0X", "0x") })) });
     if (o.stage >= 5) out.push({ kind: "repeat_settled", row: happyRow(o.n, "source_settled") });
     if (o.stage >= 1 && o.stage < 5) out.push({ kind: "reserve_before_settled", row: happyRow(o.n, "handover_issuance_reserved") });
     if (o.stage >= 5 && !o.displaced && o.reconciled === undefined) out.push({ kind: "realias_not_displaced", row: r(o.n, "source_realiased", { inclusion: inclusionOf(o.n, o.aliasK + 1), previous: inclusionOf(o.n, o.aliasK) }) });
-    if (o.stage === 7 && !o.terminal) out.push({ kind: "store_shape", row: r(o.n, "handover_issued", { headerName: "PAYMENT-SIGNATURE" }) });
+    if (o.stage === 7 && !o.terminal) out.push({ kind: "store_shape", row: r(o.n, "handover_issued", { headerName: "PAYMENT-SIGNATURE", signingDigest: signingDigestOf(o.n) }) });
     if (o.closed) out.push({ kind: "after_closed", row: r(o.n, "unknown", { outcome: "none", reason: "interrupted_at_restart" }) });
+    // P-T4c の行: 持ち主のいる authorization の束縛、取引の hash で作った予約の鍵、文と合わない digest、別の署名者の文、署名の前の記録と違う発行の digest。
+    const authOwner = orders.find((p) => p !== o && p.stage >= 1);
+    if (authOwner !== undefined && o.stage === 0) out.push({ kind: "credential_conflict", row: r(o.n, "source_credential_bound", boundPatch(o.n, { from: fromOf(authOwner.n), payer: fromOf(authOwner.n), nonce: nonceOf(authOwner.n) })) });
+    if (o.stage === 5 && !o.terminal) out.push({ kind: "tx_hash_identity", row: r(o.n, "handover_issuance_reserved", { orderDigest: orderDigestOf(o.n), inboundIdentity: `x402|${NET}|${txOf(o.n, o.aliasK)}|${nonceOf(o.n)}` }) });
+    if (o.stage === 6 && !o.terminal) {
+      out.push({ kind: "signing_digest", row: r(o.n, "handover_authorization", authorizationPatch(o.n, { signingDigest: `0x${hex("other-digest")}` })) });
+      out.push({ kind: "signer_mismatch", row: r(o.n, "handover_authorization", authorizationPatch(o.n, { from: fromOf(o.n) })) });
+    }
+    if (o.stage === 7 && !o.terminal) out.push({ kind: "issued_digest", row: r(o.n, "handover_issued", { ...happyRow(o.n, "handover_issued").patch, signingDigest: `0x${hex("other-digest")}` }) });
     // 持ち主は今の取り込みだけ（外れている注文の位置は空いている）。
     const owner = orders.find((p) => p !== o && p.stage >= 5 && !p.displaced);
     if (owner !== undefined && o.stage >= 1 && o.stage < 5 && o.reconciled === undefined) out.push({ kind: "alias_collision", row: reconciledRow(o.n, "paid_finalized", inclusionOf(owner.n, owner.aliasK)) });
@@ -1364,21 +1427,27 @@ describe("対称性: 1 行ずつ足した状態 = その時点の行の再生（
     for (let seed = 1; seed <= 8; seed += 1) {
       const random = rng(seed);
       const { config, journal } = await freshMarked();
-      const store = await IntentStore.load(journal);
+      const store = await loadLive(journal);
       const orders: OrderModel[] = [];
       let halted: number | undefined;
       const seen = new Set<string>();
       for (let step = 0; step < 40; step += 1) {
+        const tryInvalid = async (bad: { kind: string; row: Row }): Promise<void> => {
+          const before = { bytes: bytesOf(config), state: markedStateOf(store), rows: journal.records.length };
+          await expect(store.append(bad.row.paymentId, bad.row.event, bad.row.patch), `seed ${seed} step ${step} invalid ${bad.kind}`).rejects.toThrow();
+          expect({ bytes: bytesOf(config), state: markedStateOf(store), rows: journal.records.length }, `seed ${seed} step ${step} invalid ${bad.kind}`).toEqual(before);
+          invalidSeen.add(bad.kind);
+        };
         if (orders.length > 0 && random() < 0.35) {
           const all = invalidCandidatesOf(orders, halted);
           // まだ試していない種類を先に（全ての種類を通すため）。
           const fresh = all.filter((entry) => !invalidSeen.has(entry.kind));
           const invalid = fresh.length > 0 ? fresh : all;
-          const bad = invalid[Math.floor(random() * invalid.length)]!;
-          const before = { bytes: bytesOf(config), state: markedStateOf(store), rows: journal.records.length };
-          await expect(store.append(bad.row.paymentId, bad.row.event, bad.row.patch), `seed ${seed} step ${step} invalid ${bad.kind}`).rejects.toThrow();
-          expect({ bytes: bytesOf(config), state: markedStateOf(store), rows: journal.records.length }, `seed ${seed} step ${step} invalid ${bad.kind}`).toEqual(before);
-          invalidSeen.add(bad.kind);
+          await tryInvalid(invalid[Math.floor(random() * invalid.length)]!);
+        }
+        // まだ試していない種類は、初めて作れる段になった時に必ず試す（乱数を使わない: 予約の後・署名の前の記録の後など、短い段だけの行を逃さない）。
+        for (const bad of invalidCandidatesOf(orders, halted)) {
+          if (orders.length > 0 && !invalidSeen.has(bad.kind)) await tryInvalid(bad);
         }
         const nextSeq = journal.records.length + 1;
         const candidates = candidatesOf(orders, halted);
@@ -1413,7 +1482,27 @@ describe("対称性: 1 行ずつ足した状態 = その時点の行の再生（
     // 全ての種で、行の種類と違反の種類の大半を通る。
     expect(validSeen.size, `kinds of rows: ${[...validSeen].join(",")}`).toBeGreaterThan(14);
     expect([...invalidSeen].sort(), "kinds of invalid rows tried").toEqual(
-      ["after_closed", "alias_collision", "duplicate_created", "halt_state", "non_canonical_payer", "orphan", "realias_not_displaced", "repeat_settled", "reserve_before_settled", "store_shape", "unknown_event"].sort(),
+      [
+        "after_closed",
+        "alias_collision",
+        "duplicate_created",
+        "halt_state",
+        "non_canonical_payer",
+        "orphan",
+        "realias_not_displaced",
+        "repeat_settled",
+        "reserve_before_settled",
+        "store_shape",
+        "unknown_event",
+        // P-T4c で足した行の違反。
+        "created_other_signer",
+        "created_without_signer",
+        "credential_conflict",
+        "issued_digest",
+        "signer_mismatch",
+        "signing_digest",
+        "tx_hash_identity",
+      ].sort(),
     );
   }, 180_000);
 });
@@ -1422,7 +1511,7 @@ describe("起動: 再生の検査は、回復の書き込みと照合の行の�
   /** 正しい行（途中で止まった注文を含む）の後に、受けられない行を journal へ生で書く（store を通さない）。 */
   async function journalWithViolation(): Promise<{ config: MainnetRuntimeConfig }> {
     const { config, journal } = await freshMarked();
-    const store = await IntentStore.load(journal);
+    const store = await loadLive(journal);
     for (const row of [...happyTo(1, "source_pending"), ...happyTo(2, "handover_budget_reserved")]) await store.append(row.paymentId, row.event, row.patch);
     const bad = happyRow(2, "source_settled");
     await journal.append({ paymentId: bad.paymentId, event: bad.event, patch: bad.patch });
@@ -1482,7 +1571,7 @@ describe("再起動: 各境・決着の後で同じ状態", () => {
 
   test.each([...HAPPY])("%s の後で落ちた注文: 設計 §2.4 の再起動の表のとおりで、もう一度起動しても同じ（行を足さない）", async (last) => {
     const { config, journal } = await freshMarked();
-    const store = await IntentStore.load(journal);
+    const store = await loadLive(journal);
     for (const row of happyTo(1, last)) await store.append(row.paymentId, row.event, row.patch);
     await journal.close();
     const first = await IntentStore.load(await openMarked(config));
@@ -1498,7 +1587,7 @@ describe("再起動: 各境・決着の後で同じ状態", () => {
 
   test("決着の後の再起動（発行済み・未発行・発行しない決着）", async () => {
     const { config, journal } = await freshMarked();
-    const store = await IntentStore.load(journal);
+    const store = await loadLive(journal);
     const rows = [
       ...happyTo(1, "handover_issued"),
       reconciledRow(1, "finalized", inclusionOf(1, 0)),

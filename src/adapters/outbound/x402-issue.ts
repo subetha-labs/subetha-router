@@ -113,7 +113,7 @@ export function createX402IssueRail<P extends X402IssueProfile>(capability: EvmS
       if (checkDynamicX402Offer(args.offer, dynamicViewOf(profile), options.operatorAddressesOf(profile)) !== undefined) {
         return { ok: false, reason: "destination_offer_not_allowed", signed: false };
       }
-      const signed = await signX402PaymentOnly({ capability, profile: dynamicViewOf(profile), approved: args.offer, challenge, now, deadlineMs: args.deadlineMs, recordAuthorization: args.recordAuthorization, requireAuthorizationRecord: options.requireAuthorizationRecord });
+      const signed = await signX402PaymentOnly({ capability, profile: dynamicViewOf(profile), approved: args.offer, challenge, now, deadlineMs: args.deadlineMs, recordAuthorization: args.recordAuthorization, requireAuthorizationRecord: options.requireAuthorizationRecord, lastGuard: args.lastGuard });
       if (!signed.ok) {
         return { ok: false, reason: signed.reason, signed: signed.reason === "destination_payload_mismatch" };
       }

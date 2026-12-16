@@ -12,6 +12,8 @@
 import type { HandoverConfig } from "../config.js";
 import type { InboundOffer, InboundRail, OfferRefusalDetail } from "../ports/inbound.js";
 import type { HandoverTempoRail } from "../ports/handover-outbound.js";
+import type { RecordAuthorization, SigningLastGuard } from "../ports/outbound.js";
+import type { IssuedCredentialProblem } from "../shared/eip3009.js";
 import type { PrivateOutboundRail } from "../ports/private-outbound.js";
 import type { DiagnosticsSink } from "../shared/diagnostics.js";
 import type { Budget } from "./budget.js";
@@ -20,6 +22,20 @@ import type { HandoverVault } from "./handover-vault.js";
 import type { HandoverProjection, PublicStatus } from "./intent.js";
 import type { QuoteLedger } from "./quote-ledger.js";
 import type { IntentStore } from "./store.js";
+
+/**
+ * 印のある journal の注文の、署名の境目（`docs/mainnet-public-i1-design.md` §2.4・§2.5・§3 の「鍵を呼ぶ」、タスク P-T4c）。発行の手順は、この 4 つを
+ * この順に使う: 予約の鍵（`identity`）→ 署名の前の記録（`recordAuthorization`。署名の口が呼ぶ）→ 最後の守り（`lastGuard`。署名の口が、鍵の呼び出しと
+ * 同じ同期の区間で確かめる）→ 発行の前の照らし合わせ（`verifyIssued`。通った時だけ保管して公開する）。
+ */
+export interface MarkedSigningBoundary {
+  /** 発行の予約の鍵（束縛の行の authorization から。取引の hash を含まない）。束縛の記録が無ければ `undefined`（発行しない）。 */
+  readonly identity: () => string | undefined;
+  readonly recordAuthorization: RecordAuthorization;
+  readonly lastGuard: SigningLastGuard;
+  /** 公開する header の値を解き、digest と復元した署名者を、署名の前の記録と比べる。通れば、記録の `signingDigest`（発行の行に書く）。 */
+  readonly verifyIssued: (headerValue: string) => Promise<{ readonly ok: true; readonly signingDigest: string } | { readonly ok: false; readonly problem: IssuedCredentialProblem | "signing_record_missing" }>;
+}
 
 export type HandoverPay = "usdc" | "zusdc";
 

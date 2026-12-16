@@ -7,7 +7,7 @@ import { pricingMatches, type ExactPriceRecord } from "../shared/exact-pricing.j
 import type { InboundOffer } from "../ports/inbound.js";
 import { networkFamilyOf } from "../config.js";
 import { KNOWN_NETWORKS, knownNetworkOf } from "../shared/networks.js";
-import type { MessageReservation, SentAuthorization } from "../ports/outbound.js";
+import type { MessageReservation, SentAuthorization, SigningLastGuard, SigningStatement } from "../ports/outbound.js";
 import type { DestinationOffer } from "../ports/outbound.js";
 import { HANDOVER_TEMPO_MAX_CHALLENGE_ID_BYTES, type HandoverTempoAuthorizationRecord } from "../ports/handover-outbound.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -32,14 +32,18 @@ import {
   emptyMarkedLedger,
   HANDOVER_CLOSED_EVENT,
   issuanceBlockersOf,
+  markedAuthKeyOf,
   markedHoldIdentitiesOf,
+  markedIssuanceIdentityOf,
   markedIssuanceQueueOf,
+  outboundSignerOfCreated,
   markedOrderFactsOf,
   snapshotMarkedLedger,
   markedWitnessQueueOf,
   reduceMarkedRow,
   settlementBlockersOf,
   SOURCE_ACKNOWLEDGED_EVENT,
+  SOURCE_CREDENTIAL_BOUND_EVENT,
   type EvidenceOrderFacts,
   type IssuanceBlocker,
   type MarkedCreatedFacts,
@@ -47,6 +51,8 @@ import {
   type MarkedLedger,
   type MarkedRow,
   type MarkedRowContext,
+  type MarkedSigningRecord,
+  type MarkedUpstreamFacts,
   type MarkedViolation,
   type MarkedWitnessQueue,
   type SettlementBlocker,
@@ -1169,6 +1175,8 @@ export interface HandoverIssuedRecord {
   readonly headerSha256: string;
   readonly expiresAtMs: number;
   readonly storedBytes: number;
+  /** 印のある journal の注文だけ: 公開する credential から計算し直して確かめた、署名した文の digest（`docs/mainnet-public-i1-design.md` §2.4）。 */
+  readonly signingDigest?: string;
 }
 
 /** 再生した行から導く、この口の注文の状態（設計 §8 の表の左の列。保管のファイルとの照合は呼び出し側）。 */
@@ -1284,14 +1292,28 @@ export class MarkedRowRefusedError extends Error {
 }
 
 /**
+ * 印のある journal の生きた追記を、署名者の入れ替えの決まりで断った（タスク P-T4c）: 行が結び付く署名者が、今の設定の署名者と違う（または、今の設定の
+ * 署名者を store に置いていない）。1 バイトも書いていない。文に値は出さない。
+ */
+export class OutboundSignerChangedError extends Error {
+  readonly code = "outbound_signer_changed";
+
+  constructor() {
+    super("the order is bound to an outbound signer other than the live one");
+    this.name = "OutboundSignerChangedError";
+  }
+}
+
+/**
  * 印のある journal の行を、store の既存の reducer に渡す形に直す（印のある journal だけ。testnet の行は通らない）:
- * - `created`: 印（`handover.evidence`）は記録の reducer が確かめた。この口の欄の既存の読み取りには渡さない。
+ * - `created`: 印（`handover.evidence`）と署名者（`handover.outboundSigner`）は記録の reducer が確かめた。この口の欄の既存の読み取り（鍵の集合が
+ *   ちょうど決まっている）には渡さない。
  * - `source_credential_bound`: 秒の時刻は 10 進の文字列。既存の欄（`boundCredential.validBefore`）は number なので、安全な整数に収まることを確かめて変換する
  *   （収まらない行は記録の reducer が先に `time_out_of_range` で拒む。ここは数値の境界の検査つきの変換で、収まらなければ不変条件の破れとして投げる: 丸めない）。
  */
 export function markedIntentPatchOf(event: string, patch: Patch): Patch {
   if (event === "created" && isPlainRecord(patch["handover"])) {
-    const { evidence: _mark, ...handover } = patch["handover"];
+    const { evidence: _mark, outboundSigner: _signer, ...handover } = patch["handover"];
     return { ...patch, handover };
   }
   if (event === "source_credential_bound") {
@@ -1344,6 +1366,26 @@ function markedCreatedFactsOf(paymentId: string, patch: Patch): MarkedCreatedFac
     offer: Object.freeze({ network: offer.network, asset: offer.asset.toLowerCase(), amount: offer.amount }),
     payTo: payTo.toLowerCase(),
     upstreamAmount: handover.pricing.upstreamAmount,
+    upstream: markedUpstreamFactsOf(handover.upstreamOffer),
+  });
+}
+
+/**
+ * 記録した上流の offer から、署名する文と照らす値を読む（アドレスは小文字にする: 文の側は小文字の形だけを受ける）。ここは値を写すだけで、形は確かめない:
+ * 文字列でない欄は `undefined`（文の側の値は必ず文字列で、形は digest の計算が確かめるので、`undefined` や形の違う値とは同じにならない = その注文の
+ * 署名の前の記録は受けない）。
+ */
+function markedUpstreamFactsOf(offer: DestinationOffer): MarkedUpstreamFacts {
+  const raw = offer as unknown as Readonly<Record<string, unknown>>;
+  const extra = isPlainRecord(raw["extra"]) ? raw["extra"] : {};
+  const text = (value: unknown): string | undefined => (typeof value === "string" ? value : undefined);
+  return Object.freeze({
+    network: text(raw["network"]),
+    asset: text(raw["asset"])?.toLowerCase(),
+    payTo: text(raw["payTo"])?.toLowerCase(),
+    amount: text(raw["amount"]),
+    name: text(extra["name"]),
+    version: text(extra["version"]),
   });
 }
 
@@ -1403,6 +1445,8 @@ export class IntentStore {
   readonly #facts = new Map<string, PurchaseFacts>();
   /** 追記の直列化（同一性検査 → append → 反映を不可分にする）。 */
   #queue: Promise<void> = Promise.resolve();
+  /** 今の設定の署名者（印のある journal の生きた追記の決まりに使う。行からは作らない: 再生では使わない）。 */
+  #liveOutboundSigner: string | undefined;
 
   private constructor(journal: Journal, marked = false) {
     this.#journal = journal;
@@ -1578,6 +1622,105 @@ export class IntentStore {
     return txRefs.some((txRef) => {
       const key = settledInboundKeyOf(network, txRef);
       return key !== undefined && this.#refundHolds.has(key);
+    });
+  }
+
+  /**
+   * 今の設定の署名者を置く（印のある journal の配備の合成が、起動の時に 1 度だけ呼ぶ。タスク P-T4c）。正準の形（小文字の hex のアドレス）だけを受ける。
+   * 2 度目は、同じ値でも受けない（走っている間に署名者を変えない: 入れ替えは再起動）。置いていない store は、署名者に結び付いた行（下の
+   * `#signerOfLiveRow`）を 1 行も書かない。
+   */
+  setLiveOutboundSigner(address: string): void {
+    if (this.#liveOutboundSigner !== undefined) throw new Error("the live outbound signer is already set");
+    if (!/^0x[0-9a-f]{40}$/.test(address)) throw new Error("the live outbound signer must be a lowercase hex address");
+    this.#liveOutboundSigner = address;
+  }
+
+  /**
+   * 署名者の入れ替え（設計の D-R5 の 3、タスク P-T4c）: 生きた追記で、今の設定の署名者と同じでなければならない署名者を、行から読む。
+   * - `created`: その注文の署名者（`handover.outboundSigner`）。前の署名者で作った未払いの注文は、昇格させない。
+   * - `source_pending`（決済の始まり）: その注文の `created` の署名者。前の署名者に結び付いた注文は、決済の前に断る。
+   * 決まりの掛からない行と、署名者を読めない行（形の違いは記録の reducer が拒む）は `undefined`。再生には掛けない（前の署名者の注文の行は、そのまま通る）。
+   *
+   * 署名の前の記録（`handover_authorization`）には、ここでは掛けない: 文の `from` は、署名の口が**実際に呼ぶ鍵のアドレス**から作り、記録の reducer が
+   * `created` の署名者と同じでなければ拒む（`signer_mismatch`）。`created` の署名者は、上の決まりで、書いた時の設定の署名者。再起動をまたいだ注文は、
+   * 決済の前なら上の `source_pending` の決まりが断り、決済の後なら再起動の照合が終わらせる。
+   */
+  #signerOfLiveRow(record: JournalRecord): string | undefined {
+    if (record.event === "created") return outboundSignerOfCreated(record.patch);
+    if (record.event === "source_pending") return this.#marked?.orders.get(record.paymentId)?.outboundSigner;
+    return undefined;
+  }
+
+  /** 印のある journal の store か（testnet の journal の store は `false`）。 */
+  get marked(): boolean {
+    return this.#marked !== undefined;
+  }
+
+  /** 発行の予約の鍵（印のある journal の注文だけ。束縛の行の authorization から: `markedIssuanceIdentityOf`）。束縛が無ければ `undefined`。 */
+  markedIssuanceIdentityFor(paymentId: string): string | undefined {
+    const order = this.#marked?.orders.get(paymentId);
+    return order === undefined ? undefined : markedIssuanceIdentityOf(order);
+  }
+
+  /** 署名の前の記録（署名する文の全体と digest。印のある journal の注文だけ）。記録が無ければ `undefined`。journal に残るので、保管のファイルが消えた後も読める。 */
+  handoverSigningRecordOf(paymentId: string): MarkedSigningRecord | undefined {
+    return this.#marked?.orders.get(paymentId)?.authorization;
+  }
+
+  /**
+   * 最後の守りの検査の列（設計 §3 の「鍵を呼ぶ」のうち、記録と控え。印のある journal の注文だけ）。署名の口が、鍵の呼び出しと同じ同期の区間で確かめる。
+   * どの検査も、呼ばれた時の store と journal の状態を読む（同期）。述語・時計・上流の範囲の検査は、後のタスクがこの列に足す。
+   * - `authorization_recorded`: これから署名する文の digest が、この注文の署名の前の記録（耐久に書けて公開した状態）の digest と同じで、発行の記録がまだ無い。
+   * - `checkpoint_synced`: journal の追記が失敗しておらず、控えが、署名の前の記録の行まで進んでいる。
+   */
+  signingGuardFor(paymentId: string): SigningLastGuard {
+    const recorded = (): MarkedSigningRecord | undefined => this.#marked?.orders.get(paymentId)?.authorization;
+    return Object.freeze([
+      Object.freeze({
+        name: "authorization_recorded",
+        holds: (statement: SigningStatement): boolean => {
+          const record = recorded();
+          return record !== undefined && record.signingDigest === statement.signingDigest && this.#marked?.orders.get(paymentId)?.rows.includes(HANDOVER_ISSUED_EVENT) === false;
+        },
+      }),
+      Object.freeze({
+        name: "checkpoint_synced",
+        holds: (): boolean => {
+          const journal = this.#journal;
+          const record = recorded();
+          return record !== undefined && isMainnetJournal(journal) && journal.appendFailure() === undefined && journal.syncedCheckpoint().seq >= record.seq;
+        },
+      }),
+    ]);
+  }
+
+  /**
+   * 束縛（設計 §2.5。印のある journal だけ）: 同じ列の中で、authorization の持ち主を原子的に決める。verify と settle の前に呼ぶ。
+   * - `bound`: 持ち主がいなかった。束縛の行を耐久に書き、この注文が持ち主。
+   * - `continuation`: この注文が、同じ束縛の行（全ての欄が同じ）を既に持つ。何も書かない。
+   * - `credential_conflict`: 持ち主が別の注文、またはこの注文が別の値で束縛済み。何も書かない。
+   * - `unavailable`: 行を受けられない・書けない（形・値の食い違い・停止など）。持ち主は変わらない。
+   */
+  bindMarkedCredential(paymentId: string, patch: Readonly<Record<string, unknown>>): Promise<"bound" | "continuation" | "credential_conflict" | "unavailable"> {
+    return this.#locked(async () => {
+      const order = this.#marked?.orders.get(paymentId);
+      if (order === undefined) return "unavailable";
+      if (order.bound !== undefined) {
+        // この注文の 2 度目: 書いてある束縛の行と**全ての欄が同じ行**（authorization の 8 つの欄・digest・payer。足した欄も欠けた欄も無い）なら続き。
+        // 1 つでも違えば衝突（`credential_conflict`）。比べる相手は、記録の reducer が受けた行そのもの（形の検査を通った値）なので、同じなら形も正しい。
+        const stored = this.#intents.get(paymentId)?.boundCredential;
+        const original = { ...order.bound, digest: stored?.digest, payer: stored?.payer };
+        // 欄の集合を先に比べる（`stableJson` は値が `undefined` の欄を落とすので、足した欄が `undefined` でも見逃さない）。
+        const sameKeys = stableJson(Object.keys(patch).sort()) === stableJson(Object.keys(original).sort());
+        return stored !== undefined && sameKeys && stableJson(patch) === stableJson(original) ? "continuation" : "credential_conflict";
+      }
+      try {
+        await this.#appendLocked(paymentId, SOURCE_CREDENTIAL_BOUND_EVENT, patch);
+      } catch (error) {
+        return error instanceof MarkedRowRefusedError && error.violation === "credential_conflict" ? "credential_conflict" : "unavailable";
+      }
+      return "bound";
     });
   }
 
@@ -1864,13 +2007,36 @@ export class IntentStore {
   /**
    * 署名を返す形の発行の、上流用の署名の記録（同 §4.2）。発行の予約の行があり、発行の記録がまだ無い `source_settled` の注文にだけ書ける。
    */
-  recordHandoverAuthorization(paymentId: string, sent: SentAuthorization): Promise<"recorded" | "unavailable"> {
+  recordHandoverAuthorization(paymentId: string, sent: SentAuthorization, statement?: SigningStatement): Promise<"recorded" | "unavailable"> {
     return this.#locked(async () => {
       const intent = this.#intents.get(paymentId);
       const fact = authorizationFactOf(sent, HANDOVER_AUTHORIZATION_EVENT);
       if (intent === undefined || intent.status !== "source_settled" || intent.handover?.reservation === undefined || intent.handover.issuance !== undefined || fact === undefined) return "unavailable";
+      const order = this.#marked?.orders.get(paymentId);
+      // 印のある journal: 署名する文の全体と digest を書く（設計 §2.4。文が渡らなければ書かない = 署名しない）。行の値は文からだけ作る（`sent` の
+      // 5 つの欄は使わない）。注文の digest と受信の authorization の鍵は、store が持つこの注文の記録から。照合は全て、行を当てはめる記録の reducer。
+      const patch =
+        this.#marked === undefined
+          ? { network: fact.network, asset: fact.asset, from: fact.from, nonce: fact.nonce, validBefore: fact.validBefore }
+          : order === undefined || statement === undefined
+            ? undefined
+            : {
+                orderDigest: order.created.orderDigest,
+                authKey: markedAuthKeyOf(order),
+                signingDigest: statement.signingDigest,
+                network: statement.network,
+                asset: statement.asset,
+                from: statement.message.from,
+                to: statement.message.to,
+                value: statement.message.value,
+                validAfter: statement.message.validAfter,
+                validBefore: statement.message.validBefore,
+                nonce: statement.message.nonce,
+                domain: { name: statement.domain.name, version: statement.domain.version, chainId: statement.domain.chainId, verifyingContract: statement.domain.verifyingContract },
+              };
+      if (patch === undefined) return "unavailable";
       try {
-        await this.#appendLocked(paymentId, HANDOVER_AUTHORIZATION_EVENT, { network: fact.network, asset: fact.asset, from: fact.from, nonce: fact.nonce, validBefore: fact.validBefore });
+        await this.#appendLocked(paymentId, HANDOVER_AUTHORIZATION_EVENT, patch);
       } catch {
         return "unavailable";
       }
@@ -2216,6 +2382,9 @@ export class IntentStore {
       const journal = this.#journal;
       if (!isMainnetJournal(journal)) throw new Error("marked store over an unmarked journal");
       const prepared = journal.prepareRow({ paymentId, event, patch });
+      // 生きた追記だけの決まり（再生には掛けない）: 今の設定の署名者と違う署名者の注文は、作らない・決済を始めない。
+      const rowSigner = this.#signerOfLiveRow(prepared.record);
+      if (rowSigner !== undefined && rowSigner !== this.#liveOutboundSigner) throw new OutboundSignerChangedError();
       const next = this.#stagedTransition(prepared.record);
       await journal.appendPrepared(prepared);
       this.#installRowState(next);
@@ -2361,14 +2530,28 @@ export class IntentStore {
    */
   recordHandoverIssued(paymentId: string, issued: HandoverIssuedRecord): Promise<"recorded" | "unavailable"> {
     return this.#locked(async () => {
-      const patch = { headerName: issued.headerName, headerSha256: issued.headerSha256, expiresAtMs: issued.expiresAtMs, storedBytes: issued.storedBytes };
+      // 印のある journal の行は `signingDigest` を持つ（設計 §2.4。呼ぶ側が、公開する credential から確かめた値。署名の前の記録の値と同じでなければ、
+      // 記録の reducer が拒む）。testnet の行は今までどおり 4 つの欄だけ。
+      const patch = {
+        headerName: issued.headerName,
+        headerSha256: issued.headerSha256,
+        expiresAtMs: issued.expiresAtMs,
+        storedBytes: issued.storedBytes,
+        ...(this.#marked === undefined ? {} : { signingDigest: issued.signingDigest }),
+      };
       const intent = this.#intents.get(paymentId);
       if (handoverIssuanceOf(patch) === undefined || intent === undefined || intent.status !== "source_settled" || intent.handover?.reservation === undefined || intent.handover.issuance !== undefined) {
         return "unavailable";
       }
       // 上流が MPP の注文は、署名の前の記録が書けている場合だけ発行にできる。
       if (intent.handover.rail === "mpp" && intent.handover.tempoAuthorization === undefined) return "unavailable";
-      await this.#appendLocked(paymentId, HANDOVER_ISSUED_EVENT, patch);
+      try {
+        await this.#appendLocked(paymentId, HANDOVER_ISSUED_EVENT, patch);
+      } catch (error) {
+        // 記録の reducer が受けない行は、書く前に断っている（1 バイトも書いていない）: 成否不明ではなく `unavailable`。
+        if (error instanceof MarkedRowRefusedError) return "unavailable";
+        throw error;
+      }
       return "recorded";
     });
   }

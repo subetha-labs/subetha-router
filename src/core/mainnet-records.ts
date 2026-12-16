@@ -11,6 +11,7 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 
+import { eip3009SigningDigestOf, type Eip3009Statement } from "../shared/eip3009.js";
 import { isTerminal, type InternalStatus } from "./intent.js";
 import { REFUND_EVENTS } from "./refund-eligibility.js";
 
@@ -728,6 +729,92 @@ export function issuanceReservationKeyOf(bound: Pick<BoundAuthorization, "networ
   return `x402-auth|${bound.network}|${bound.asset}|${bound.from}|${bound.nonce}`;
 }
 
+/**
+ * 1 つの注文の、発行の同一性（タスク P-T4c）: 束縛の行の authorization から作る予約の鍵。**取引の hash・取り込み・別名からは作らない**（載り直しで
+ * 取引の hash が変わっても、同じ authorization の発行は 1 つ）。記録の reducer（予約の行の照合）と、予約の行を書く側（store の問い合わせ）が、
+ * この 1 つの関数を使う。束縛が無ければ `undefined`（発行しない）。
+ */
+export function markedIssuanceIdentityOf(order: Pick<MarkedOrder, "bound">): string | undefined {
+  return order.bound === undefined ? undefined : issuanceReservationKeyOf(order.bound);
+}
+
+/** 1 つの注文の、受信の authorization の鍵（持ち主の索引の鍵）。束縛が無ければ `undefined`。 */
+export function markedAuthKeyOf(order: Pick<MarkedOrder, "bound">): string | undefined {
+  return order.bound === undefined ? undefined : authKeyOf(order.bound);
+}
+
+/** 上流用の署名の前の記録（`handover_authorization`）: 署名する文の全体と、その EIP-712 の digest（設計 §2.4）。 */
+export interface MarkedSigningRecord {
+  /** この記録の行の連番（最後の守りが、控えがこの行まで進んでいることを確かめる）。 */
+  readonly seq: number;
+  readonly network: string;
+  readonly asset: string;
+  readonly statement: Eip3009Statement;
+  readonly signingDigest: string;
+}
+
+/** `created` に記録した上流の offer の、署名する文と照らす値（アドレスは小文字）。offer に文字列の欄が無ければ `undefined`（どの文とも同じにならない）。 */
+export interface MarkedUpstreamFacts {
+  readonly network: string | undefined;
+  readonly asset: string | undefined;
+  readonly payTo: string | undefined;
+  readonly amount: string | undefined;
+  /** token の EIP-712 の domain の名前と版（offer の `extra`）。 */
+  readonly name: string | undefined;
+  readonly version: string | undefined;
+}
+
+const AUTHORIZATION_ROW_KEYS = ["orderDigest", "authKey", "signingDigest", "network", "asset", "from", "to", "value", "validAfter", "validBefore", "nonce", "domain"] as const;
+const AUTHORIZATION_DOMAIN_KEYS = ["name", "version", "chainId", "verifyingContract"] as const;
+/** `handover_issued` の行が持てる欄（今の 4 つと `signingDigest`。4 つの形は store の既存の検査が確かめる）。 */
+const ISSUED_ROW_KEYS: readonly string[] = ["headerName", "headerSha256", "expiresAtMs", "storedBytes", "signingDigest"];
+const ZERO_ADDRESS = `0x${"0".repeat(40)}`;
+
+/**
+ * `handover_authorization` の行（閉じた欄の表）から、文の全体と digest を読む。ここは欄の集合と、値が文字列であることだけを確かめる。
+ * 文の値の形（小文字のアドレス・10 進の数など）は、digest を計算し直す所（`eip3009SigningDigestOf`）が 1 か所で確かめる。
+ */
+function signingRecordOf(patch: Readonly<Record<string, unknown>>, seq: number): MarkedSigningRecord | undefined {
+  const domain = patch["domain"];
+  if (!onlyKeys(patch, AUTHORIZATION_ROW_KEYS) || !onlyKeys(domain, AUTHORIZATION_DOMAIN_KEYS)) return undefined;
+  const text = (value: unknown): value is string => typeof value === "string";
+  const { network, asset, from, to, value, validAfter, validBefore, nonce, signingDigest } = patch;
+  const { name, version, chainId, verifyingContract } = domain;
+  if (![network, asset, from, to, value, validAfter, validBefore, nonce, signingDigest, name, version, chainId, verifyingContract].every(text)) return undefined;
+  return Object.freeze({
+    seq,
+    network: network as string,
+    asset: asset as string,
+    statement: Object.freeze({
+      domain: Object.freeze({ name: name as string, version: version as string, chainId: chainId as string, verifyingContract: verifyingContract as string }),
+      message: Object.freeze({ from: from as string, to: to as string, value: value as string, validAfter: validAfter as string, validBefore: validBefore as string, nonce: nonce as string }),
+    }),
+    signingDigest: signingDigest as string,
+  });
+}
+
+/** 署名する文の宛先・額・資産・domain が、記録した上流の offer と同じか（設計 §2.4 の行の表）。 */
+function signingMatchesUpstream(signing: MarkedSigningRecord, upstream: MarkedUpstreamFacts): boolean {
+  const { domain, message } = signing.statement;
+  return (
+    signing.network === upstream.network &&
+    signing.asset === upstream.asset &&
+    message.to === upstream.payTo &&
+    message.value === upstream.amount &&
+    domain.name === upstream.name &&
+    domain.version === upstream.version &&
+    domain.verifyingContract === signing.asset &&
+    `eip155:${domain.chainId}` === signing.network
+  );
+}
+
+/** `created` の行の、この注文で署名に使う署名者（`handover.outboundSigner`）。正しいアドレス（小文字の hex、0 番地でない）でなければ `undefined`。 */
+export function outboundSignerOfCreated(patch: Readonly<Record<string, unknown>>): string | undefined {
+  const handover = patch["handover"];
+  const signer = isPlainObject(handover) ? handover["outboundSigner"] : undefined;
+  return typeof signer === "string" && LOWER_ADDRESS.test(signer) && signer !== ZERO_ADDRESS ? signer : undefined;
+}
+
 // ───────────────────────── 9. 記録の全体の reducer（印のある journal だけ。タスク P-T4b）
 
 /*
@@ -766,6 +853,8 @@ export interface MarkedCreatedFacts {
   readonly payTo: string;
   /** 上流の元本。 */
   readonly upstreamAmount: string;
+  /** 記録した上流の offer の、署名する文と照らす値（タスク P-T4c）。 */
+  readonly upstream: MarkedUpstreamFacts;
 }
 
 /** block の番号と hash の組（証拠の行が持つ、全ての組）。 */
@@ -785,6 +874,13 @@ export interface MarkedInclusion {
 /** 1 つの注文の、行だけから作る記録。 */
 export interface MarkedOrder {
   readonly created: MarkedCreatedFacts;
+  /**
+   * この注文で署名に使う署名者（`created` の `handover.outboundSigner`。小文字）。注文を作った時に決まり、以後は変わらない。署名の前の記録の `from` は
+   * この値と同じでなければ受けない（署名者を入れ替えた後も、前の注文の再生は、前の署名者のまま通る）。
+   */
+  readonly outboundSigner: string;
+  /** 署名の前の記録（`handover_authorization`）の文と digest。 */
+  readonly authorization?: MarkedSigningRecord;
   /** 書かれた行の名前（最初に現れた順。同じ名前は 1 つ）。 */
   readonly rows: readonly string[];
   readonly bound?: BoundAuthorization;
@@ -829,6 +925,11 @@ export interface MarkedLedger {
   readonly inclusionOwners: ReadonlyMap<string, string>;
   /** 注文の digest → 注文（1 つの digest は 1 つの注文だけ。追記と再生で同じ）。 */
   readonly orderDigests: ReadonlyMap<string, string>;
+  /**
+   * authorization の持ち主の索引（設計 §2.5）: `authKeyOf` → 束縛した注文。1 つの authorization は 1 つの注文だけ（束縛の行で決まり、注文が終わっても
+   * 放さない: 同じ authorization を、別の注文に結び付け直さない）。
+   */
+  readonly authOwners: ReadonlyMap<string, string>;
 }
 
 /** 空の記録（呼ぶ度に新しい値。共有の可変の集合を渡さない）。 */
@@ -840,6 +941,7 @@ export function emptyMarkedLedger(): MarkedLedger {
     aliasIndex: new Map<string, readonly string[]>(),
     inclusionOwners: new Map<string, string>(),
     orderDigests: new Map<string, string>(),
+    authOwners: new Map<string, string>(),
   });
 }
 
@@ -852,6 +954,7 @@ export function snapshotMarkedLedger(ledger: MarkedLedger): MarkedLedger {
     aliasIndex: new Map(ledger.aliasIndex),
     inclusionOwners: new Map(ledger.inclusionOwners),
     orderDigests: new Map(ledger.orderDigests),
+    authOwners: new Map(ledger.authOwners),
   });
 }
 
@@ -915,7 +1018,17 @@ export type MarkedViolation =
   /** 注文の digest が、別の注文のもの。 */
   | "order_digest_taken"
   /** 取り込みの位置（block の hash と、その block の中の log の位置）が、今、別の注文の取り込み。 */
-  | "alias_collision";
+  | "alias_collision"
+  /** 束縛しようとした authorization（`authKey`）の持ち主が、既にいる（設計 §2.5）。 */
+  | "credential_conflict"
+  /** `created` の `handover.outboundSigner` が無い・正しいアドレスでない。 */
+  | "outbound_signer"
+  /** 署名する文の宛先・額・資産・domain が、記録した上流の offer と違う。 */
+  | "signing_message"
+  /** 署名する文の `from` が、この注文の `created` の署名者と違う。 */
+  | "signer_mismatch"
+  /** `signingDigest` が、行の中の文から計算し直した値（`handover_authorization`）・署名の前の記録の値（`handover_issued`）と違う。 */
+  | "signing_digest";
 
 export type MarkedStep = { readonly ok: true; readonly ledger: MarkedLedger } | { readonly ok: false; readonly violation: MarkedViolation };
 
@@ -1053,13 +1166,16 @@ export function reduceMarkedRow(ledger: MarkedLedger, row: MarkedRow, context: M
     if (ledger.orders.has(paymentId)) return refuse("duplicate");
     const handover = patch["handover"];
     if (!isPlainObject(handover) || handover["evidence"] !== 1) return refuse("created_unmarked");
+    // この注文で署名に使う署名者（必須。正しいアドレス）。注文を作った時の値が、以後この注文の署名者。
+    const outboundSigner = outboundSignerOfCreated(patch);
+    if (outboundSigner === undefined) return refuse("outbound_signer");
     const created = context.created;
     if (created === undefined) return refuse("created_unreadable");
     // 受信の値の 2 つの所（`source` の欄と、買い手が署名する offer）が同じ。
     if (created.offer.network !== created.network || created.offer.asset !== created.asset || created.offer.amount !== created.amount) return refuse("value_mismatch");
     // 1 つの注文の digest は 1 つの注文だけ（走っている間の検査と、再生で同じ）。
     if (ledger.orderDigests.has(created.orderDigest)) return refuse("order_digest_taken");
-    const order: MarkedOrder = Object.freeze({ created, rows: Object.freeze(["created"]), aliases: Object.freeze([]), identities: Object.freeze([]), view: Object.freeze([]), displaced: false, escalated: false, rejected: false });
+    const order: MarkedOrder = Object.freeze({ created, outboundSigner, rows: Object.freeze(["created"]), aliases: Object.freeze([]), identities: Object.freeze([]), view: Object.freeze([]), displaced: false, escalated: false, rejected: false });
     return accept({ ...ledger, orders: withEntry(ledger.orders, paymentId, order), orderDigests: withEntry(ledger.orderDigests, created.orderDigest, paymentId) });
   }
 
@@ -1089,8 +1205,11 @@ export function reduceMarkedRow(ledger: MarkedLedger, row: MarkedRow, context: M
       const created = order.created;
       // offer の受取先・額・資産・network（`created` で、`source` の欄と offer が同じことを確かめた。よって片方と照らせば両方と同じ）。
       if (payer !== bound.from || bound.network !== created.network || bound.asset !== created.asset || bound.to !== created.payTo || bound.value !== created.amount) return refuse("value_mismatch");
+      // authorization の持ち主（設計 §2.5）: 持ち主が既にいる authorization は束縛しない（この注文の 2 つ目の束縛は、上の「1 度だけ」が先に拒む）。
+      const authKey = authKeyOf(bound);
+      if (ledger.authOwners.has(authKey)) return refuse("credential_conflict");
       if (settlementBlockersOf(facts(order, context.status), "admission").length > 0) return refuse("settlement_blocked");
-      return step({ ...order, bound });
+      return step({ ...order, bound }, { authOwners: withEntry(ledger.authOwners, authKey, paymentId) });
     }
     case "source_pending":
       if (!onlyKeys(patch, [])) return refuse("fields");
@@ -1118,19 +1237,37 @@ export function reduceMarkedRow(ledger: MarkedLedger, row: MarkedRow, context: M
     case "handover_issuance_reserved": {
       const { orderDigest, inboundIdentity } = patch;
       if (!onlyKeys(patch, ["orderDigest", "inboundIdentity"]) || typeof inboundIdentity !== "string") return refuse("fields");
-      // 鍵は束縛の行から計算した形（取引の hash を含まない）。注文は `created` の注文。
-      if (orderDigest !== order.created.orderDigest || order.bound === undefined || inboundIdentity !== issuanceReservationKeyOf(order.bound)) return refuse("value_mismatch");
+      // 鍵は束縛の行から計算した形（取引の hash を含まない。`markedIssuanceIdentityOf`）。注文は `created` の注文。
+      if (orderDigest !== order.created.orderDigest || inboundIdentity !== markedIssuanceIdentityOf(order)) return refuse("value_mismatch");
       if (issuanceBlockersOf(facts(order, context.status)).length > 0) return refuse("issuance_blocked");
       if (ledger.consumed.has(inboundIdentity)) return refuse("reservation_consumed");
       return step(order, { consumed: Object.freeze(new Set([...ledger.consumed, inboundIdentity])) });
     }
-    case "handover_authorization":
-      // 文・`signingDigest`・`orderDigest`・`authKey`・署名者の照合は P-T4c（ここは鎖と述語）。
+    case "handover_authorization": {
+      // 署名する文の全体と digest（設計 §2.4 の行の表）。欄の表は閉じている。
+      const signing = signingRecordOf(patch, row.seq);
+      if (signing === undefined) return refuse("fields");
+      // 文の値の形（正準の形だけ）を確かめ、digest を行の中の文から計算し直す。形が違えば計算しない。
+      const recomputed = eip3009SigningDigestOf(signing.statement);
+      const { message } = signing.statement;
+      if (recomputed === undefined || !(BigInt(message.validAfter) < BigInt(message.validBefore))) return refuse("fields");
+      // この注文のもの: 注文の digest と、受信の authorization の鍵。
+      if (patch["orderDigest"] !== order.created.orderDigest || patch["authKey"] !== markedAuthKeyOf(order)) return refuse("value_mismatch");
+      // 宛先・額・資産・domain は、記録した上流の offer と同じ。
+      if (!signingMatchesUpstream(signing, order.created.upstream)) return refuse("signing_message");
+      // 署名者は、この注文の `created` の署名者（再生では、入れ替える前の署名者のまま通る。今の設定の署名者との照合は、生きた追記の側）。
+      if (message.from !== order.outboundSigner) return refuse("signer_mismatch");
+      if (recomputed !== signing.signingDigest) return refuse("signing_digest");
       if (issuanceBlockersOf(facts(order, context.status)).length > 0) return refuse("issuance_blocked");
+      return step({ ...order, authorization: signing });
+    }
+    case "handover_issued": {
+      // 欄は、今の 4 つと `signingDigest` だけ（4 つの形は store の既存の検査）。`signingDigest` は、署名の前の記録の値と同じ。
+      if (!Object.keys(patch).every((key) => ISSUED_ROW_KEYS.includes(key))) return refuse("fields");
+      const digest = patch["signingDigest"];
+      if (typeof digest !== "string" || digest !== order.authorization?.signingDigest) return refuse("signing_digest");
       return step(order);
-    case "handover_issued":
-      // `signingDigest` の照合は P-T4c。保管の記録の形は store の既存の検査。
-      return step(order);
+    }
     case CREDENTIAL_EXPIRED_EVENT:
       if (!onlyKeys(patch, [])) return refuse("fields");
       if (!order.rows.includes("handover_issued")) return refuse("missing_predecessor");

@@ -48,12 +48,14 @@ import type {
   HandoverStateResult,
   HandoverStopPoint,
   HandoverUnavailable,
+  MarkedSigningBoundary,
 } from "./handover-types.js";
 import { HANDOVER_MAX_HEADER_VALUE_BYTES } from "./handover-vault.js";
 import { fingerprintOf, handoverEntryOf, handoverProjectionOf, stableJson, toPublicStatus, type Intent, type IntentHandover } from "./intent.js";
 import { standardCredentialDigest } from "./orchestrator.js";
 import { LedgerDuplicateError, LedgerLifetimeError, LedgerRecordTooLargeError, MAX_QUOTE_LIFETIME_MS, type LedgerQuote } from "./quote-ledger.js";
-import { handoverBindingOf, handoverCreatedPatch, handoverFieldsOf } from "./store.js";
+import { handoverBindingOf, handoverCreatedPatch, handoverFieldsOf, type IntentStore } from "./store.js";
+import { issuedCredentialProblemOf } from "../shared/eip3009.js";
 import { refundSettlePatch } from "./inbound-key.js";
 
 export type * from "./handover-types.js";
@@ -312,6 +314,40 @@ export function handoverViewOf(intent: Intent, nowMs: number): HandoverPaymentVi
     ...(settled ? { source: { network: intent.source.network, txRef, ...(typeof bound?.payer === "string" ? { payer: bound.payer } : {}) } } : {}),
     ...(typeof until === "number" && Number.isSafeInteger(until) && until > 0 ? { mayStillSettleUntil: until } : {}),
   };
+}
+
+/**
+ * 送信 rail が返した発行の結果から、header の 3 つの値を**1 度だけ**読んで、手元の凍った写しにする。検査・照らし合わせ・保管・発行の記録・応答は、
+ * この写しだけを使う（rail の object は、待ちをまたいで書き換えられるかもしれない: 確かめた値と、保管・公開する値が違うものにならないように）。
+ * 結果が成功の形でなければ `undefined`。3 つの値の型と形は、呼ぶ側の既存の検査が写しに対して確かめる。
+ */
+export function issuedSnapshotOf(outcome: unknown): { readonly name: unknown; readonly value: unknown; readonly expiresAtMs: unknown } | undefined {
+  if (!isRecord(outcome) || outcome["ok"] !== true) return undefined;
+  const issued = outcome["issued"];
+  if (!isRecord(issued)) return undefined;
+  return Object.freeze({ name: issued["name"], value: issued["value"], expiresAtMs: issued["expiresAtMs"] });
+}
+
+/**
+ * 印のある journal の注文の、署名の境目（タスク P-T4c）。発行の手順（`issue`）が使う 4 つを、store の 1 つの注文に結び付けて返す。
+ * ここは結び付けるだけで、決まりは持たない: 鍵の形は `markedIssuanceIdentityOf`、行の照合は記録の reducer、最後の守りの検査は store、
+ * credential の照らし合わせは `issuedCredentialProblemOf`。
+ */
+export function markedSigningBoundaryOf(store: IntentStore, paymentId: string): MarkedSigningBoundary {
+  return Object.freeze({
+    identity: () => store.markedIssuanceIdentityFor(paymentId),
+    recordAuthorization: (sent, statement) => store.recordHandoverAuthorization(paymentId, sent, statement),
+    // 列は必ず 1 つ以上の検査を持つ（store が作る）。署名の口は、渡された列が空・形の違うものなら署名しない。
+    lastGuard: store.signingGuardFor(paymentId),
+    verifyIssued: async (headerValue: string) => {
+      const record = store.handoverSigningRecordOf(paymentId);
+      const recorded = store.byPaymentId(paymentId)?.handover;
+      if (record === undefined || recorded === undefined) return { ok: false, problem: "signing_record_missing" } as const;
+      // 外側の欄は、`created` に記録した上流の offer と URL と比べる。
+      const problem = await issuedCredentialProblemOf(headerValue, { statement: record.statement, signingDigest: record.signingDigest, accepted: recorded.upstreamOffer, resourceUrl: recorded.url });
+      return problem === undefined ? ({ ok: true, signingDigest: record.signingDigest } as const) : ({ ok: false, problem } as const);
+    },
+  } satisfies MarkedSigningBoundary);
 }
 
 export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
@@ -965,7 +1001,11 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     const txRef = source?.txRef;
     const eventId = source?.eventId;
     if (source === undefined || typeof txRef !== "string" || txRef === "" || typeof eventId !== "string" || eventId === "") return undelivered("handover_inbound_identity_missing");
-    const inboundIdentity = `${profile.sourceRail}|${source.network}|${txRef}|${eventId}`;
+    // 印のある journal の注文: 発行の同一性は、束縛の行の authorization から作る鍵（取引の hash を含まない: 載り直しをまたいで 1 つ。
+    // `docs/mainnet-public-i1-design.md` §2.5、タスク P-T4c）。束縛の記録が無ければ発行しない。testnet の journal は今までどおり。
+    const boundary = store.marked ? markedSigningBoundaryOf(store, paymentId) : undefined;
+    const inboundIdentity = boundary === undefined ? `${profile.sourceRail}|${source.network}|${txRef}|${eventId}` : boundary.identity();
+    if (inboundIdentity === undefined) return undelivered("handover_inbound_identity_missing");
 
     // 4. 発行の予約（注文ごと + 受信支払いごと。行を fsync してから署名へ）。ここから先の失敗は全て `unknown`。
     const reserved = await store.reserveHandoverIssuance(paymentId, recorded.orderDigest, inboundIdentity);
@@ -991,8 +1031,9 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
             if (written !== "recorded") throw new Error("handover tempo authorization record was not written");
           },
         });
-        if (!isRecord(outcome) || outcome.ok !== true || !isRecord(outcome.issued)) return unknown("handover_issue_failed");
-        issued = outcome.issued as unknown as IssuedTempoCredential;
+        const snapshot = issuedSnapshotOf(outcome);
+        if (snapshot === undefined) return unknown("handover_issue_failed");
+        issued = snapshot as unknown as IssuedTempoCredential;
       } catch {
         return unknown("handover_issue_failed");
       }
@@ -1014,9 +1055,20 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
       if (issued.expiresAtMs - now() < tempoLimits.minCredentialLifetimeMs) return unknown("handover_credential_lifetime");
     } else {
       try {
-        const outcome = await outbound.issueCredential({ profileId: profile.profileId, offer: recorded.upstreamOffer, target, challenge: discovered.challenge, deadlineMs: recorded.issueBy, recordAuthorization: (sent) => store.recordHandoverAuthorization(paymentId, sent) });
-        if (!isRecord(outcome) || outcome.ok !== true || !isRecord(outcome.issued)) return unknown("handover_issue_failed");
-        issued = outcome.issued;
+        const outcome = await outbound.issueCredential({
+          profileId: profile.profileId,
+          offer: recorded.upstreamOffer,
+          target,
+          challenge: discovered.challenge,
+          deadlineMs: recorded.issueBy,
+          // 署名の前の記録。印のある journal の注文は、署名する文の全体と digest を書く（文は署名の口が渡す）。
+          recordAuthorization: boundary === undefined ? (sent) => store.recordHandoverAuthorization(paymentId, sent) : boundary.recordAuthorization,
+          // 最後の守り（印のある journal の注文だけ）: 署名の口が、鍵の呼び出しと同じ同期の区間で確かめる。
+          ...(boundary === undefined ? {} : { lastGuard: boundary.lastGuard }),
+        });
+        const snapshot = issuedSnapshotOf(outcome);
+        if (snapshot === undefined) return unknown("handover_issue_failed");
+        issued = snapshot as typeof issued;
       } catch {
         return unknown("handover_issue_failed");
       }
@@ -1036,6 +1088,18 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
       if (issued.expiresAtMs - now() < handover.minCredentialLifetimeMs) return unknown("handover_credential_lifetime");
     }
 
+    // 7b. 発行の前の照らし合わせ（印のある journal の注文だけ。`docs/mainnet-public-i1-design.md` §2.4）: 公開する値そのものを解いて、digest と署名者を
+    // 署名の前の記録と比べる。確かめられなければ公開しない（保管にも書かない）。
+    let signingDigest: string | undefined;
+    if (boundary !== undefined) {
+      const verified = await boundary.verifyIssued(issued.value);
+      if (!verified.ok) {
+        note?.(`handover issued credential did not match the signing record (paymentId=${paymentId}, ${verified.problem}); it is not published`);
+        return unknown("handover_credential_mismatch");
+      }
+      signingDigest = verified.signingDigest;
+    }
+
     // 8. 保管 → 記録の順（設計 §6.4）。保管に書けなければ値を捨てる（何も残さない）。
     let put: { readonly headerSha256: string; readonly storedBytes: number };
     try {
@@ -1046,7 +1110,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     await stop("issue_after_vault_put", paymentId);
     let written: "recorded" | "unavailable" | "uncertain";
     try {
-      written = await store.recordHandoverIssued(paymentId, { headerName: issued.name, headerSha256: put.headerSha256, expiresAtMs: issued.expiresAtMs, storedBytes: put.storedBytes });
+      written = await store.recordHandoverIssued(paymentId, { headerName: issued.name, headerSha256: put.headerSha256, expiresAtMs: issued.expiresAtMs, storedBytes: put.storedBytes, ...(signingDigest === undefined ? {} : { signingDigest }) });
     } catch {
       written = "uncertain";
     }

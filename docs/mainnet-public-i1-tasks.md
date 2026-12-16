@@ -169,6 +169,8 @@ reviewer は全て Codex CLI `gpt-6.3-astra`（read-only）。
 | R-d1（P-T4a）5 回目 | 2026-12-17 | **APPROVE**（必須なし、推奨なし、細部 1）。細部（説明の位置）は反映 |
 | R-d2（P-T4b）1〜3 回目 | 2026-12-17 | 全て **REVISE**。必須の数は 9 → 2 → 1。必須: 行を書いた後で検査が落ちて journal が読めなくなること、検査した値と書く値が別物になりうること、注文の重複の扱いが追記と再生で違うこと、注文と束縛の食い違い、高さが同じで hash の違う block の証拠、2 つの注文が同じ log の位置を持てること、置き換わった取引への返金の保留が見えないこと、閉じた注文が発行の列に残ること、支払者の表記の揺れで束縛が空になること（1 回目）。探索で見た取引への保留が決済の後に見えないこと、取引と log の位置の組を持ち主の鍵にすると正しい載り直しを拒むこと（2 回目）。store の側の保留の問い合わせが元の鍵だけを見ること（3 回目）。全て反映 |
 | R-d2（P-T4b）4 回目 | 2026-12-17 | **APPROVE**（必須なし、推奨なし、細部なし） |
+| R-d3（P-T4c）1 回目 | 2026-12-17 | **REVISE**（必須 2、推奨 5、細部 3）。必須: 最後の守りが通った後に、呼ぶ側の処理が動ける隙間が 2 つある（守りの列をたどる処理の最後の一歩、鍵の関数の取り出し）。守りが落ちたことを名前で表すので、名前の無い守りは落ちても通ったと読まれる。全て反映 |
+| R-d3（P-T4c）2 回目 | 2026-12-17 | **APPROVE WITH CHANGES**（必須なし、推奨 2、細部 1）。壊れた UTF-8 を拒むこと、守りの列を 1 回だけ読むこと、続きの判定で欄の集合を比べること。全て反映（どれも直し方まで示された小さい変更なので、もう 1 回のレビューには回していない） |
 
 P-T1 で触ったファイル: 新規 `docs/mainnet-public-i1-records.md`、`src/core/mainnet-records.ts`、`src/shared/facilitator-profile.ts`、`tests/unit/mainnet-facilitator-profile.test.ts`、`tests/unit/mainnet-records.test.ts`（最後の 1 つはタスクの表に無い追加。記録の決まりの型の試験）。既存の試験の期待は変えていない。
 
@@ -266,6 +268,30 @@ P-T4b で決めたこと:
 - **P-T5d**: 支払いの鍵 1 つについての保留の問い合わせ（返金の計画とその重複の確かめ）を、注文に関わった取引の一覧に合わせる。返金の索引は別名の更新に追従していない。
 - **P-T6**: 行を作る側は、store の待ちの列と発行の条件の口を使う。
 - **P-T8**: 予算の区分の名前と上限の検査（今は量だけを確かめる）。
+
+P-T4c で触ったファイル: `src/core/mainnet-records.ts`、`src/core/store.ts`、`src/core/handover.ts`、`src/core/handover-types.ts`、`src/ports/outbound.ts`、`src/adapters/outbound/x402-dynamic.ts`、新規 `tests/unit/mainnet-identity.test.ts`、`tests/unit/mainnet-signing-boundary.test.ts`。タスクの表に無い追加: `src/shared/eip3009.ts`（署名する文の組み立て・digest・credential の確かめを 1 か所に置く）、`src/ports/private-outbound.ts` と `src/adapters/outbound/x402-issue.ts`（最後の守りを渡すだけ）、新規 `tests/unit/mainnet-signing-helpers.ts`（試験用の行と、その場で作る試験用の鍵）、`tests/unit/mainnet-record-reducer.test.ts`（P-T4b で足した試験。新しい欄を持つ行に合わせた。下の 1 件は準備を書き直した）。
+
+P-T4c で変えた試験（この増分で足した試験）: `tests/unit/mainnet-record-reducer.test.ts` の「consumed reservation survives replay」。元の準備は、2 つの注文を同じ authorization に結び付けていた（P-T4c が禁じた）。名前と確かめる内容は残し、準備を、手で組んだ行の列に書き直した。対照（1 つ目の予約が無ければ通る）を足した。sabotage（再生で予約の消費を無視）で落ちることを確かめ直した。
+
+P-T4c で決めたこと:
+
+- **authorization の持ち主**: 索引の鍵は `authKeyOf`（`eip3009|network|asset|from|nonce`）。書くのは、束縛の行を当てはめる時だけ。注文が失敗や終了になっても手放さない（新しい注文には新しい authorization が要る）。2 つ目の注文は、1 バイトも書かずに断る。印のある journal だけ。
+- **発行の同一性**は `x402-auth|network|asset|from|nonce`。取引の hash を含まない（載り直しをまたいで、署名は高々 1 回）。
+- **`created` の `outboundSigner`** は必須（小文字の 0x のアドレス、0 でない）。署名者は注文を作る時点で決まる。
+- **`handover_authorization` の行**は、署名する文の全体（宛先、額、期間、nonce、domain）と `signingDigest` を持つ。当てはめる時に、記録した上流の条件との一致、署名者が `created` の署名者であること、digest を計算し直した値との一致を確かめる。`handover_issued` は同じ `signingDigest` を持つ。
+- **署名する文の組み立てと digest は 1 か所**（`src/shared/eip3009.ts`）。記録・送信の adapter・発行の後の確かめが同じものを使う。
+- **鍵を呼ぶ区間**: 鍵の関数と守りの列は、署名の部品を作る時（発行ごと）に手元へ写して固定する。署名する内容は、記録の待ちの前に作って固定する。記録の待ちの後は、期限 → 守りを順に呼ぶ → 鍵を呼ぶ、だけ。この間に待ちは無く、呼ぶ側の持ち物に触れない。守りは、はっきり `true` を返した時だけ通る。形の崩れた守り・空の列は断る（記録を書く前にも断る）。守りの列が渡されないのは testnet の経路で、元のまま。
+- **store が出す守り**は 2 つ: その注文の記録があり、digest が同じで、発行の行がまだ無いこと。控えが、その記録の行まで同期していること。P-T5b・P-T6・P-T7 は、この列に足す。
+- **発行の後の確かめ**（印のある journal だけ）: できた credential を 1 回だけ読み、厳しく解いて（符号化は 1 通り、欄は閉じた集合、記録した上流の条件と URL に一致、署名の形は 1 通り）、digest を計算し直し、署名者を復元して記録と照らす。合わなければ、何も保存せず、注文は「不明」になる（予約と authorization は消費されたまま。2 回目の署名には進まない）。
+- **署名者の入れ替え**: 今の署名者と違う署名者の注文は、作る行と決済に進む行を、1 バイトも書かずに断る。今の署名者が未設定でも断る。再生は確かめない（前の署名者の注文は読め、返金の事実も残る）。
+
+**後のタスクで閉じる項目**（R-d3）:
+
+- **P-T5b**: 本番の組み立てで、今の署名者を store に伝える（今は伝えていない。伝えるまで、印のある journal では注文を作れない）。支払い前の注文を作る時に `outboundSigner` と証拠の印を書く。支払い前の注文の読み取りと指紋を、新しい欄に合わせる。署名者の入れ替えによる拒否を、journal の失敗と分けて返す。束縛の口（`bindMarkedCredential`）を、正準の形の行で、確かめと決済の前に呼ぶ。上流の条件と URL は、後で SDK に渡すものと 1 字も違わない形で `created` に記録する。発行の処理を、印のある本物の経路で通す試験（今は、testnet の仕組みに印のある journal と答えさせている）。
+- **P-T5b・P-T6・P-T7**: 守りは、署名の部品を作る前に列に足す（後から足した守りは無視される）。
+- **P-T5d**: 返金の読み取りを、小文字の資産と支払者、前の署名者の注文に合わせる。
+
+P-T4c の後の全体の試験: 型は通る。6,364 件のうち 6,293 件が通り、落ちたのは 6 件（`guarded-transport` の 3 件と、全体の実行でだけ落ちる `diagnostics-sink` の event loop の遅れの上限の 3 件）。途中の実行で `tests/wire/router-cli.test.ts` の 1 件（5 秒の時間切れ）が全体の実行でだけ落ちた（単独では 3 回とも 10 件が通る。負荷のゆらぎ）。
 
 P-T4b の後の全体の試験: 型は通る。6,311 件のうち 6,243 件が通り、落ちたのは `guarded-transport` の 3 件だけ。
 
