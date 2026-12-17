@@ -10,8 +10,10 @@
  * このファイルは import しても何もしない（試験から読める）。
  */
 import { DEFAULT_SOLANA_RPC_URL, type RouterCapabilities } from "../src/main.js";
+import { readConfigDocument, routerEnvironmentOf } from "../src/config.js";
 import { createRealEvmCapability } from "./real-evm-capability.js";
 import { KNOWN_NETWORKS, knownNetworkOf } from "../src/shared/networks.js";
+import { networkListSelectsMainnet } from "../src/shared/self-facilitator.js";
 import { createRealMppCapability, defaultTempoRpcUrl, TEMPO_MODERATO_CHAIN_ID } from "./real-mpp-capability.js";
 import { createRealSvmCapability } from "./real-svm-capability.js";
 import { baseFacilitatorOf, EVM_FACILITATOR_URL_ENV, EVM_TESTNETS, evmOf, HOSTED_EVM_CHAINS, INBOUND_ARC, OUTBOUND_ARC, OUTBOUND_SOL, pairsOf, RAIL_UPSTREAMS, subethaOf, type EvmRailsActivation, type HostedEvmChain, type PairsActivation, type RailProviders, type RailReceivers, type RailsActivation, type RailsOptions, type RailUpstreams } from "./remote-mcp-config.js";
@@ -229,6 +231,37 @@ export class ProcessEntryError extends Error {
     this.name = "ProcessEntryError";
     this.code = code;
   }
+}
+
+/** Router の process の入口の本番の拒否の固定文（値は入れない）。 */
+export const ROUTER_PROCESS_MAINNET_REFUSAL =
+  "router process: refused before any key is read (router.environment or SUBETHA_X402_OUTBOUND_NETWORK names a mainnet network, or the config could not be read)\n";
+
+/** 入口の検査の結果。通れば、確かめた文書（起動はこの文書を使い、設定のファイルを読み直さない）。 */
+export type RouterProcessGate = { readonly refused: true } | { readonly refused: false; readonly document: Record<string, unknown> };
+
+/**
+ * Router の process の入口の本番の拒否（タスク P-T9a。P-T2b からの持ち越し: 設定の種別を鍵より先に見る）。能力（鍵）を組む前に呼ぶ。
+ * 読む env は `SUBETHA_X402_OUTBOUND_NETWORK` と `ROUTER_CONFIG_PATH` だけ（鍵・RPC の値は読まない）。設定のファイルは 1 回だけ読む。次のどれかなら拒む:
+ * - `SUBETHA_X402_OUTBOUND_NETWORK` が表で `mainnet` の network（大文字小文字・前後の空白・先頭の 0 を問わない）。
+ * - 設定が無い・読めない・JSON の object でない、または `router` が object でない（無い・null・配列を含む。fail closed: どちらの形か言えない文書で鍵を読まない）。
+ * - 文書の `router.environment` が `mainnet`、または値の形が違う。
+ * 通れば、確かめた文書を返す。入口は能力 `checkedConfigDocument` で `startRouter` に渡す（読み直さない）。
+ */
+export function routerProcessMainnetRefusalOf(env: Readonly<Record<string, string | undefined>>, readConfigFile: (file: string) => string): RouterProcessGate {
+  const outbound = env[X402_OUTBOUND_NETWORK_ENV];
+  if (outbound !== undefined && (knownNetworkOf(KNOWN_NETWORKS, outbound.trim())?.environment === "mainnet" || networkListSelectsMainnet(outbound))) return { refused: true };
+  let document: Record<string, unknown>;
+  try {
+    document = readConfigDocument(env, readConfigFile);
+    // `router` は null でも配列でもない object であること（無い・null・配列・ほかの値は拒む）。その上でだけ、印の省略を testnet と読む。
+    const router = document["router"];
+    if (typeof router !== "object" || router === null || Array.isArray(router)) return { refused: true };
+    if (routerEnvironmentOf(router) === "mainnet") return { refused: true };
+  } catch {
+    return { refused: true };
+  }
+  return { refused: false, document };
 }
 
 /**

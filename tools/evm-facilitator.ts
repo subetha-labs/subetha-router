@@ -39,6 +39,8 @@ import fsExt from "fs-ext";
 import { HttpRequestError, LimitExceededRpcError, TimeoutError } from "viem";
 
 import { stableJson } from "../src/core/intent.js";
+import { approvedHandoverLimitsOf } from "../src/config.js";
+import { STAGE_A_APPROVED } from "../src/deployment-constants.js";
 import {
   classifyRpcSnapshot,
   diagCidInputOf,
@@ -57,7 +59,7 @@ import {
 import { createFileDiagnosticsSink, type FileDiagnosticsSink } from "../src/shared/diagnostics-file.js";
 import { DRAIN_TIMEOUT_MS } from "../src/shared/drain.js";
 import { assetKeyOf, evmChainIdOf, inboundRailsOf, KNOWN_NETWORKS, knownAssetOf, knownNetworkOf, type KnownNetwork } from "../src/shared/networks.js";
-import { BASE_SEPOLIA_NETWORK, SELF_FACILITATOR_NETWORKS } from "../src/shared/self-facilitator.js";
+import { BASE_SEPOLIA_NETWORK, FACILITATOR_MAINNET_REFUSAL, facilitatorEnvSelectsMainnet, SELF_FACILITATOR_NETWORKS } from "../src/shared/self-facilitator.js";
 
 /* ──────────────────────────────────────────────────────────────────────────────
  * 定数（設計 §3.3・§3.6・§3.8）
@@ -200,6 +202,11 @@ const BYTES32 = /^0x[0-9a-fA-F]{64}$/;
 const SIGNATURE_65 = /^0x[0-9a-fA-F]{130}$/;
 const CANONICAL_UINT = /^(0|[1-9][0-9]{0,77})$/;
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{32,256}$/;
+
+/** token の形（`TOKEN_PATTERN`）か。mainnet の形の試験の入口が同じ形で検査する。 */
+export function isFacilitatorToken(value: string | undefined): value is string {
+  return value !== undefined && TOKEN_PATTERN.test(value);
+}
 
 /* ──────────────────────────────────────────────────────────────────────────────
  * 注入する I/O
@@ -368,6 +375,47 @@ export interface EvmFacilitatorOptions {
    * 既存の `log`（`key` を含む）とは別。診断には生の鍵・nonce・token・署名を入れない（`cid` は hash）。応答・journal・送出は sink の有無で変わらない。
    */
   readonly diagnostics?: DiagnosticsSink;
+  /**
+   * mainnet の形の枠（タスク P-T9a。`docs/mainnet-public-i1-design.md` §5.2）。渡すのは試験の入口 `tools/evm-facilitator-mainnet.ts` だけ。
+   * 無ければ今の testnet の振る舞いのまま（枠の分岐はどれも `frame` がある時だけ）。
+   */
+  readonly frame?: MainnetFrame;
+}
+
+/**
+ * mainnet の形の枠。**network・額の上限・bind・token の決まりは核が自分で持つ**（呼ぶ側は選べない。`kind` と `ready` 以外の欄があれば組み立てで拒む）。
+ * - network は段階 A の承認した network ちょうど 1 つ（`STAGE_A_APPROVED.network` = 8453。testnet との混在・ほかの mainnet は組み立てで拒む）、受取先は 1 つ。
+ * - 額の上限は承認した値から P-T8 の 1 つの計算 `approvedHandoverLimitsOf` で求めた受信の上限（103,000。束に書いた値と違えば組み立てで拒む）。
+ * - 認証は `Authorization: Bearer` の header だけ（path・query の token は受けない）。verify・settle と準備の口は別の token（guard に準備の token が
+ *   無い・同じ値なら、どの口も 403）。listen は 127.0.0.1 だけ（`listenFacilitator` が核の形を見て拒む）。
+ * - 準備ができていない時の verify は 503 `facilitator_not_ready`。準備 = `ready()` かつ使える（保留なし）。
+ * - settle の検査の順: 不変の同一性と方針（束縛。時刻を除く）→ 記録・照合 → 時刻 → 待ち行列。
+ * - **送る口は閉じている**（P-T9b の gas・費用と P-T9c の送出・復帰が入るまで）: 未使用の authorization の settle は、送らずに 503 `network_unavailable`。
+ * - **起動時の旧い照合をしない**: journal の未解決は chain を読まずに保留にする（`start`）。P-T9c が守られた復帰を入れるまで、保留を解く道は無い。
+ */
+export interface MainnetFrame {
+  readonly kind: "mainnet";
+  /** 準備の口（P-T9b が gas と残高の条件を入れる）。今は試験の入口が「準備なし」を渡す。 */
+  readonly ready: () => boolean;
+}
+
+/** mainnet の形の核の network と額の上限（承認した値から核が求める。呼ぶ側の値は使わない）。束の値と計算が違えば投げる。 */
+function mainnetFrameLimitsOf(): { readonly network: string; readonly maxAmount: bigint } {
+  const approved = STAGE_A_APPROVED;
+  const computed = approvedHandoverLimitsOf({ network: approved.network, asset: approved.usdc.asset, maxPurchases: approved.limits.maxPurchases, maxUpstreamAmount: approved.limits.maxUpstreamAmount, fee: approved.fee });
+  if (computed.maxInboundAmount !== approved.limits.maxInboundAmount) throw new Error("mainnet frame: the approved amount cap does not hold");
+  return { network: approved.network, maxAmount: BigInt(computed.maxInboundAmount) };
+}
+
+/** 呼ぶ側の枠から核の枠を作る。呼ぶ側は network・上限を選べない（`kind` と `ready` だけを受ける。ほかの欄は、それだけで拒む）。 */
+function coreFrameOf(input: MainnetFrame | undefined): (MainnetFrame & { readonly network: string; readonly maxAmount: bigint }) | undefined {
+  if (input === undefined) return undefined;
+  const own = Object.getOwnPropertyNames(input);
+  if (input.kind !== "mainnet" || typeof input.ready !== "function" || own.some((name) => name !== "kind" && name !== "ready")) {
+    throw new Error("mainnet frame: only kind and ready may be given (the network and the amount cap are the core's own)");
+  }
+  const limits = mainnetFrameLimitsOf();
+  return { kind: "mainnet", ready: input.ready, network: limits.network, maxAmount: limits.maxAmount };
 }
 
 /* ──────────────────────────────────────────────────────────────────────────────
@@ -393,6 +441,8 @@ export interface HttpGuard {
   readonly token: string;
   /** bind した port（`Host` は `127.0.0.1:<port>` だけ）。 */
   readonly port: () => number;
+  /** mainnet の形の枠だけ: 準備の口（`/ready`・`/supported`）の token。`token`（verify・settle）と違う値。無ければ準備の口は全て 403。 */
+  readonly readinessToken?: string;
 }
 
 /* ──────────────────────────────────────────────────────────────────────────────
@@ -474,8 +524,12 @@ function identify(bodyJson: unknown, enabled: ReadonlySet<string>, table: readon
   return { ok: true, value: { paymentPayload, requirements, network, asset: asset as Hex, authorization: parsed, signature: signature as Hex, key, fingerprint } };
 }
 
-/** 手順 5（と verify の前段）: 束縛・時間の検査。`nowMs` は呼び出し側の時計。 */
-function checkBinding(id: Identified, table: readonly KnownNetwork[], allowlist: ReadonlySet<string>, nowMs: number, marginMs: number): Check<undefined> {
+/**
+ * 手順 5（と verify の前段）: 束縛・時間の検査。`nowMs` は呼び出し側の時計。
+ * `maxAmount` は額の上限（testnet は `MAX_AMOUNT`、mainnet の形の枠は束の受信の上限）。`nowMs` が `undefined` なら時刻の検査をしない
+ * （mainnet の形の settle は、束縛を照合より前に、時刻を照合より後に見る。期限の切れた authorization の照合はできるまま）。
+ */
+function checkBinding(id: Identified, table: readonly KnownNetwork[], allowlist: ReadonlySet<string>, nowMs: number | undefined, marginMs: number, maxAmount: bigint = MAX_AMOUNT): Check<undefined> {
   const { requirements, paymentPayload, authorization } = id;
   if (requirements["scheme"] !== "exact") return fail("unsupported_scheme");
   const entry = knownNetworkOf(table, id.network);
@@ -497,13 +551,19 @@ function checkBinding(id: Identified, table: readonly KnownNetwork[], allowlist:
   if (inner["challengeNonce"] !== undefined && inner["challengeNonce"] !== extra["challengeNonce"]) return fail("challenge_nonce_mismatch");
   if (!SIGNATURE_65.test(id.signature)) return fail("unsupported_signature");
   const amount = requirements["amount"];
-  if (typeof amount !== "string" || !CANONICAL_UINT.test(amount) || BigInt(amount) === 0n || BigInt(amount) > MAX_AMOUNT) return fail("amount_out_of_range");
+  if (typeof amount !== "string" || !CANONICAL_UINT.test(amount) || BigInt(amount) === 0n || BigInt(amount) > maxAmount) return fail("amount_out_of_range");
   if (authorization.value !== BigInt(amount)) return fail("value_mismatch");
   const payTo = requirements["payTo"];
   if (typeof payTo !== "string" || !ADDRESS.test(payTo) || authorization.to.toLowerCase() !== payTo.toLowerCase()) return fail("recipient_mismatch");
   if (!allowlist.has(payTo.toLowerCase())) return fail("recipient_not_allowed");
   if (stableJson(paymentPayload["accepted"]) !== stableJson(requirements)) return fail("accepted_mismatch");
-  if (authorization.validBefore * 1000n < BigInt(nowMs + marginMs)) return fail("valid_before_too_soon");
+  if (nowMs === undefined) return { ok: true, value: undefined };
+  return checkValidBefore(id, nowMs, marginMs);
+}
+
+/** 時刻の検査（`validBefore` が今から `marginMs` 以上先）。 */
+function checkValidBefore(id: Identified, nowMs: number, marginMs: number): Check<undefined> {
+  if (id.authorization.validBefore * 1000n < BigInt(nowMs + marginMs)) return fail("valid_before_too_soon");
   return { ok: true, value: undefined };
 }
 
@@ -803,8 +863,13 @@ export function matchingTransfers(receipt: ReceiptView, asset: string, from: str
   return count;
 }
 
-function successBody(hash: string, network: string, from: string): Record<string, unknown> {
-  return { success: true, transaction: hash, network, payer: from };
+/**
+ * settle の成功の応答。tx の hash は小文字の `0x` と 64 桁の hex にそろえて返す（Router の読み方は小文字の形だけを成功と読む）。
+ * 形の違う hash（照合・journal から来たもの）は成功にしない: 500 `authorization_used_unmatched`（Router は「結果を言えない」と読む）。
+ */
+function successReply(hash: string, network: string, from: string): FacilitatorResponse {
+  if (!/^0x[0-9a-fA-F]{64}$/.test(hash)) return failure(500, "authorization_used_unmatched", network);
+  return { status: 200, body: { success: true, transaction: hash.toLowerCase(), network, payer: from } };
 }
 
 function failure(status: number, errorReason: string, network?: string): FacilitatorResponse {
@@ -823,6 +888,40 @@ function sameToken(given: string, expected: string): boolean {
   const b = createHash("sha256").update(expected, "utf8").digest();
   return timingSafeEqual(a, b);
 }
+
+/* ── mainnet の形の HTTP の枠（タスク P-T9a。設計 §5.2「認証」・§6）: ここから */
+
+const MAINNET_FRAME_PATHS: ReadonlyMap<string, "verify" | "settle" | "ready" | "supported"> = new Map([
+  ["/verify", "verify"],
+  ["/settle", "settle"],
+  ["/ready", "ready"],
+  ["/supported", "supported"],
+]);
+/** `Authorization: Bearer <token>`（空白 1 つ。token は空白を含まない）。 */
+const BEARER = /^Bearer (\S+)$/;
+
+/**
+ * mainnet の形の枠の口と認証（`Origin`・`Host` は呼ぶ側で見た後）。
+ * - path は `/verify`・`/settle`・`/ready`・`/supported` の完全一致だけ（query・余分な段・path の token は 404）。
+ * - token は `Authorization: Bearer` の header だけ。verify・settle は `guard.token`、準備の口と `/supported` は `guard.readinessToken`（互いに使えない）。
+ *   比較は hash 同士の一定時間の比較（`sameToken`）。token は記録・応答に出さない。違えば 403。
+ */
+function mainnetFrameRequest(request: FacilitatorRequest, guard: HttpGuard): { readonly op: "verify" | "settle" | "ready" | "supported" } | { readonly response: FacilitatorResponse } {
+  const op = MAINNET_FRAME_PATHS.get(request.url);
+  if (op === undefined) return { response: { status: 404, body: { error: "not_found" } } };
+  const forbidden = { response: { status: 403, body: { error: "forbidden" } } } as const;
+  // 2 つの token が揃わない（準備の token が無い・同じ値）guard では、どの口も開けない。
+  const readiness = guard.readinessToken;
+  if (readiness === undefined || sameToken(readiness, guard.token)) return forbidden;
+  const given = BEARER.exec(headerOf(request.headers, "authorization") ?? "");
+  const expected = op === "verify" || op === "settle" ? guard.token : readiness;
+  if (given === null || !sameToken(given[1]!, expected)) return forbidden;
+  const readOnly = op === "ready" || op === "supported";
+  if (readOnly && request.method !== "GET") return { response: { status: 405, body: { error: "method_not_allowed" } } };
+  return { op };
+}
+
+/* ── mainnet の形の HTTP の枠: ここまで */
 
 /* ──────────────────────────────────────────────────────────────────────────────
  * 核
@@ -856,6 +955,35 @@ export interface EvmFacilitator {
   readonly drain: { close(): void; outstanding(): number; idle(timeoutMs: number): Promise<boolean> };
 }
 
+/** mainnet の形の核（`createEvmFacilitator` が枠つきで組んだものだけ。外から足せない）。`listenFacilitator` が bind と token の決まりに使う。 */
+const MAINNET_CORES = new WeakSet<EvmFacilitator>();
+/**
+ * `createEvmFacilitator` が組んだ核の全部（testnet も組み立てで入る）。`listenFacilitator` はここにある object だけを listen する
+ * （写し・`Object.assign`・Proxy・包む object は入っていないので、種別によらず listen の前に拒む。fail closed）。
+ */
+const REGISTERED_CORES = new WeakSet<EvmFacilitator>();
+/** 組み立ての時に捕まえた核の口（`listenFacilitator` はこれだけで答え、object の今の `handle` は読まない）。 */
+const REGISTERED_HANDLERS = new WeakMap<EvmFacilitator, EvmFacilitator["handle"]>();
+
+/** mainnet の形の核の listen の許可（起動の確かめと確かめ直しを通った後にだけ足す。1 回の listen で消える）。 */
+interface MainnetListenGrant {
+  readonly clock: Clock;
+  readonly untilMs: number;
+  /** bind の直前の確かめ直し（chain の頭がまだ正規で新しい）。落ちれば投げる。 */
+  readonly recheck: () => Promise<void>;
+}
+const MAINNET_LISTEN_GRANTS = new WeakMap<EvmFacilitator, MainnetListenGrant>();
+
+/**
+ * 試験の入口（`tools/evm-facilitator-mainnet.ts`）が、起動の確かめと journal の後の確かめ直しを通った直後にだけ呼ぶ。`validMs` の間、1 回の listen を許す。
+ * mainnet の形の核でなければ投げる。この関数は同じ process の中の呼び出しを止めない（守るのは、確かめずに組んだ核をうっかり listen すること）。
+ */
+export function grantMainnetListen(facilitator: EvmFacilitator, grant: { readonly clock: Clock; readonly validMs: number; readonly recheck: () => Promise<void> }): void {
+  if (!MAINNET_CORES.has(facilitator)) throw new Error("mainnet frame: the listen grant is only for a mainnet core");
+  if (!(grant.validMs > 0)) throw new Error("mainnet frame: the listen grant needs a positive window");
+  MAINNET_LISTEN_GRANTS.set(facilitator, { clock: grant.clock, untilMs: grant.clock.now() + grant.validMs, recheck: grant.recheck });
+}
+
 /** 復帰の対象にしない保留の理由: 確定した不一致と、journal の書き込みの失敗（途中の行が残り得る）。 */
 const NOT_RECOVERABLE: ReadonlySet<string> = new Set(["transfer_mismatch", "journal_write_failed"]);
 
@@ -868,10 +996,23 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
   const table = options.knownNetworks ?? KNOWN_NETWORKS;
   const diagnostics = options.diagnostics ?? NOOP_DIAGNOSTICS;
   const enabled = new Set(options.networks);
+  const frame = coreFrameOf(options.frame);
+  if (frame !== undefined) {
+    // 有効な network は核の network ちょうど 1 つで、表で `mainnet`（testnet との混在・testnet だけ・ほかの network を拒む）。
+    const entry = knownNetworkOf(table, frame.network);
+    if (entry?.environment !== "mainnet" || enabled.size !== 1 || !enabled.has(frame.network) || SELF_FACILITATOR_NETWORKS.has(frame.network)) {
+      throw new Error("mainnet frame: the networks must be exactly the frame's mainnet network (mixed with testnet or another network)");
+    }
+    // 受取先は Router の受取先ちょうど 1 つ（network ごとの一覧は使わない）。
+    if (new Set(options.payToAllowlist.map((a) => a.toLowerCase())).size !== 1 || options.payToAllowlistByNetwork !== undefined) {
+      throw new Error("mainnet frame: needs exactly one payTo");
+    }
+  }
   for (const network of enabled) {
-    if (!SELF_FACILITATOR_NETWORKS.has(network)) throw new Error(`network ${network} is not one of the EVM testnets`);
+    if (frame === undefined && !SELF_FACILITATOR_NETWORKS.has(network)) throw new Error(`network ${network} is not one of the EVM testnets`);
     if (!options.chains.has(network)) throw new Error(`no chain I/O for ${network}`);
   }
+  const maxAmount = frame?.maxAmount ?? MAX_AMOUNT;
   const allowlist = new Set(options.payToAllowlist.map((a) => a.toLowerCase()));
   if (allowlist.size === 0) throw new Error("payTo allowlist is empty");
   for (const a of allowlist) if (!ADDRESS.test(a)) throw new Error("payTo allowlist has a malformed address");
@@ -1301,7 +1442,7 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
       const found = await reconcile(id, deadlineAt);
       if (found !== undefined) {
         log({ event: "reconciled_used_authorization", network: id.network, key: id.key, transaction: found.hash });
-        return { status: 200, body: successBody(found.hash, id.network, id.authorization.from) };
+        return successReply(found.hash, id.network, id.authorization.from);
       }
       log({ event: "used_authorization_unmatched", network: id.network, key: id.key });
       return failure(500, "authorization_used_unmatched", id.network);
@@ -1317,12 +1458,12 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
     const deadlines = deadlinesOf(network);
     const deadlineAt = receivedAt + deadlines.facilitatorMs;
 
-    // 手順 4（時間・束縛の検査より前）。
+    // 手順 4（時間・束縛の検査より前）。mainnet の形の枠は、束縛（時刻を除く）を `handleSettle` で照合より前に見た。
     const used = await usedAnswer(id, deadlineAt);
     if (used !== undefined) return used;
 
-    // 手順 5。
-    const binding = checkBinding(id, table, allowlistOf(id.network), clock.now(), deadlines.validBeforeMarginMs);
+    // 手順 5。枠は時刻だけ（束縛は済み）。
+    const binding = frame !== undefined ? checkValidBefore(id, clock.now(), deadlines.validBeforeMarginMs) : checkBinding(id, table, allowlistOf(id.network), clock.now(), deadlines.validBeforeMarginMs);
     if (!binding.ok) return failure(400, binding.reason, network);
 
     // 手順 6: 直列の待ち行列。
@@ -1356,6 +1497,14 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
     if (again !== undefined) return again;
     const usedAgain = await usedAnswer(id, deadlineAt);
     if (usedAgain !== undefined) return usedAgain;
+    if (frame !== undefined) {
+      /*
+       * mainnet の形の送る口（P-T9a では閉じたまま）。gas・費用（P-T9b）と送出・復帰（P-T9c）が入るまで、未使用の authorization は送らない:
+       * SDK の verify・gas の見積り・手数料・意図の追記・送出のどれもせず、503 `network_unavailable`（records §5.2 の 3 行目「この呼び出しは送らなかった」）。
+       */
+      log({ event: "send_closed", network, key: id.key, sent: false });
+      return failure(503, "network_unavailable", network);
+    }
 
     /**
      * 手順 4 の後の 400（未払いの断定）は、**その時点で** `authorizationState` を読み直して未使用を確かめてから返す（Codex I-1 #1）。
@@ -1580,14 +1729,14 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
       }
     }
     log({ event: "settled", network, key: id.key, transaction: hash });
-    return { status: 200, body: successBody(hash, network, auth.from) };
+    return successReply(hash, network, auth.from);
   }
 
   function answerFromState(id: Identified, state: KeyState): FacilitatorResponse | undefined {
     switch (state.status) {
       case "settled":
         if (state.intent.fingerprint !== id.fingerprint) return failure(500, "fingerprint_conflict", id.network);
-        return { status: 200, body: successBody(state.hash ?? "", id.network, state.intent.from) };
+        return successReply(state.hash ?? "", id.network, state.intent.from);
       case "aborted":
         // 送出していない（`aborted_before_send` を fsync 済み）。続けて処理してよい。
         return undefined;
@@ -1605,6 +1754,11 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
     const identified = identify(bodyJson, enabled, table);
     if (!identified.ok) return failure(400, identified.reason);
     const id = identified.value;
+    if (frame !== undefined) {
+      // mainnet の形の枠: 不変の同一性と方針（network・資産・domain・受取先・額。時刻を除く）を、記録・照合を受ける前に見る（設計 §5.2「検査の順」）。
+      const binding = checkBinding(id, table, allowlistOf(id.network), undefined, 0, maxAmount);
+      if (!binding.ok) return failure(400, binding.reason, id.network);
+    }
     if (!isAvailable(id.network)) return failure(503, "network_unavailable", id.network);
     if (isHeld(id.network)) return failure(503, "network_held", id.network);
     // 手順 2（処理中のものは 3 で扱う）。
@@ -1631,8 +1785,10 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
     if (!identified.ok) return { status: 400, body: { isValid: false, invalidReason: identified.reason } };
     const id = identified.value;
     const deadlines = deadlinesOf(id.network);
-    const binding = checkBinding(id, table, allowlistOf(id.network), clock.now(), deadlines.validBeforeMarginMs);
+    const binding = checkBinding(id, table, allowlistOf(id.network), clock.now(), deadlines.validBeforeMarginMs, maxAmount);
     if (!binding.ok) return { status: 400, body: { isValid: false, invalidReason: binding.reason } };
+    // mainnet の形の枠: 準備ができていなければ 503（Router は「決済を始めない」と読む。records §5.1 の 4 行目）。条件の検査の後。
+    if (frame !== undefined && !frameReady()) return { status: 503, body: { isValid: false, invalidReason: "facilitator_not_ready" } };
     // Base だけ: settle できる見込みが無ければ、支払いの前に断る（設計 §2.3）。
     if (isGuardedNetwork(id.network) && !(await isReady(id.network))) {
       return { status: 200, body: { isValid: false, invalidReason: "facilitator_not_ready", payer: id.authorization.from } };
@@ -1659,8 +1815,15 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
   /** `GET /<token>/ready`（設計 §2.3）: Base だけを載せる。理由・残高・累計は返さない。 */
   async function ready(): Promise<FacilitatorResponse> {
     const networks: Record<string, { ready: boolean }> = {};
+    if (frame !== undefined) networks[frame.network] = { ready: frameReady() };
     for (const network of enabled) if (isGuardedNetwork(network)) networks[network] = { ready: await isReady(network) };
     return { status: 200, body: { networks } };
+  }
+
+  /** mainnet の形の枠の準備: 準備の口が true で、使えて（chain id の確認の不一致なし）、保留が無い。 */
+  function frameReady(): boolean {
+    if (frame === undefined) return false;
+    return frame.ready() === true && isAvailable(frame.network) && !isHeld(frame.network);
   }
 
   /**
@@ -1693,7 +1856,9 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
         continue;
       }
       // chain id を遅れて確かめる network（Base）は、起動時に RPC を読まずに保留にし、復帰に任せる（listen を遅らせない。設計 §2.5）。
-      if (io.chainCheck !== undefined) {
+      // mainnet の形の核は、旧い起動時の照合（testnet の決まり）を使わない: chain を読まずに保留にする。保留を解くのは P-T9c の守られた復帰
+      // （送る前に未使用を読み直す・hash の形と事実の一致・同じ鍵の送出は 1 回・journal の fsync の後に応答）で、それが入るまで解く道は無い。
+      if (frame !== undefined || io.chainCheck !== undefined) {
         hold(network, key, "unresolved_at_startup");
         continue;
       }
@@ -1764,6 +1929,13 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
     if (!started) return { status: 503, body: { error: "starting" } };
     if (headerOf(request.headers, "origin") !== undefined) return { status: 403, body: { error: "forbidden" } };
     if (headerOf(request.headers, "host") !== `127.0.0.1:${guard.port()}`) return { status: 403, body: { error: "forbidden" } };
+    if (frame !== undefined) {
+      const routed = mainnetFrameRequest(request, guard);
+      if ("response" in routed) return routed.response;
+      if (routed.op === "supported") return supported();
+      if (routed.op === "ready") return await ready();
+      return await handleOperation(routed.op, request, receivedAt, diagnostics === NOOP_DIAGNOSTICS ? undefined : performance.now());
+    }
     const segments = request.url.split("/");
     // `/<token>/<op>` だけ（query・余分な段は拒む）。
     if (segments.length !== 3 || segments[0] !== "" || request.url.includes("?")) return { status: 404, body: { error: "not_found" } };
@@ -1812,7 +1984,7 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
     });
   }
 
-  return {
+  const facilitator: EvmFacilitator = {
     start,
     handle,
     heldNetworks: () => [...held.keys()],
@@ -1842,6 +2014,14 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
             }),
     },
   };
+  // 核は凍らせる（欄の写し・defineProperty で口を替えられない）。入れ子の `drain` も凍らせる。
+  Object.freeze(facilitator.drain);
+  Object.freeze(facilitator);
+  REGISTERED_CORES.add(facilitator);
+  REGISTERED_HANDLERS.set(facilitator, handle);
+  // mainnet の登録は、核自身の組み立て（枠がある）で決まる。呼ぶ側は選べない。
+  if (frame !== undefined) MAINNET_CORES.add(facilitator);
+  return facilitator;
 }
 
 /* ──────────────────────────────────────────────────────────────────────────────
@@ -1875,12 +2055,93 @@ export const DEFAULT_BIND = "127.0.0.1";
  * `facilitator` を `<host>:<port>` に bind する（`host` は `BIND_ADDRESSES` だけ、既定 `127.0.0.1`）。`port` 0 は使い捨て（試験）。
  * `Host` の検査は bind によらず `127.0.0.1:<port>` の完全一致のまま（Router は loopback で直接、Worker は Caddy の書き換えで同じ値）。
  */
-export async function listenFacilitator(facilitator: EvmFacilitator, token: string, port: number, host: string = DEFAULT_BIND): Promise<{ server: Server; port: number; host: string }> {
+export async function listenFacilitator(
+  facilitator: EvmFacilitator,
+  token: string,
+  port: number,
+  host: string = DEFAULT_BIND,
+  readinessToken?: string,
+): Promise<{ server: Server; port: number; host: string }> {
+  if (!REGISTERED_CORES.has(facilitator)) throw new Error("facilitator: not a registered core (only the object returned by createEvmFacilitator can listen)");
+  // mainnet の形の核は、Server を返すこの道では listen しない（閉じた後に bind し直せる Server を渡さない）。
+  if (MAINNET_CORES.has(facilitator)) throw new Error("mainnet frame: a mainnet core listens only through listenMainnetFacilitator (it returns a close-only listener)");
+  const bound = await bindCore(facilitator, token, port, host, readinessToken, undefined);
+  return { server: bound.server, port: bound.port, host: bound.host };
+}
+
+/** mainnet の形の listen の口: 閉じることと、bind したアドレスを読むことだけ（Server は渡さない。凍らせて返す）。 */
+export interface MainnetListener {
+  close(): Promise<void>;
+  address(): { readonly host: string; readonly port: number };
+}
+
+/**
+ * mainnet の形の核を listen する（試験の入口だけが呼ぶ）。決まりは `listenFacilitator` と同じに加えて、起動の確かめの許可が要る。
+ * 返すのは閉じるだけの口。閉じた後は、同じ Server が bind し直されてもすぐ閉じ、届いた要求には答えない。
+ */
+export async function listenMainnetFacilitator(
+  facilitator: EvmFacilitator,
+  token: string,
+  port: number,
+  host: string = DEFAULT_BIND,
+  readinessToken?: string,
+): Promise<{ listener: MainnetListener; port: number; host: string }> {
+  if (!REGISTERED_CORES.has(facilitator)) throw new Error("facilitator: not a registered core (only the object returned by createEvmFacilitator can listen)");
+  if (!MAINNET_CORES.has(facilitator)) throw new Error("mainnet frame: not a mainnet core");
+  const state = { closed: false };
+  const bound = await bindCore(facilitator, token, port, host, readinessToken, state);
+  const server = bound.server;
+  const address = Object.freeze({ host: bound.host, port: bound.port });
+  const listener: MainnetListener = Object.freeze({
+    close: async (): Promise<void> => {
+      state.closed = true;
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+    address: () => address,
+  });
+  return { listener, port: bound.port, host: bound.host };
+}
+
+/**
+ * 登録された核を bind する（`listenFacilitator`・`listenMainnetFacilitator` の共通の続き）。答えるのは組み立ての時に捕まえた口だけ。
+ * `closedState` があれば（mainnet の形）、閉じた後の要求には答えず、2 回目の bind（閉じた後を含む）はすぐ閉じる。
+ */
+async function bindCore(
+  facilitator: EvmFacilitator,
+  token: string,
+  port: number,
+  host: string,
+  readinessToken: string | undefined,
+  closedState: { readonly closed: boolean } | undefined,
+): Promise<{ server: Server; port: number; host: string }> {
+  // 登録された核（`createEvmFacilitator` が返した object そのもの）だけを listen する。写し・Proxy・包む object は、種別によらず拒む。
+  const registeredHandle = REGISTERED_HANDLERS.get(facilitator);
+  if (!REGISTERED_CORES.has(facilitator) || registeredHandle === undefined) throw new Error("facilitator: not a registered core (only the object returned by createEvmFacilitator can listen)");
   if (!TOKEN_PATTERN.test(token)) throw new Error("EVM_FACILITATOR_TOKEN must be 32+ characters of [A-Za-z0-9_-]");
   if (!BIND_ADDRESSES.has(host)) throw new Error("bind address must be 127.0.0.1 or 0.0.0.0");
+  // mainnet の形の核（核の形で決める。呼ぶ側が準備の token を省いても外れない）、または準備の口の token がある時: bind は 127.0.0.1 だけ、
+  // 2 つの token は両方あり、形どおりで互いに違う。
+  if (MAINNET_CORES.has(facilitator) || readinessToken !== undefined) {
+    if (host !== DEFAULT_BIND || readinessToken === undefined || !TOKEN_PATTERN.test(readinessToken) || sameToken(readinessToken, token)) {
+      throw new Error("mainnet frame: bind must be 127.0.0.1 and the two tokens must be distinct");
+    }
+  }
+  // mainnet の形の核: 起動の確かめを通った許可（1 回だけ・有効な時間の中）が要る。許可は使った時に消す。
+  const grant = MAINNET_CORES.has(facilitator) ? MAINNET_LISTEN_GRANTS.get(facilitator) : undefined;
+  if (MAINNET_CORES.has(facilitator)) {
+    MAINNET_LISTEN_GRANTS.delete(facilitator);
+    if (grant === undefined || !(grant.clock.now() <= grant.untilMs)) throw new Error("mainnet frame: no current preflight (listen needs a fresh preflight grant)");
+  }
   let bound = port;
-  const guard: HttpGuard = { token, port: () => bound };
+  const guard: HttpGuard = { token, port: () => bound, ...(readinessToken === undefined ? {} : { readinessToken }) };
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    // 閉じた mainnet の口: 答えない（応答を書かずに切る）。
+    if (closedState?.closed === true) {
+      res.destroy();
+      req.destroy();
+      return;
+    }
     const controller = new AbortController();
     res.on("close", () => {
       if (!res.writableFinished) controller.abort();
@@ -1893,7 +2154,7 @@ export async function listenFacilitator(facilitator: EvmFacilitator, token: stri
         response =
           body === undefined
             ? { status: 413, body: { error: "payload_too_large" } }
-            : await facilitator.handle({ method: req.method ?? "", url: req.url ?? "", headers: req.headers, body, signal: controller.signal }, guard);
+            : await registeredHandle({ method: req.method ?? "", url: req.url ?? "", headers: req.headers, body, signal: controller.signal }, guard);
       } catch {
         response = { status: 500, body: { error: "internal_error" } };
       }
@@ -1902,6 +2163,20 @@ export async function listenFacilitator(facilitator: EvmFacilitator, token: stri
       res.end(text);
     })();
   });
+  // mainnet の形の核: bind の直前（この確かめ直しのほかに await を挟まない）に、chain の頭を確かめ直す。落ちれば bind しない。
+  if (grant !== undefined) {
+    await grant.recheck();
+    // 確かめ直しの間に許可の期限が切れていれば bind しない（この後 bind まで await は無い）。
+    if (!(grant.clock.now() <= grant.untilMs)) throw new Error("mainnet frame: no current preflight (the grant expired during the recheck)");
+  }
+  if (closedState !== undefined) {
+    // bind は 1 回だけ: 2 回目の listening（閉じた後に同じ Server を bind し直した時を含む）は、すぐ閉じる。
+    let listenings = 0;
+    server.on("listening", () => {
+      listenings += 1;
+      if (listenings > 1 || closedState.closed) server.close();
+    });
+  }
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(port, host, () => {
@@ -2183,6 +2458,8 @@ async function orStartupError<T>(code: string, work: () => Promise<T> | T): Prom
 
 /** env を読む（値は出さない）。足りなければ `StartupError`。 */
 export function cliConfigOf(env: NodeJS.ProcessEnv): CliConfig {
+  // 本番の拒否（タスク P-T9a）: mainnet を名指す env は、鍵・token・RPC の値を読む前に拒む（`main` はこれを最初に呼ぶので、lock・chain の I/O・journal・listen・送出も 0 回）。
+  if (facilitatorEnvSelectsMainnet(env)) throw new StartupError(FACILITATOR_MAINNET_REFUSAL);
   const key = env["EVM_FACILITATOR_KEY"];
   if (key === undefined || !/^0x[0-9a-fA-F]{64}$/.test(key)) throw new StartupError("EVM_FACILITATOR_KEY must be a 0x-prefixed 32-byte hex string");
   const token = env["EVM_FACILITATOR_TOKEN"];

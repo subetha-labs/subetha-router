@@ -117,6 +117,11 @@ class SignerNotAuthorizedError extends Error {
  * （任意のプラグイン読み込みを許さないため）。
  */
 export interface RouterCapabilities {
+  /**
+   * 入口（Router の process）が鍵を読む前に 1 回だけ読んで種別を確かめた設定の文書（タスク P-T9a）。あれば `startRouter` は設定のファイルを読み直さない
+   * （確かめた後に差し替えられた文書で起動しない）。
+   */
+  readonly checkedConfigDocument?: Record<string, unknown>;
   /** 送信レール A（x402 / EVM）の署名能力（Base。既存）。 */
   readonly evmSigning?: EvmSigningCapability;
   /**
@@ -2626,8 +2631,13 @@ export async function startRouterDirect(
   await startRouterOfDocument(document, env, {});
 }
 
+/**
+ * 能力 `checkedConfigDocument` があれば、その文書から起動する（設定のファイルを読み直さない。入口が種別を見た文書と起動の文書を同じにする）。
+ * 無ければ今までどおり `ROUTER_CONFIG_PATH` を 1 回読む。
+ */
 export async function startRouter(capabilities: RouterCapabilities = {}): Promise<void> {
-  await startRouterOfDocument(readConfigDocument(process.env, (file) => readFileSync(file, "utf8")), process.env, capabilities);
+  const document = capabilities.checkedConfigDocument ?? readConfigDocument(process.env, (file) => readFileSync(file, "utf8"));
+  await startRouterOfDocument(document, process.env, capabilities);
 }
 
 /** 読んだ 1 つの文書から起動する（`startRouter` と `startRouterDirect` の共通の続き。文書は読み直さない）。 */

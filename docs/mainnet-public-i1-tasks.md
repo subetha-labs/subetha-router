@@ -185,6 +185,8 @@ reviewer は全て Codex CLI `gpt-6.3-astra`（read-only）。
 | R-f（P-T8）1〜2 回目 | 2026-12-17 | 全て **REVISE**。必須の数は 1 → 1。1 回目: 記録の行を書く時と読み直す時に、1 件ごとの金額（上流の上限、手数料、入ってくる額）を確かめず、区分の合計だけを見ていた（上流 100,001・手数料 2,998 などが通った）。2 回目: 組み立ての後に呼び出し側の設定が書き換えられると、起動の時の確かめが新しい値で計算し直し、201 件目の予約が通った。全て反映 |
 | R-f（P-T8）3 回目 | 2026-12-17 | **APPROVE WITH CHANGES**（必須なし）。推奨: 停止の解除の道具が上限を確かめずに読み直していた、設定の写しで `__proto__` の項目が消えた。全て反映 |
 | R-f（P-T8）4 回目 | 2026-12-17 | **APPROVE**（必須なし、推奨なし）。細部: 組み立ての時に上限を 2 回計算している（定数なので害はない） |
+| R-g（P-T9a）1〜5 回目 | 2026-12-17 | 全て **REVISE**。必須の数は 4 → 2 → 1 → 1 → 1。1 回目: 起動側が環境変数の値を見ずにネットワークの選択を見落とす、設定のファイルが読めない時に mainnet ではないと扱う（鍵を読みうる）、facilitator の本体を直接使うと別のネットワーク・103,001・`0.0.0.0` が通る、ブロックの新しさを最初にしか確かめない。2 回目: 同じ高さで hash の違う最新のブロックを受ける、確かめ直しの後に待ち受けまで間が空く、本体を直接作ると確かめなしで待ち受けられる、`router` の欄が空・null・配列でも通る。3 回目: 本体の浅い写しは登録を失うが mainnet の処理を持ったまま待ち受けられる。4 回目: 登録した testnet の本体に mainnet の処理を上書きできる。5 回目: 返した server を閉じた後に待ち受け直せる。全て反映 |
+| R-g（P-T9a）6 回目 | 2026-12-17 | **APPROVE**（必須なし、推奨なし）。2 つのファイルが公開する関数を全て挙げ、確かめを通った 1 回限りの許可なしに mainnet の本体を待ち受けさせる道は残っていないと結論 |
 | R-e3（P-T5c）5 回目 | 2026-12-17 | **APPROVE**（必須なし、推奨なし）。4 回目の直しで処理の組み立てが変わったため、確かめのために回した。確かめ直しの経路で `verifyFinalized` を飛ばしても安全、との判定 |
 
 P-T1 で触ったファイル: 新規 `docs/mainnet-public-i1-records.md`、`src/core/mainnet-records.ts`、`src/shared/facilitator-profile.ts`、`tests/unit/mainnet-facilitator-profile.test.ts`、`tests/unit/mainnet-records.test.ts`（最後の 1 つはタスクの表に無い追加。記録の決まりの型の試験）。既存の試験の期待は変えていない。
@@ -380,6 +382,28 @@ P-T5c で決めたこと:
 - **P-T13**: 停止を解く道具と運用者の解決の口に、本物の読み取りの部品を渡す（今は渡されなければ断る）。
 - **文書**: 設計書と記録の文書に、`halt_unrecorded`・`recovery_owned`・回復中の止め・停止の印・`journal_failed` を書き足す（オーナーの了承の後）。
 
+P-T9a で触ったファイル: `tools/evm-facilitator.ts`、新規 `tools/evm-facilitator-mainnet.ts`、`src/shared/self-facilitator.ts`、`tools/remote-mcp.ts`、新規 `tests/unit/evm-facilitator-mainnet-frame.test.ts`。タスクの表に無い追加: `tools/rails-entry.ts` と `tools/remote-router-process.ts`（P-T2b から持ち越した Router のプロセスの拒否）、`tools/private-v2-joint-router-process.ts`・`tools/evm-testnets-router-process.ts`・`tools/t7-router-process.ts`（同じ拒否を鍵の前に置く）、`src/main.ts`（確かめた設定の文書を読み直さずに使う）、`src/shared/payment-reasons.ts`（行の番号の固定だけ）、新規 `tests/unit/mainnet-launcher-refusal.test.ts`、`tests/unit/evm-testnets-config.test.ts`（足した場合だけ）。書き手は Opus。試験を先に書く決まりを 1 回目に 2 か所で崩した（枠の試験はモジュールが無いための読み込みの失敗だけ、起動側と Router のプロセスの試験はコードの後に書いて検査を外して確かめた）。2 回目以降は全て先に書いた。
+
+P-T9a で変えた試験（この増分で足した試験だけ）: 本体の試験は、種類と準備の状態だけで本体を作る。起動側の testnet の場合は、ネットワークの選択の値を 1 つ読む。起動の順の試験は、待ち受けの境で最新のブロックを 2 回多く読む。mainnet の待ち受けは `listenMainnetFacilitator` を通る。拒否の文: 起動側は「network selector」を名指し、Router のプロセスは「or the config could not be read」を足した。testnet の facilitator の既存の試験の期待は変えていない。
+
+P-T9a で決めたこと:
+
+- **本番の拒否**（鍵の読み取り・子のプロセス・ファイルの作成・待ち受け・送信の前、回数 0 を試験で数える）: 単体の実行ファイル（`EVM_FACILITATOR_MAINNET_*` の名前、`_8453`/`_4217` の接尾、ネットワークの一覧の mainnet）、起動側（`mainnetFirstRoute`、`SUBETHA_MAINNET_PUBLIC`、`SUBETHA_MAINNET_FIRST_ROUTE`、mainnet の facilitator の名前、`SUBETHA_`/`EVM_FACILITATOR_` で始まり `_NETWORK(S)` で終わる変数の値。大文字小文字・空白・先頭の 0・`eip155:` の有無を問わない。鍵の値は読まない）、試験の入口（本番の束は env を読む前に拒む。testnet との混在は `mainnet_mixed_with_testnet`）、Router のプロセス 4 つ（設定のファイルを 1 回だけ読み、読めない・JSON でない・`router` が中身のある値でない・環境の印の形が違う時は拒む。起動はその文書を読み直さずに使う）。
+- **本体**: 呼び出し側は種類と準備の状態だけを渡す。mainnet の本体はネットワーク（8453）と上限（103,000、P-T8 の計算から）を自分で取る。作った本体は全て凍らせて登録簿に入れ、作った時の処理を控える。待ち受けは登録簿に無い物（写し・包んだ物・Proxy）を断り、控えた処理だけを使う。mainnet の本体は `listenFacilitator`（server を返す）では待ち受けず、`listenMainnetFacilitator`（閉じる操作と宛先だけを返す凍った物）を通る。閉じた後の要求には答えず、2 回目の待ち受けはすぐ閉じる。
+- **起動の確かめ**（全て待ち受けの前。読み取りは確かめたブロックの hash に固定）: 署名者が期待するアドレスと一致し、Router・受取先・testnet のアドレスと別 → chain id → 最新のブロックの時刻が ±60 秒以内 → 古い形式の実装の欄が束の値と一致 → EIP-1967 の欄が 0 → `DOMAIN_SEPARATOR` が束から計算した値と一致。journal を読んだ後と、待ち受けの直前（間に別の待ちを挟まない）に、確かめた高さのブロックの hash と最新のブロックを確かめ直す（低い・同じ高さで hash が違う → `preflight_head_reorged`、古い → `preflight_head_stale`）。
+- **待ち受けの許可**: 試験の入口が確かめと確かめ直しの後に出す、1 回限り・10 秒の許可が無ければ mainnet の本体は待ち受けない。許可は確かめ直しの前に使い、待ち受けの直前に期限を確かめ直す。
+- **認証**: path は `/verify`・`/settle`・`/ready`・`/supported` だけ（path の token と query は 404）。`Bearer <token>` だけ（ほかは 403）。操作の token は verify と settle だけ、準備の token は ready と supported だけ。2 つの token は別の値。比べ方は hash の後に `timingSafeEqual`。待ち受けは `127.0.0.1` だけ。ログに token・鍵・RPC の URL を出さない。RPC の URL は env で必須、https、userinfo なし。RPC の部品の失敗は決まった文（`rpc_transport_unavailable`）。
+- **応答**: P-T1 の表のとおり（新しい理由は足さない）。準備ができていない時の verify は 503 `facilitator_not_ready`。照合した取引の hash は小文字にそろえ、形が違えば 500 `authorization_used_unmatched`。
+- **送信の口は閉じたまま**: settle は使用済みの確かめの後に 503 `network_unavailable` を返し、SDK の verify・gas と手数料の読み取り・意図の行・書き込みをしない。渡す書き手は断って回数を数える。準備の状態の既定は「できていない」。mainnet の本体は古い起動時の照合を動かさない（未解決の記録はチェーンを読まずに保つ）。
+
+**後のタスクで閉じる項目**（R-g / P-T9a）:
+
+- **P-T9b / P-T9c**: 送信の口を開ける時は、上の閉じた口を置き換える。mainnet の起動時の照合（P-T9c が足す守り）。
+- **P-T10**: 診断の出力先が重なっていないかの確かめ（P-T4a から持ち越し）。P-T9a で起動側は mainnet を一律に拒むので、`SUBETHA_MAINNET_PUBLIC` の経路を作る時に行う。
+- **P-T13 の前**: 待ち受けの許可を出す関数は公開のまま（同じプロセスの中のコードの間違いは防ぐが、悪意のあるコードは防がない）。本番の入口を作る前に、許可を出せる者を絞る。
+- **まだ閉じていない、P-T9a に送られていた項目**（docs や運用の文に関わるため）: 期限の確かめで受け付けのまま残った注文の決まった文と、手順書の再起動の手順（P-T6）。時計の壊れの状態の運用者の文（P-T6）。`upstream_not_approved` を診断の符号の一覧に足す（P-T7）。証人の設定と手順書（P-T5c）。`readRefundOutbound` の再利用（P-T5d）。予約の枠を戻さないことの説明（P-T8）。P-T10（運用の手順書）でまとめて扱う。
+- **試験の揺れ**: `entry-drain` と `evm-hosted-entry` の停止の信号の試験は、負荷の下でまれに 1 件落ちる。P-T9a の前のコード（P-T8 のコミット）でも、単独で 8 回のうち 1 回落ちたので、元からの揺れ。
+
 P-T8 で触ったファイル: `src/core/budget.ts`、`src/config.ts`、新規 `tests/unit/mainnet-limits.test.ts`。タスクの表に無い追加: `src/config-mainnet.ts`（P-T2a の仮の拒否を外す、上限の確かめ、設定の写し）、`src/core/mainnet-records.ts`（予約の行の形を厳しくする。新しい行の種類は無い）、`src/core/store.ts`（予約の行の門、上限の設定）、`src/core/handover.ts`（記録の拒否を受ける）、`src/main.ts`（組み立て）、`tools/halt-release.ts`（読み直しで上限を確かめる）、`tests/unit/mainnet-reconcile.test.ts` と試験の仕組み。書き手は Opus。手順の違反は無し。
 
 P-T8 で変えた試験（この増分で足した試験）: mainnet の設定と組み立ての試験で、仮の拒否を期待していた箇所が「設定を読める」に変わった。組み立ての試験で、journal を開く前に facilitator の受け口を 1 回作るようになった（前は 0 回。作るだけで外へは何も送らず、待ち受けも始めない。レビューで安全と確認）。mainnet の journal は起動の時に `loadHandoverFrom` を使い、`loadHandover` を呼ばない。
@@ -463,6 +487,8 @@ P-T5d で決めたこと:
 - **P-T6**: `tools/refunds` が返金の環境を渡すようにする（渡さないと署名は `chain_unverified`）。
 - **P-T9a**: 出ていった側の読み取りは、新しい部品を足さずに `readRefundOutbound` を使う。
 - **オーナーの判断**: 承認に署名したが使われないまま期限が切れた注文を返金するか（今は、署名の前の記録だけの注文は返金の対象、発行まで進んだ注文は対象外）。
+
+P-T9a の後の全体の試験: 型は通る。7,194 件のうち 7,126 件が通り、落ちたのは `guarded-transport` の既知の 3 件だけ。reviewer の側では、一時ディレクトリと loopback の権限で一部の試験（閉じた後の待ち受け直しの試験を含む）が走らなかった。その分は、この全体の実行で確かめた。
 
 P-T8 の後の全体の試験: 型は通る。7,071 件のうち 7,003 件が通り、落ちたのは `guarded-transport` の既知の 3 件だけ（停止の解除の新しい試験と `handover-restart` を含めて通った。書き手の作業と重なった前の実行では `handover-restart` が 9 件落ちたが、重ならない実行では通った）。
 

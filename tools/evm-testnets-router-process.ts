@@ -5,11 +5,12 @@
  * - `localCounterparties`: env の facilitator の URL と C の Provider の URL のうち、`http://127.0.0.1:<port>` の origin
  * 起動は `tools/evm-testnets-run.ts` → `startHost` の分岐だけが行う。失敗は固定文（鍵・URL の値は出さない）。
  */
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { reportStartupFailure, startRouter, type RouterCapabilities } from "../src/main.js";
-import { ProcessEntryError, routerProcessCapabilitiesOf } from "./rails-entry.js";
+import { ProcessEntryError, ROUTER_PROCESS_MAINNET_REFUSAL, routerProcessCapabilitiesOf, routerProcessMainnetRefusalOf } from "./rails-entry.js";
 import { createRealEvmCapability } from "./real-evm-capability.js";
 import { EVM_CHAINS_ENV, EVM_FACILITATOR_URL_ENV, EVM_TESTNETS, evmProviderUrlEnvOf, evmTestnetChainsOf } from "./remote-mcp-config.js";
 
@@ -51,8 +52,10 @@ export function evmTestnetsCapabilitiesOf(env: Readonly<Record<string, string | 
   try {
     // 公開の子の能力は `SUBETHA_EVM_FACILITATOR_URL` から `localCounterparties` を作る（hosted 設計 §3）。この子は同じ env を自分の規則（facilitator と Provider の
     // origin。下の `localOriginOf`）で読むので、公開の子の読み方は通さない（ローカル版の挙動・失敗の code を変えない）。
-    const { [EVM_FACILITATOR_URL_ENV]: _facilitatorUrl, ...publicEnv } = env;
-    void _facilitatorUrl;
+    // env は写さない（写すと全ての値を読む。隣の鍵、例えば mainnet の facilitator の鍵も）。名指した値だけを、読まれた時に読む見え方を渡す。
+    const publicEnv = new Proxy({} as Readonly<Record<string, string | undefined>>, {
+      get: (_target, name) => (typeof name !== "string" || name === EVM_FACILITATOR_URL_ENV ? undefined : env[name]),
+    });
     base = routerProcessCapabilitiesOf(publicEnv);
   } catch (error) {
     throw error instanceof ProcessEntryError && error.code === "outbound_keys" ? new EvmTestnetsProcessError("outbound_keys") : new EvmTestnetsProcessError("base");
@@ -81,9 +84,16 @@ export function evmTestnetsCapabilitiesOf(env: Readonly<Record<string, string | 
 
 const entry = process.argv[1];
 if (entry !== undefined && path.resolve(entry) === fileURLToPath(import.meta.url)) {
+  // 本番の拒否（タスク P-T9a）: 能力（鍵）を組む前に、設定の種別と送信の network を見る。確かめた文書をそのまま起動に渡す（読み直さない）。
+  const gate = routerProcessMainnetRefusalOf(process.env, (file) => readFileSync(file, "utf8"));
+  if (gate.refused) {
+    process.stderr.write(ROUTER_PROCESS_MAINNET_REFUSAL);
+    process.exit(2);
+  }
+  const checkedConfigDocument = gate.document;
   let capabilities: RouterCapabilities;
   try {
-    capabilities = evmTestnetsCapabilitiesOf(process.env);
+    capabilities = { ...evmTestnetsCapabilitiesOf(process.env), checkedConfigDocument };
   } catch (error) {
     // 固定文だけ（例外の文字列に値は入れていないが、知らない例外は文を選ばない）。
     process.stderr.write(`${error instanceof EvmTestnetsProcessError ? error.message : "router process capabilities could not be created"}\n`);

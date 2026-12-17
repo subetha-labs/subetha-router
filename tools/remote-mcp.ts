@@ -30,6 +30,7 @@ import { DRAIN_TIMEOUT_MS } from "../src/shared/drain.js";
 import { buildServer, sourceOfRequest } from "../src/mcp/server.js";
 import { startListening, type Listening } from "../tests/fixtures/loopback.js";
 import { diagnosticsChildEnvOf } from "./router-diagnostics.js";
+import { facilitatorEnvSelectsMainnet, networkListSelectsMainnet } from "../src/shared/self-facilitator.js";
 import { HOSTED_HANDOVER, hostedHandoverOf, HOSTED_EXACT, HOSTED_EXACT_ETH_PRICE_AT_ENV, HOSTED_EXACT_ETH_PRICE_ENV, baseFacilitatorOf, subethaExactOf, hostedExactOf, INBOUND, OUTBOUND_X402, RAILS_ACTIVATION, routerConfigOf, subethaFacilitatorUrlOf, type RailsActivation, MAINNET_FIRST_ROUTE, mainnetFirstRouteConfigOf, RAILS_NONE, EVM_CHAINS_ENV, EVM_FACILITATOR_URL_ENV, EVM_PROVIDER_PAYTO_ENV, EVM_TESTNET_CHAINS, EVM_TESTNETS, evmOf, evmProviderUrlEnvOf, evmTestnetsConfigOf, HOSTED_EVM_CHAINS, type EvmTestnetChain, type HostedEvmChain, EVM_MATRIX_ACTIVATION } from "./remote-mcp-config.js";
 import { railsChildEnvOf, railsOptionsOf, railsProvidersOf, railsReceiversOf } from "./rails-entry.js";
 
@@ -544,6 +545,39 @@ export function listenMcp(http: Server, bind: string, port: number): Promise<{ a
   });
 }
 
+/** 入口の本番の拒否の固定文（値・env の値は入れない）。 */
+export const LAUNCHER_MAINNET_REFUSAL = "mainnet is refused at this entry (SUBETHA_MAINNET_PUBLIC, SUBETHA_MAINNET_FIRST_ROUTE, a mainnet facilitator env or a mainnet network selector is present)";
+
+/** 値で network を選ぶ env の名前（秘密ではない）。入口が値を読むのはこの名前だけ。 */
+const NETWORK_SELECTOR_NAME = /^(?:SUBETHA_|EVM_FACILITATOR_)(?:.*_)?NETWORKS?$/i;
+
+/**
+ * 入口が mainnet を選んでいるか（タスク P-T9a。設計 §6「組み上がるまで起動しない」。外すのは P-T10・P-T13）。
+ * **値を読む env は、network を選ぶ名前（`SUBETHA_…`・`EVM_FACILITATOR_…` で `_NETWORK`・`_NETWORKS` で終わる。秘密ではない）だけ**。鍵・token・RPC の値は読まない。
+ * 厳しい側で読む: 次のどれか 1 つでも true。
+ * - 10 月の mainnet の branch（選択肢 `mainnetFirstRoute`、env `SUBETHA_MAINNET_FIRST_ROUTE` の名前がある）。Router の側でも testnet の設定との混在で止まる道。
+ * - 次の版の mainnet の branch の env `SUBETHA_MAINNET_PUBLIC` の名前がある（P-T10 が作る。今は無条件に拒む）。
+ * - facilitator の env（`EVM_FACILITATOR_…`・ホストが渡す `SUBETHA_EVM_FACILITATOR_…`）の名前が mainnet を名指す（`facilitatorEnvSelectsMainnet` と同じ名前の規則）。
+ * - network を選ぶ値（`SUBETHA_X402_OUTBOUND_NETWORK`・`EVM_FACILITATOR_NETWORKS`・`SUBETHA_EVM_FACILITATOR_NETWORKS` と、同じ形の名前の全部）の要素の
+ *   どれかが、表で mainnet（大文字小文字・前後の空白・先頭の 0・`eip155:` の無い数字を問わない。`networkListSelectsMainnet`）。
+ * 値で network を選ばない env（`SUBETHA_EVM_CHAINS` は testnet の chain の名前だけ、`SUBETHA_RAILS_ACTIVATION` は rail の札だけ）は、
+ * Router と子の側で表の testnet に限られる（mainnet の値は起動の検査で止まる）。
+ */
+export function launcherSelectsMainnet(options: Pick<HostOptions, "mainnetFirstRoute">, env: Readonly<Record<string, string | undefined>>): boolean {
+  if (options.mainnetFirstRoute !== undefined) return true;
+  const names = Object.keys(env);
+  if (names.includes("SUBETHA_MAINNET_PUBLIC") || names.includes("SUBETHA_MAINNET_FIRST_ROUTE")) return true;
+  // 名前だけの写し（値は空）。
+  const facilitatorNames: Record<string, string> = {};
+  for (const name of names) {
+    if (name.startsWith("SUBETHA_EVM_FACILITATOR_")) facilitatorNames[name.slice("SUBETHA_".length)] = "";
+    else if (name.startsWith("EVM_FACILITATOR_")) facilitatorNames[name] = "";
+  }
+  if (facilitatorEnvSelectsMainnet(facilitatorNames)) return true;
+  // network を選ぶ値だけを読む。
+  return names.some((name) => NETWORK_SELECTOR_NAME.test(name) && networkListSelectsMainnet(env[name]));
+}
+
 /**
  * `overrides`（`childScriptForTest`・`childEnvExtraForTest`）は**試験専用**（wire 試験が、同じ能力の組み立てに fixture への transport の差し替えだけを足した子を起動する。
  * 足す env は計画の env を上書きしない）。
@@ -561,6 +595,11 @@ export async function startHost(
     readonly drainTimeoutMsForTest?: number;
   } = {},
 ): Promise<RunningHost> {
+  // 本番の拒否（タスク P-T9a）: mainnet を選ぶ起動は、鍵・ほかの env の値を読む前、子・一時ディレクトリ・listen・送信の前に止める。
+  if (launcherSelectsMainnet(options, process.env)) {
+    note(LAUNCHER_MAINNET_REFUSAL);
+    process.exit(2);
+  }
   let plan: HostPlan;
   try {
     plan = hostPlanOf(options, process.env);

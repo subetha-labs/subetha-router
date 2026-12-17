@@ -14,9 +14,22 @@
  * 能力が無いまま該当レールの route があると `src/main.ts` が fail closed で止める。
  */
 
+import { readFileSync } from "node:fs";
+
 import { reportStartupFailure, startRouter, type RouterCapabilities } from "../src/main.js";
-import { ProcessEntryError, routerProcessCapabilitiesOf } from "./rails-entry.js";
+import { ProcessEntryError, ROUTER_PROCESS_MAINNET_REFUSAL, routerProcessCapabilitiesOf, routerProcessMainnetRefusalOf } from "./rails-entry.js";
 import { routerDiagnosticsSinkOf } from "./router-diagnostics.js";
+
+/**
+ * 本番の拒否（タスク P-T9a。P-T2b からの持ち越し）: 設定の種別と送信の network を、鍵を読む前（能力を組む前）に見る。mainnet・設定が読めない時は
+ * 固定文で止まる。通れば、確かめた文書を起動に渡す（`checkedConfigDocument`。設定のファイルを読み直さない）。
+ */
+const gate = routerProcessMainnetRefusalOf(process.env, (file) => readFileSync(file, "utf8"));
+if (gate.refused) {
+  process.stderr.write(ROUTER_PROCESS_MAINNET_REFUSAL);
+  process.exit(2);
+}
+const checkedConfigDocument = gate.document;
 
 /**
  * 能力の組み立ては純粋関数 `routerProcessCapabilitiesOf`（`tools/rails-entry.ts`）。ここは env を渡して結果を注入するだけ。
@@ -29,7 +42,7 @@ import { routerDiagnosticsSinkOf } from "./router-diagnostics.js";
  */
 let capabilities: RouterCapabilities;
 try {
-  capabilities = routerProcessCapabilitiesOf(process.env);
+  capabilities = { ...routerProcessCapabilitiesOf(process.env), checkedConfigDocument };
 } catch (error) {
   // 固定文だけ（理由の code で選ぶ。例外の文字列は出さない）。
   const code = error instanceof ProcessEntryError ? error.code : undefined;
