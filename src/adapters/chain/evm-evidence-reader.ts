@@ -979,6 +979,15 @@ export class EvmEvidenceReader implements EvidenceReader {
     // （見届けの 1 回の決着の全ての読み取りを、同じ確定の block に揃える。確定は戻らないので、前に確定だった block は今も確定の範囲）。
     const finalized = pin === undefined ? await this.#header(op, "finalized") : await this.#blockByHash(op, pin.hash, pin.number);
     if (!finalized.ok) return finalized.stop.kind === "not_yet" && finalized.stop.reason === "ancestry_mismatch" ? stopNotYet("reads_disagree") : finalized;
+    if (pin !== undefined) {
+      // 固定した block が今も確定の範囲であること: 今の `finalized` の block 以下で、その祖先（`latest` の祖先であるだけでは、確定していない block を
+      // 固定にできてしまう）。違えば「まだ」。
+      const head = await this.#header(op, "finalized");
+      if (!head.ok) return head.stop.kind === "not_yet" && head.stop.reason === "ancestry_mismatch" ? stopNotYet("reads_disagree") : head;
+      if (finalized.value.number > head.value.number) return stopNotYet("reads_disagree");
+      const under = await this.#verifyAncestry(op, head.value, finalized.value, undefined, undefined);
+      if (!under.ok) return under.stop.kind === "not_yet" && under.stop.reason === "ancestry_mismatch" ? stopNotYet("reads_disagree") : under;
+    }
     const fresh = await this.#latest(op);
     if (!fresh.ok) return fresh;
     // 時刻の順（finalized ≤ latest）は表が確かめる。番号の順はここで。
@@ -1207,14 +1216,15 @@ export class EvmEvidenceReader implements EvidenceReader {
     return kind;
   }
 
-  async readAuthorizationState(request: { readonly binding: AuthorizationBinding; readonly anchor: AnchorKind; readonly deadlineAt: number }): Promise<AuthorizationStateResult> {
+  async readAuthorizationState(request: { readonly binding: AuthorizationBinding; readonly anchor: AnchorKind; readonly deadlineAt: number; readonly pin?: BlockRef }): Promise<AuthorizationStateResult> {
     const binding = this.#snapshotBinding(request.binding);
     const kind = this.#snapshotAnchorKind(request.anchor);
+    const pin = this.#snapshotPin(request.pin, kind);
     const deadlineAt = request.deadlineAt;
     return this.#run<AuthorizationStateResult>(
       deadlineAt,
       async (op) => {
-        const anchored = await this.#anchored(op, kind);
+        const anchored = await this.#anchored(op, kind, pin);
         if (!anchored.ok) return anchored.stop;
         const implementation = await this.#implementationAt(op, anchored.value.anchor);
         if (!implementation.ok) return implementation.stop;

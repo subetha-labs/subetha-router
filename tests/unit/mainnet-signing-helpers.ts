@@ -14,6 +14,7 @@ import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { signX402PaymentOnly, type X402SignOnlyResult } from "../../src/adapters/outbound/x402-dynamic.js";
 import { mainnetJournalIdentityOf, resolvedMainnetManagedStorageOf, type MainnetRuntimeConfig } from "../../src/config-mainnet.js";
 import { markedSigningBoundaryOf } from "../../src/core/handover.js";
+import { fingerprintOf } from "../../src/core/intent.js";
 import type { Journal, JournalRecord, MainnetJournal } from "../../src/core/journal.js";
 import { authKeyOf, issuanceReservationKeyOf } from "../../src/core/mainnet-records.js";
 import { IntentStore, handoverBindingOf, handoverCreatedPatch, openCheckedMainnetJournal, type HandoverCreatedInput } from "../../src/core/store.js";
@@ -66,7 +67,8 @@ export function markedCreated(n: number, signer: unknown = SIGNER, upstream: Rec
       offer: { scheme: "exact", network: NET, asset: MAINNET_USDC, amount: "103000", payTo: TEST_HANDOVER_RECIPIENT, maxTimeoutSeconds: 60, extra: { entry: "usdc", challengeNonce: `0xq-${n}`, expiresAt: 1_800_000_110, routeBinding: handoverBindingOf("usdc-base", URL_A, orderDigest, GEN) } } as HandoverCreatedInput["source"]["offer"],
     },
     destination: { quoted: "100000", asset: MAINNET_USDC, network: NET },
-    quoteFingerprint: `sha256:${"0".repeat(64)}`,
+    // 選んだ上流の offer の指紋（印のある journal の再生は計算し直して照らす: 設計 §7.2、P-T5d）。
+    quoteFingerprint: fingerprintOf(upstream),
     approvalDeadlineMs: 1_800_000_050_000,
     handover: { orderDigest, pay: "usdc", profileId: "usdc-base", url: URL_A, gen: GEN, upstreamOffer: upstream as unknown as DestinationOffer, pricing: { upstreamAmount: "100000", converted: "100000", fee: "3000", total: "103000" }, acceptBy: 1_800_000_050_000, issueBy: 1_800_000_080_000, termsFingerprint: `sha256:${"7".repeat(64)}` },
   };

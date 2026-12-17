@@ -1021,8 +1021,18 @@ describe("§2.2 finalized の anchor と遠い祖先（見届け・返金の読�
     expect(result.anchor).toMatchObject({ kind: "finalized", number: pinned.number, hash: pinned.hash });
     const search = await setup.reader.searchAuthorizationEvents({ binding: BINDING, deadlineAt: far(), pin });
     expect(search).toMatchObject({ complete: true, toBlock: pinned.number, anchor: { kind: "finalized", number: pinned.number, hash: pinned.hash } });
+    // 状態の読み取りも固定できる（返金の送信の側が、受信の側の anchor で読む）。
+    expect(await setup.reader.readAuthorizationState({ binding: BINDING, anchor: "finalized", deadlineAt: far(), pin })).toMatchObject({ kind: "observed", anchor: { kind: "finalized", number: pinned.number, hash: pinned.hash } });
     // 同じ高さの別の hash（正規の列に無い block）を固定にした: 読めない・祖先でない → 「まだ」。探索は不完全。
     const forged = { number: pinned.number, hash: hashOf("not canonical") };
+    expect((await setup.reader.readAuthorizationState({ binding: BINDING, anchor: "finalized", deadlineAt: far(), pin: forged })).kind).toBe("not_yet");
+    await expect(setup.reader.readAuthorizationState({ binding: BINDING, anchor: "latest", deadlineAt: far(), pin })).rejects.toThrow(RangeError);
+    // 正規の列にあるが、まだ確定していない block（今の finalized より上）を固定にした: latest の祖先でも「まだ」。
+    const unfinalized = setup.chain.at(setup.chain.head().number - 5n)!;
+    const early = { number: unfinalized.number, hash: unfinalized.hash };
+    expect((await setup.reader.readAuthorizationState({ binding: BINDING, anchor: "finalized", deadlineAt: far(), pin: early })).kind).toBe("not_yet");
+    expect((await setup.reader.observeTransaction({ transaction: setup.tx.hash, binding: BINDING, anchor: "finalized", deadlineAt: far(), pin: early })).kind).toBe("not_yet");
+    expect((await setup.reader.searchAuthorizationEvents({ binding: BINDING, deadlineAt: far(), pin: early })).complete).toBe(false);
     expect((await setup.reader.observeTransaction({ transaction: setup.tx.hash, binding: BINDING, anchor: "finalized", deadlineAt: far(), pin: forged })).kind).toBe("not_yet");
     expect((await setup.reader.searchAuthorizationEvents({ binding: BINDING, deadlineAt: far(), pin: forged })).complete).toBe(false);
     // 固定は finalized の anchor でだけ受ける。

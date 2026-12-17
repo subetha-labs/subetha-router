@@ -38,8 +38,47 @@ export interface RefundRecipient {
   readonly payTo: string;
 }
 
+/**
+ * 印のある journal の兄弟の 1 件の、見届けと回復の状態（行だけから。store が組み立てる。タスク P-T5d、設計 §2.6）。
+ * 返してよいのは、決着が `finalized`・`paid_finalized` で、外れておらず、確かめ直しが済んでいて、発行していない注文だけ。
+ */
+export interface MarkedSiblingState {
+  readonly reconciled: string | undefined;
+  readonly displaced: boolean;
+  /** 回復の柵のもとで、確かめ直しが済んでいない。 */
+  readonly recoveryOpen: boolean;
+  /** 発行の記録（`handover_issued`）がある、または今の状態が発行済み。 */
+  readonly issued: boolean;
+  /**
+   * 署名の前の記録（`handover_authorization`）。行が無ければ `undefined`。行があるのに文（署名者と nonce）が読めなければ `"unreadable"`。
+   * 行がある注文は、発行の記録の有無に依らず、Router がその文の署名を確定の anchor で放した時だけ返せる（鍵の呼び出しの前には必ずこの行がある）。
+   */
+  readonly signed: { readonly from: string; readonly nonce: string; readonly signingDigest: string } | "unreadable" | undefined;
+}
+
+/**
+ * 印のある journal の返金の判定の入力（タスク P-T5d、設計 §2.6）。これがあれば、運用者の根拠の例外（`evidence.legacy`・`evidence.payer`・
+ * `evidence.unused`・`evidence.outbound`）は**どれも使わない**: 版の印・宛先・上流用の署名の確かめは、行と Router が読んだ chain だけで決める。
+ */
+export interface MarkedRefundFacts {
+  /** 兄弟ごとの見届けと回復の状態（`paymentId` → 状態）。無い兄弟は解けていない。 */
+  readonly siblings: ReadonlyMap<string, MarkedSiblingState>;
+  /** Router が確定の anchor で「使われず、今後も使えない」と確かめた上流用の署名か（`outboundClearKeyOf` で問う。組は読み取りの中にあり変えられない）。 */
+  readonly outboundCleared: (key: string) => boolean;
+}
+
+/**
+ * 上流用の署名の確かめの鍵（注文・署名者・nonce・署名した文の digest。アドレスと nonce と digest は小文字）。chain を読む側と判定が同じ関数を使う。
+ * digest を含むので、記録した文（`handover_authorization` の行の `signingDigest`）と違う文（期限だけ変えたものなど）で読んだ確かめは、判定の鍵に当たらない。
+ */
+export function outboundClearKeyOf(paymentId: string, from: string, nonce: string, signingDigest: string): string {
+  return `${paymentId}|${from.toLowerCase()}|${nonce.toLowerCase()}|${signingDigest.toLowerCase()}`;
+}
+
 export interface RefundContext {
   readonly policy: "none" | "manual";
+  /** 印のある journal だけ（P-T5d）。無ければ今までどおりの判定（testnet）。 */
+  readonly marked?: MarkedRefundFacts;
   /** その `inboundKey` を参照する全ての購入。 */
   readonly siblings: readonly RefundSibling[];
   /** その `inboundKey` に、`refund_sent` か、取り消されていない `refund_planned` がある。 */
@@ -97,6 +136,83 @@ export interface RefundPlan {
   readonly evidence: RefundEvidence;
 }
 
+/**
+ * 印のある journal の返金の予定に残す、Router が chain で読んだ対象（設計 §2.6: 取引の hash は `inboundKey`、選んだ対象 = `authKey` とその直後の
+ * `Transfer` の log の位置、取引の全ての `AuthorizationUsed` の `authKey` の集合、読んだ確定の anchor）。保留は、この集合の単位で効く。
+ */
+export interface RefundObserved {
+  readonly authKey: string;
+  /** 対象の `Transfer` の log の位置（10 進）。 */
+  readonly logIndex: string;
+  /** 取引の全ての `authKey`（重複なし・昇順。`authKey` を含む）。 */
+  readonly authKeys: readonly string[];
+  readonly anchor: { readonly number: string; readonly hash: string };
+}
+
+/** 1 つの取引の `authKey` の集合の上限（読み手の 1 つの receipt の log から作る。上限を越えた行は読めない）。 */
+export const REFUND_MAX_AUTH_KEYS = 64;
+const AUTH_KEY = /^eip3009\|eip155:[1-9][0-9]{0,15}\|0x[0-9a-f]{40}\|0x[0-9a-f]{40}\|0x[0-9a-f]{64}$/;
+const HASH32 = /^0x[0-9a-f]{64}$/;
+
+/** `observed` の欄を読む。形の違う値は `undefined`（黙って捨てない）。 */
+export function refundObservedOf(raw: unknown): RefundObserved | undefined {
+  const record = recordOf(raw);
+  if (record === undefined || Object.keys(record).some((key) => key !== "authKey" && key !== "logIndex" && key !== "authKeys" && key !== "anchor")) return undefined;
+  const { authKey, logIndex, authKeys } = record;
+  const anchor = recordOf(record["anchor"]);
+  if (typeof authKey !== "string" || !AUTH_KEY.test(authKey) || typeof logIndex !== "string" || !DECIMAL.test(logIndex)) return undefined;
+  if (anchor === undefined || Object.keys(anchor).length !== 2 || typeof anchor["number"] !== "string" || !DECIMAL.test(anchor["number"]) || typeof anchor["hash"] !== "string" || !HASH32.test(anchor["hash"])) return undefined;
+  // 空の集合は、対象（`authKey`）を含まないので下で断る。
+  if (!Array.isArray(authKeys) || authKeys.length > REFUND_MAX_AUTH_KEYS) return undefined;
+  if (!authKeys.every((key, index) => typeof key === "string" && AUTH_KEY.test(key) && (index === 0 || (authKeys[index - 1] as string) < key))) return undefined;
+  if (!authKeys.includes(authKey)) return undefined;
+  return Object.freeze({ authKey, logIndex, authKeys: Object.freeze([...(authKeys as string[])]), anchor: Object.freeze({ number: anchor["number"], hash: anchor["hash"] }) });
+}
+
+/** Router が読んだ取引の `AuthorizationUsed` の 1 つと、その直後の `Transfer`（chain を読む側が作る）。 */
+export interface RefundChainUse {
+  readonly authKey: string;
+  readonly from: string;
+  readonly nonce: string;
+  readonly to: string;
+  /** 10 進。 */
+  readonly value: string;
+  readonly transferLogIndex: number;
+}
+
+/** 持ち主の注文の束縛（`authKey` の持ち主の索引で引いたもの）。 */
+export interface RefundUseOwner {
+  readonly paymentId: string;
+  readonly bound: { readonly from: string; readonly to: string; readonly value: string };
+}
+
+/**
+ * 返す対象を、Router が読んだ取引の使用から 1 つに決める（設計 §2.6）。持ち主の注文のある使用は、その束縛の受取先・送り主・額と同じ時だけ対象の候補
+ * （違えば食い違い）。持ち主の無い使用は、受取先が Router の受取先（設定・受取先の履歴・注文の受取先）の時だけ候補。候補がちょうど 1 つの時だけ決まる
+ * （0 は「この Router への支払いが無い」、2 つ以上は「1 つの取引に複数の支払い」: どれも返さない）。
+ */
+export function refundTargetOf(
+  network: string,
+  asset: string,
+  uses: readonly RefundChainUse[],
+  ownerOf: (authKey: string) => RefundUseOwner | undefined,
+  known: readonly RefundRecipient[],
+): { readonly ok: true; readonly use: RefundChainUse; readonly owner?: RefundUseOwner } | { readonly ok: false; readonly code: "inbound_unconfirmed" | "inbound_conflict" } {
+  const candidates: { readonly use: RefundChainUse; readonly owner?: RefundUseOwner }[] = [];
+  for (const use of uses) {
+    const owner = ownerOf(use.authKey);
+    if (owner !== undefined) {
+      if (owner.bound.to !== use.to || owner.bound.from !== use.from || owner.bound.value !== use.value) return { ok: false, code: "inbound_conflict" };
+      candidates.push({ use, owner });
+    } else if (known.some((recipient) => sameRecipient(recipient, { network, asset, payTo: use.to }))) {
+      candidates.push({ use });
+    }
+  }
+  if (candidates.length === 0) return { ok: false, code: "inbound_unconfirmed" };
+  if (candidates.length > 1) return { ok: false, code: "inbound_conflict" };
+  return { ok: true, ...candidates[0]! };
+}
+
 export type RefundRefusal =
   | "malformed"
   | "evidence_malformed"
@@ -118,7 +234,35 @@ export type RefundRefusal =
   | "sibling_unreadable"
   | "claim_not_recorded"
   | "claim_unknown_recipient"
-  | "claim_ambiguous_settlement";
+  | "claim_ambiguous_settlement"
+  // 印のある journal だけ（P-T5d）:
+  /** Router が chain を読んだ結果が無い・使い済み・この要求のものでない。 */
+  | "chain_unverified"
+  /** 署名の許しの時に読んだ chain・兄弟が、予定と違う。 */
+  | "chain_stale"
+  /** 受信の取引を確定の anchor で読めない（「まだ」。無いとは言わない）。 */
+  | "inbound_unreadable"
+  /** 受信の取引の log が食い違う（形の崩れ・取り消し・同じ authorization の 2 つの使用・対象が 2 つ以上・束縛と違う送金）。 */
+  | "inbound_conflict"
+  /** 要求の購入が、chain で決まった対象の持ち主と違う。 */
+  | "identity_mismatch"
+  /** 兄弟の見届けか確かめ直しが解けていない（決着が `finalized`・`paid_finalized` でない、外れている、回復の柵のもと）。 */
+  | "sibling_unresolved"
+  /** 兄弟が発行した。 */
+  | "issued"
+  /** 上流用の署名が使われた（確定の anchor で）。 */
+  | "outbound_used"
+  /** 上流用の署名が使われないと確かめられない（期限の前・読めない・見つからない・食い違う）。 */
+  | "outbound_unresolved"
+  /** 配備が止まっている（前提の崩れ）。 */
+  | "halted"
+  /** 再起動の後の確かめ直し（回復の柵）が済んでいない。 */
+  | "recovery_pending"
+  /** 共有の同一性（取引の hash・別名・`authKey`）でつながる注文の組が上限（`MARKED_REFUND_COMPONENT_MAX_ORDERS`）を超える。 */
+  | "sibling_set_too_large";
+
+/** 返金の判定で、同一性でつながる注文の組として辿る数の上限（超えたら返さない）。 */
+export const MARKED_REFUND_COMPONENT_MAX_ORDERS = 64;
 
 export type RefundDecision = { readonly ok: true; readonly plan: RefundPlan } | { readonly ok: false; readonly code: RefundRefusal };
 
@@ -241,8 +385,18 @@ export function refundEvidenceOf(raw: unknown): RefundEvidence | undefined {
   return { inbound, ...(payer === undefined ? {} : { payer }), ...(legacy === undefined ? {} : { legacy }), ...(unused === undefined ? {} : { unused }), ...(outbound === undefined ? {} : { outbound }) };
 }
 
-/** その nonce に、署名が残っていないことの確認があるか。期限の後の未使用は、確認のブロックの時刻が `validBefore` 以降であることも要る。 */
-function authorizationConfirmed(evidence: RefundEvidence, fact: AuthorizationFact): boolean {
+/**
+ * その nonce に、署名が残っていないことの確認があるか。期限の後の未使用は、確認のブロックの時刻が `validBefore` 以降であることも要る。
+ * 印のある journal（`marked`）では、運用者の申告（`evidence.unused`）を見ず、Router が確定の anchor で確かめたもの（`outboundClear`）だけ（設計 §2.6）。
+ */
+function authorizationConfirmed(evidence: RefundEvidence, fact: AuthorizationFact, sibling: RefundSibling, marked: MarkedRefundFacts | undefined): boolean {
+  if (marked !== undefined) {
+    // 印のある journal: 確かめは記録した文（その注文の `handover_authorization` の行。注文に 1 つ）の digest に結び付く。その行の署名者と nonce で
+    // ない記録（digest を持たない）は、確かめられない。
+    const signed = marked.siblings.get(sibling.paymentId)?.signed;
+    if (typeof signed !== "object" || signed.from.toLowerCase() !== fact.from.toLowerCase() || signed.nonce.toLowerCase() !== fact.nonce.toLowerCase()) return false;
+    return marked.outboundCleared(outboundClearKeyOf(sibling.paymentId, fact.from, fact.nonce, signed.signingDigest));
+  }
   const { nonce, validBefore } = fact;
   return (evidence.unused ?? []).some((entry) => {
     // 同じ nonce でも、チェーン・token・署名者が違えば別の署名。4 つとも合う確認だけを数える。
@@ -254,14 +408,15 @@ function authorizationConfirmed(evidence: RefundEvidence, fact: AuthorizationFac
 }
 
 /** 兄弟 1 件について、上流用の署名が残っていないと言えるか（§6.2 の 9）。 */
-function siblingOutboundClear(sibling: RefundSibling, evidence: RefundEvidence): RefundRefusal | undefined {
+function siblingOutboundClear(sibling: RefundSibling, evidence: RefundEvidence, marked: MarkedRefundFacts | undefined): RefundRefusal | undefined {
   // 上流が MPP の署名を返す形で、発行の予約まで進んだ: 根拠の欄（`unused`・`outbound`・`legacy`）を見る前に断る。
   // 根拠で外せる道を作らない（要件 FR-M15。運用者の判断だけで R にする道も無い）。
   if (sibling.mppHandoverReserved === true) return "mpp_handover_reserved";
-  const confirmedOutbound = (evidence.outbound ?? []).some((entry) => entry.paymentId === sibling.paymentId);
+  // 印のある journal: 運用者の「送っていない」という根拠（`evidence.outbound`）は数えない。
+  const confirmedOutbound = marked === undefined && (evidence.outbound ?? []).some((entry) => entry.paymentId === sibling.paymentId);
   const authorizations = sibling.facts.authorizations;
   // 署名の行が 1 つでもあれば、種類に依らず、その全ての nonce に確認が要る。
-  if (authorizations.some((fact) => !authorizationConfirmed(evidence, fact))) return "authorization_unconfirmed";
+  if (authorizations.some((fact) => !authorizationConfirmed(evidence, fact, sibling, marked))) return "authorization_unconfirmed";
   switch (sibling.kind) {
     case "static":
     case "dynamic":
@@ -280,6 +435,21 @@ function siblingOutboundClear(sibling: RefundSibling, evidence: RefundEvidence):
     default:
       return "sibling_unreadable";
   }
+}
+
+/** 印のある journal の兄弟の 1 件が、返してよい状態か（無い状態は解けていない）。 */
+function markedSiblingRefusal(paymentId: string, state: MarkedSiblingState | undefined, marked: MarkedRefundFacts): RefundRefusal | undefined {
+  if (state === undefined) return "sibling_unresolved";
+  // 発行した注文は、署名を送信の側で放せても（期限の後も未使用・送金の無い取り消し）返さない（今は §2.6 より厳しい側）。発行したが使われていない
+  // credential を返すかはオーナーの判断待ち。判断が出るまで、この拒否を変えない。
+  if (state.issued) return "issued";
+  if (state.displaced) return "sibling_unresolved";
+  if (state.recoveryOpen) return "sibling_unresolved";
+  if (state.reconciled !== "finalized" && state.reconciled !== "paid_finalized") return "sibling_unresolved";
+  // 署名の前の記録の行がある: 発行の記録が無くても（鍵の呼び出しの前後で落ちた）、その文の署名を Router が放した時だけ。
+  if (state.signed === "unreadable") return "authorization_unconfirmed";
+  if (state.signed !== undefined && !marked.outboundCleared(outboundClearKeyOf(paymentId, state.signed.from, state.signed.nonce, state.signed.signingDigest))) return "authorization_unconfirmed";
+  return undefined;
 }
 
 export function decideRefund(request: RefundPlanRequest, context: RefundContext): RefundDecision {
@@ -340,10 +510,10 @@ export function decideRefund(request: RefundPlanRequest, context: RefundContext)
     if (evidence.inbound.from !== undefined && !sameAddress(network, evidence.inbound.from, to)) return refuse("payer_mismatch");
     // --- 4. 全額 ---
     if (amount !== target.source.amount) return refuse("amount_mismatch");
-    // --- 5. 宛先: 記録した返金先が 1 つに決まり、それと同じ。決まらなければ運用者の根拠 ---
-    if (!refundDestinationSupported(network, to, siblings.map((sibling) => sibling.source.payer), evidence.payer)) return refuse("payer_mismatch");
-    // --- 6. 版 ---
-    if (siblings.some((sibling) => !sibling.facts.rv) && evidence.legacy === undefined) return refuse("legacy_unconfirmed");
+    // --- 5. 宛先: 記録した返金先が 1 つに決まり、それと同じ。決まらなければ運用者の根拠（印のある journal では根拠で代えない: P-T5c・P-T5d） ---
+    if (!refundSigningDestinationSupported(context.marked !== undefined, network, to, siblings.map((sibling) => sibling.source.payer), evidence.payer)) return refuse("payer_mismatch");
+    // --- 6. 版（印のある journal では、版 3 でない兄弟は根拠 `legacy` でも通さない: 旧い例外の道に入らない。設計 §2.6） ---
+    if (siblings.some((sibling) => !sibling.facts.rv) && (context.marked !== undefined || evidence.legacy === undefined)) return refuse("legacy_unconfirmed");
     recipient = { network, asset, payTo: target.source.payTo };
     paymentId = target.paymentId;
   }
@@ -354,9 +524,16 @@ export function decideRefund(request: RefundPlanRequest, context: RefundContext)
   if (context.activePurchases !== 0) return refuse("purchases_active");
   // --- 8. 提供が無い ---
   if (siblings.some((sibling) => sibling.status === "delivered" || sibling.status === "delivered_private" || sibling.destinationOutcome === "paid")) return refuse("delivered");
+  // --- 8b. 印のある journal: 兄弟の見届けと確かめ直しが解けている（設計 §2.6） ---
+  if (context.marked !== undefined) {
+    for (const sibling of siblings) {
+      const blocked = markedSiblingRefusal(sibling.paymentId, context.marked.siblings.get(sibling.paymentId), context.marked);
+      if (blocked !== undefined) return refuse(blocked);
+    }
+  }
   // --- 9. 上流用の署名が残っていない（兄弟のそれぞれ） ---
   for (const sibling of siblings) {
-    const blocked = siblingOutboundClear(sibling, evidence);
+    const blocked = siblingOutboundClear(sibling, evidence, context.marked);
     if (blocked !== undefined) return refuse(blocked);
   }
 
@@ -470,6 +647,8 @@ export function refundSigningDestinationSupported(marked: boolean, network: stri
 export interface RefundRecord extends Omit<RefundPlan, "evidence"> {
   readonly refundId: string;
   readonly evidence: RefundEvidence;
+  /** 印のある journal の予定だけ（P-T5d）: Router が chain で読んだ対象と `authKey` の集合。 */
+  readonly observed?: RefundObserved;
   readonly state: RefundState;
   readonly plannedAt: string;
   readonly txRef?: string;
@@ -483,7 +662,7 @@ export function isRefundId(value: unknown): value is string {
 }
 
 /** `refund_planned` の行の欄を読む。形の違う欄が 1 つでもあれば `undefined`。 */
-export function refundPlannedRowOf(patch: unknown): (Omit<RefundPlan, "paymentId"> & { readonly refundId: string }) | undefined {
+export function refundPlannedRowOf(patch: unknown): (Omit<RefundPlan, "paymentId"> & { readonly refundId: string; readonly observed?: RefundObserved }) | undefined {
   const record = recordOf(patch);
   if (record === undefined) return undefined;
   const { refundId, inboundKey, to, amount, asset, network, reason } = record;
@@ -493,7 +672,10 @@ export function refundPlannedRowOf(patch: unknown): (Omit<RefundPlan, "paymentId
   if (typeof asset !== "string" || asset === "" || asset.length > 64 || typeof reason !== "string" || !TOKEN.test(reason)) return undefined;
   const evidence = refundEvidenceOf(record["evidence"]);
   if (evidence === undefined || Buffer.byteLength(stableJson(evidence), "utf8") > REFUND_EVIDENCE_MAX_BYTES) return undefined;
-  return { refundId, inboundKey, to, amount, asset, network, reason, evidence };
+  // 印のある journal の対象の欄（あれば形を確かめる。要るかどうかは store が journal の種類で決める）。
+  const observed = record["observed"] === undefined ? undefined : refundObservedOf(record["observed"]);
+  if (record["observed"] !== undefined && observed === undefined) return undefined;
+  return { refundId, inboundKey, to, amount, asset, network, reason, evidence, ...(observed === undefined ? {} : { observed }) };
 }
 
 export function refundCancelEvidenceOf(raw: unknown): RefundCancelEvidence | undefined {

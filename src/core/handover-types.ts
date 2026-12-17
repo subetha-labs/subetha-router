@@ -23,7 +23,8 @@ import type { HandoverVault } from "./handover-vault.js";
 import type { HandoverProjection, PublicStatus } from "./intent.js";
 import type { SourceDisclosure } from "./mainnet-records.js";
 import type { QuoteLedger } from "./quote-ledger.js";
-import type { IntentStore } from "./store.js";
+import type { IntentStore, RefundEnv, RefundStepResult } from "./store.js";
+import type { RefundPlanRequest } from "./refund-eligibility.js";
 
 /**
  * 印のある journal の注文の、署名の境目（`docs/mainnet-public-i1-design.md` §2.4・§2.5・§3 の「鍵を呼ぶ」、タスク P-T4c）。発行の手順は、この 4 つを
@@ -333,6 +334,12 @@ export interface HandoverCore {
   reconcile(): Promise<void>;
   /** 印のある journal の配備だけ: 運用者の示した取引での見届け（`HandoverInclusionWitness.resolveWithTransaction`）。運用者の口が使う。 */
   resolveWithTransaction?(paymentId: string, txRef: string): Promise<HandoverOperatorResolution>;
+  /**
+   * 印のある journal の配備だけ（タスク P-T5d、設計 §2.6）: 返金の予定と署名の許し。Router が chain（受信の側と送信の側）を確定の anchor で読み、
+   * その結果を store の 1 つの判定に渡す。運用者の口が使う（証拠の道の無い core は持たない）。
+   */
+  planRefund?(request: RefundPlanRequest, env: RefundEnv): ReturnType<IntentStore["planRefund"]>;
+  markRefundSigned?(refundId: string, env: RefundEnv): Promise<RefundStepResult>;
   close(): Promise<void>;
 }
 

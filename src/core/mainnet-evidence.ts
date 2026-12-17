@@ -77,6 +77,8 @@ import {
   type EscalationReasonCode,
   type MarkedInclusion,
 } from "./mainnet-records.js";
+import { MARKED_REFUND_COMPONENT_MAX_ORDERS, outboundClearKeyOf, REFUND_MAX_AUTH_KEYS, type RefundChainUse } from "./refund-eligibility.js";
+import { eip3009SigningDigestOf, type Eip3009Statement } from "../shared/eip3009.js";
 
 const HASH32 = /^0x[0-9a-f]{64}$/;
 const ADDRESS = /^0x[0-9a-f]{40}$/;
@@ -638,6 +640,11 @@ export interface ExpiryReconciliation {
   readonly outcome: "unused_after_expiry" | "canceled";
   /** 決めた確定の anchor（`unused_after_expiry` は状態を読んだ anchor、`canceled` は取り消しの取引を観測した anchor）。 */
   readonly finalizedAnchor: { readonly number: bigint; readonly hash: string };
+  /**
+   * `canceled` の時: 取り消しの取引の receipt に、proxy の `Transfer` の log が 1 つも無い（返金の送信の側の確かめが使う。設計 §2.6「確定した取り消しの
+   * log があり、送金の log が無い」）。`unused_after_expiry` では常に真（取引が無い）。見届けの行の中身には入らない。
+   */
+  readonly transferFree: boolean;
 }
 
 const EXPIRY_RECONCILED = new WeakSet<ExpiryReconciliation>();
@@ -678,6 +685,7 @@ export type WitnessOutcome =
  *    使用 1 つ → `finalized` / 取り消しだけ（成功した receipt・確定の anchor・一致する取り消しが 1 つ・use が無い・状態が「使われた」）1 つ →
  *    `canceled` / 何も無い → 格上げ `search_not_found`。
  * 1 回の読み手の操作の列。全て同じ `deadlineAt` で縛る。結果の証拠は、その直後の 1 回の行の書き込みのためだけ（保存・持ち越ししない）。
+ * 外からは固定（`pin`）を受けない: `F` は常に読み手の今の確定の block。
  */
 export async function witnessReconciliation(
   reader: EvidenceReader,
@@ -685,6 +693,21 @@ export async function witnessReconciliation(
   order: OrderRef,
   request: { readonly knownTransactions: readonly string[]; readonly deadlineAt: number },
 ): Promise<WitnessOutcome> {
+  return witnessReconciliationAt(reader, expectation, order, { knownTransactions: request.knownTransactions, deadlineAt: request.deadlineAt }, undefined);
+}
+
+/**
+ * `witnessReconciliation` の本体。`pin` は、この module が `finalized` の読み取りから作った印（`FinalizedAnchor`）だけ（返金の送信の側が、受信の側の
+ * 読み取りの印を渡す）。印でない値（呼ぶ側の block の参照）は投げる。読み手も、固定した block が今の確定の block 以下で、その祖先であることを確かめる。
+ */
+async function witnessReconciliationAt(
+  reader: EvidenceReader,
+  expectation: SettlementExpectation,
+  order: OrderRef,
+  request: { readonly knownTransactions: readonly string[]; readonly deadlineAt: number },
+  pinned: FinalizedAnchor | undefined,
+): Promise<WitnessOutcome> {
+  if (pinned !== undefined && !FINALIZED_ANCHORS.has(pinned)) throw new RangeError("pin must be a finalized anchor read by this module");
   assertExpectation(expectation);
   assertSameOrder(expectation, order);
   const validBefore = decimalOf(order.bound.validBefore);
@@ -697,14 +720,14 @@ export async function witnessReconciliation(
   const halt = (transaction: string, reported: ImplementationBreak): WitnessOutcome => Object.freeze({ kind: "halt", halt: Object.freeze({ transaction, reported }) });
   if (known.length > MAX_WITNESS_TRANSACTIONS) return pending("too_many_transactions");
 
-  const state = await reader.readAuthorizationState({ binding: bindingOf(expectation), anchor: "finalized", deadlineAt });
+  const state = await reader.readAuthorizationState({ binding: bindingOf(expectation), anchor: "finalized", deadlineAt, ...(pinned === undefined ? {} : { pin: Object.freeze({ number: pinned.number, hash: pinned.hash }) }) });
   if (state.kind === "assumption_broken") return halt(known[0] ?? "", state.break);
   if (state.kind === "not_yet") return pending(state.reason);
   // 状態は確定の anchor で読んだものだけ（`latest` などの anchor の答えは、決着の根拠にしない）。
   if (state.anchor?.kind !== "finalized" || typeof state.anchor.number !== "bigint" || typeof state.anchor.timestamp !== "bigint" || typeof state.anchor.hash !== "string" || !HASH32.test(state.anchor.hash) || typeof state.used !== "boolean") return pending("state_malformed");
   if (state.anchor.timestamp < validBefore) return Object.freeze({ kind: "not_due" });
-  const expired = (outcome: ExpiryReconciliation["outcome"], anchor: { readonly number: bigint; readonly hash: string }): WitnessOutcome => {
-    const evidence: ExpiryReconciliation = Object.freeze({ kind: "expiry_reconciliation", expectation, outcome, finalizedAnchor: Object.freeze({ number: anchor.number, hash: anchor.hash }) });
+  const expired = (outcome: ExpiryReconciliation["outcome"], anchor: { readonly number: bigint; readonly hash: string }, transferFree = true): WitnessOutcome => {
+    const evidence: ExpiryReconciliation = Object.freeze({ kind: "expiry_reconciliation", expectation, outcome, finalizedAnchor: Object.freeze({ number: anchor.number, hash: anchor.hash }), transferFree });
     EXPIRY_RECONCILED.add(evidence);
     return Object.freeze({ kind: "expired", evidence });
   };
@@ -715,7 +738,7 @@ export async function witnessReconciliation(
   const atPin = (anchor: { readonly kind?: unknown; readonly number?: unknown; readonly hash?: unknown } | undefined): boolean => anchor !== undefined && anchor.kind === "finalized" && anchor.number === pin.number && anchor.hash === pin.hash;
 
   /** 1 つの取引を `F` で観測した分類（取り消しだけの取引は別の符号）。 */
-  type Seen = EvidenceClassification | { readonly class: "cancel_only"; readonly transaction: string; readonly anchor: { readonly number: bigint; readonly hash: string } };
+  type Seen = EvidenceClassification | { readonly class: "cancel_only"; readonly transaction: string; readonly anchor: { readonly number: bigint; readonly hash: string }; readonly transferFree: boolean };
   const observeFinalized = async (transaction: string): Promise<Seen> => {
     let result = await reader.observeTransaction({ transaction, binding: bindingOf(expectation), anchor: "finalized", deadlineAt, pin });
     // 古い取り込み: 読み手が返した祖先の確かめの途中の点から、同じ操作の中で続ける（`MAX_WITNESS_RESUMES` 回まで。点は保存しない）。
@@ -735,12 +758,15 @@ export async function witnessReconciliation(
       result.kind === "observed" &&
       result.status === "success" &&
       result.anchor.kind === "finalized" &&
+      // 取り込みが確定の anchor の下にあること（受信の側の読み取りと同じ決まり。上なら確定していない）。
+      typeof result.inclusion.number === "bigint" &&
+      result.inclusion.number <= result.anchor.number &&
       result.authorizationUsed === true &&
       result.matched !== undefined &&
       result.matched.uses.length === 0 &&
       result.matched.cancels.length === 1
     ) {
-      return Object.freeze({ class: "cancel_only", transaction, anchor: Object.freeze({ number: result.anchor.number, hash: result.anchor.hash }) });
+      return Object.freeze({ class: "cancel_only", transaction, anchor: Object.freeze({ number: result.anchor.number, hash: result.anchor.hash }), transferFree: result.logs.wellFormed && result.logs.transfers.length === 0 });
     }
     return classification;
   };
@@ -799,7 +825,7 @@ export async function witnessReconciliation(
   // 使用と取り消しの一意さ（全体で）: 2 つ以上は食い違い（閉じない・返金の事実を作らない・確定にしない）。
   if (consumers > 1) return Object.freeze({ kind: "escalate", reason: "evidence_conflict" });
   if (uses.length === 1) return finalizedOf(uses[0]!);
-  if (cancels.length === 1) return expired("canceled", cancels[0]!.anchor);
+  if (cancels.length === 1) return expired("canceled", cancels[0]!.anchor, cancels[0]!.transferFree);
   return Object.freeze({ kind: "escalate", reason: "search_not_found" });
 }
 
@@ -873,6 +899,284 @@ export function unknownPayloadOf(reason: EvidenceUnknownReason): Record<string, 
 export function escalationPayloadOf(reason: EscalationReasonCode): Record<string, unknown> {
   if (!(ESCALATION_REASON_CODES as readonly string[]).includes(reason)) throw new RangeError("unknown escalation reason");
   return { reason };
+}
+
+// ───────────────────────── 返金の側の読み取り（設計 §2.6、タスク P-T5d）
+
+/**
+ * 返金の受信の側: Router が確定の anchor で読んだ取引の、全ての `AuthorizationUsed` と、それぞれの直後の `Transfer`（`readRefundInbound` だけが作る）。
+ * 要求の中の同一性は使わない。対象を 1 つに決めるのは store（持ち主の索引と受取先の履歴は store が持つ: `refundTargetOf`）。
+ */
+export interface RefundInboundEvidence {
+  readonly kind: "refund_inbound";
+  readonly network: string;
+  readonly asset: string;
+  readonly transaction: string;
+  readonly inclusion: { readonly number: bigint; readonly hash: string };
+  /** 読んだ確定の anchor `F`（この 1 回の操作の全ての読み取りを、これに揃える）。この module が `finalized` の読み取りから作った印（`FinalizedAnchor`）。 */
+  readonly anchor: FinalizedAnchor;
+  readonly uses: readonly RefundChainUse[];
+}
+
+/**
+ * 確定の anchor の印: この module の、`finalized` の anchor を読んだ操作だけが作る（番号と hash）。読み取りを固定する `pin` には、この印だけを使う
+ * （呼ぶ側が作った block の参照・確定していない block は固定にしない）。外から作れない（module の private な WeakSet に無いものは印でない）。
+ */
+export interface FinalizedAnchor {
+  readonly number: bigint;
+  readonly hash: string;
+}
+
+const FINALIZED_ANCHORS = new WeakSet<FinalizedAnchor>();
+
+function finalizedAnchorOf(number: bigint, hash: string): FinalizedAnchor {
+  const anchor: FinalizedAnchor = Object.freeze({ number, hash });
+  FINALIZED_ANCHORS.add(anchor);
+  return anchor;
+}
+
+export type RefundInboundOutcome =
+  | { readonly kind: "observed"; readonly evidence: RefundInboundEvidence }
+  /** 確定した取引に、この proxy の `AuthorizationUsed` が 1 つも無い（失敗した取引を含む）。 */
+  | { readonly kind: "absent" }
+  /** 食い違い（log の形の崩れ・取り消し・直後が送金でない・同じ authorization の 2 つの使用）。予定の行に書けない大きさの集合も同じに扱う。 */
+  | { readonly kind: "conflict" }
+  /** 読めない・まだ（「無い」とは言わない）。 */
+  | { readonly kind: "pending" }
+  | { readonly kind: "halt"; readonly halt: AssumptionHalt };
+
+const REFUND_INBOUND = new WeakSet<RefundInboundEvidence>();
+
+/** 返金の受信の側の読み取り（確定の anchor。1 回の読み手の操作。祖先の確かめは途中の点から `MAX_WITNESS_RESUMES` 回まで続ける）。 */
+export async function readRefundInbound(reader: EvidenceReader, request: { readonly network: string; readonly transaction: string; readonly deadlineAt: number }): Promise<RefundInboundOutcome> {
+  const { network, transaction, deadlineAt } = request;
+  if (typeof transaction !== "string" || !HASH32.test(transaction)) throw new RangeError("transaction must be a lowercase 32-byte hex");
+  const identity: unknown = reader.identity;
+  const served = typeof identity === "object" && identity !== null ? (identity as Record<string, unknown>) : {};
+  if (served["network"] !== network || typeof served["asset"] !== "string" || !ADDRESS.test(served["asset"])) throw new RangeError("evidence reader serves another network");
+  const asset = served["asset"];
+  let result = await reader.observeTransaction({ transaction, anchor: "finalized", deadlineAt });
+  for (let resumes = 0; resumes < MAX_WITNESS_RESUMES && result.kind === "not_yet" && result.progress !== undefined; resumes += 1) {
+    result = await reader.observeTransaction({ transaction, anchor: "finalized", deadlineAt, resumeFrom: result.progress });
+  }
+  if (result.kind === "assumption_broken") return Object.freeze({ kind: "halt", halt: Object.freeze({ transaction, reported: result.break }) });
+  if (result.kind === "not_yet") return Object.freeze({ kind: "pending" });
+  // 求めた取引の、確定の anchor での、正準の形の観測だけ（読み手の答えを信じない）。
+  if (result.transaction !== transaction || result.anchor?.kind !== "finalized" || !HASH32.test(result.inclusion.hash) || !HASH32.test(result.anchor.hash)) return Object.freeze({ kind: "pending" });
+  // 取り込みの block は確定の anchor 以下（anchor より上の取り込みを「確定した」と言う答えは崩れている）。
+  if (typeof result.inclusion.number !== "bigint" || typeof result.anchor.number !== "bigint" || result.inclusion.number > result.anchor.number) return Object.freeze({ kind: "pending" });
+  if (result.status !== "success") return Object.freeze({ kind: "absent" });
+  const logs = result.logs;
+  if (!logs.wellFormed) return Object.freeze({ kind: "conflict" });
+  if (logs.cancels.length > 0) return Object.freeze({ kind: "conflict" });
+  if (logs.uses.length === 0) return Object.freeze({ kind: "absent" });
+  // 集合が予定の行に書ける大きさを超える: 保留を書けないので返さない（食い違いと同じく、予定を作らない）。
+  if (logs.uses.length > REFUND_MAX_AUTH_KEYS) return Object.freeze({ kind: "conflict" });
+  const uses: RefundChainUse[] = [];
+  for (const use of logs.uses) {
+    if (use.next.kind !== "transfer" || use.next.transfer.from !== use.authorizer) return Object.freeze({ kind: "conflict" });
+    uses.push(Object.freeze({ authKey: authKeyOf({ network, asset, from: use.authorizer, nonce: use.nonce }), from: use.authorizer, nonce: use.nonce, to: use.next.transfer.to, value: use.next.transfer.value.toString(), transferLogIndex: use.next.transfer.logIndex }));
+  }
+  // 同じ authorization の 2 つの使用（nonce は 1 度しか使えない）: 食い違い。
+  if (new Set(uses.map((use) => use.authKey)).size !== uses.length) return Object.freeze({ kind: "conflict" });
+  const evidence: RefundInboundEvidence = Object.freeze({
+    kind: "refund_inbound",
+    network,
+    asset,
+    transaction,
+    inclusion: Object.freeze({ number: result.inclusion.number, hash: result.inclusion.hash }),
+    // `finalized` の anchor の答え（上で kind・形・取り込みとの順を確かめた）からだけ作る印。
+    anchor: finalizedAnchorOf(result.anchor.number, result.anchor.hash),
+    uses: Object.freeze(uses),
+  });
+  REFUND_INBOUND.add(evidence);
+  return Object.freeze({ kind: "observed", evidence });
+}
+
+/** 返金の送信の側: 兄弟の上流用の署名が、確定の anchor `F` で「使われず、今後も使えない」と Router が確かめた（`readRefundOutbound` だけが作る）。 */
+export interface RefundOutboundClear {
+  readonly kind: "refund_outbound_clear";
+  /** `outboundClearKeyOf(注文, 署名者, nonce, signingDigest)`。 */
+  readonly key: string;
+  /** 読んだ文の EIP-712 の digest（記録の文から計算し直し、記録の `signingDigest` と同じことを確かめたもの）。 */
+  readonly signingDigest: string;
+  readonly anchor: { readonly number: bigint; readonly hash: string };
+}
+
+/** 返金の送信の側を読む、署名の前の記録（`handover_authorization` の行。store の `markedRefundOutboundTargetsOf` が返す記録そのもの）。 */
+export interface RefundOutboundRecord {
+  readonly network: string;
+  readonly asset: string;
+  readonly statement: Eip3009Statement;
+  readonly signingDigest: string;
+}
+
+export type RefundOutboundOutcome =
+  | { readonly kind: "clear"; readonly evidence: RefundOutboundClear }
+  /** 確定した使用がある。 */
+  | { readonly kind: "used" }
+  /** 期限の前・読めない・見つからない・食い違う・送金の log のある取り消し。 */
+  | { readonly kind: "unresolved" }
+  | { readonly kind: "halt"; readonly halt: AssumptionHalt };
+
+const REFUND_OUTBOUND = new WeakSet<RefundOutboundClear>();
+
+/**
+ * 返金の送信の側の読み取り（設計 §2.6）。照らす値は、署名の前の記録（`record`）の文だけから作る（呼ぶ側の照らす値は受けない）: 記録の全文から
+ * EIP-712 の digest を計算し直し、記録の `signingDigest` と同じで、domain が記録の network と資産のものであることを確かめる（違えば投げる）。
+ * 確かめ（`RefundOutboundClear`）はその digest を持ち、判定は行の digest と同じ確かめだけを数える（期限などを変えた文の確かめは数えない）。
+ * 見届けと同じ決着（`witnessReconciliation`）を、受信の側が決めた確定の block（`pin`）に固定して読む。放すのは、その決着が「`validBefore` を過ぎて
+ * `authorizationState` が偽」か「確定した取り消しの log があり、送金の log が無い」時だけ。決着の block が `pin` でなければ「まだ」（放さない）。
+ * 封（`sealRefundChainEvidence`）も、受信の側と全ての送信の側の anchor が同じことを確かめる。運用者の申告は使わない。
+ */
+export async function readRefundOutbound(
+  reader: EvidenceReader,
+  order: { readonly deploymentId: string; readonly paymentId: string; readonly record: RefundOutboundRecord },
+  settings: { readonly confirmations: number; readonly logWindowBlocks: number },
+  /** `pin`: 受信の側の読み取り（`readRefundInbound`）の確定の anchor の印（ほかの値は投げる）。 */
+  request: { readonly deadlineAt: number; readonly pin: FinalizedAnchor },
+): Promise<RefundOutboundOutcome> {
+  // 固定の無い読み取り（読み手の今の確定の block での決着）には落とさない: 印が無ければ、読む前に投げる。
+  if (request?.pin === undefined || !FINALIZED_ANCHORS.has(request.pin)) throw new RangeError("refund outbound read needs the finalized anchor of its inbound read");
+  const record = order.record;
+  const { network, asset, signingDigest } = record;
+  const domain = record.statement.domain;
+  const message = record.statement.message;
+  const statement: Eip3009Statement = Object.freeze({
+    domain: Object.freeze({ name: domain.name, version: domain.version, chainId: domain.chainId, verifyingContract: domain.verifyingContract }),
+    message: Object.freeze({ from: message.from, to: message.to, value: message.value, validAfter: message.validAfter, validBefore: message.validBefore, nonce: message.nonce }),
+  });
+  if (typeof signingDigest !== "string" || eip3009SigningDigestOf(statement) !== signingDigest) throw new RangeError("refund outbound record does not match its signing digest");
+  if (statement.domain.verifyingContract !== asset || `eip155:${statement.domain.chainId}` !== network) throw new RangeError("refund outbound record domain is not its network and asset");
+  const m = statement.message;
+  const bound = { network, asset, from: m.from, to: m.to, value: m.value, validAfter: m.validAfter, validBefore: m.validBefore, nonce: m.nonce };
+  const ref: OrderRef = { deploymentId: order.deploymentId, paymentId: order.paymentId, bound };
+  const pin = request.pin;
+  const expectation = settlementExpectationOf(ref, settings);
+  const seen = await witnessReconciliationAt(reader, expectation, ref, { knownTransactions: [], deadlineAt: request.deadlineAt }, pin);
+  if (seen.kind === "halt") return Object.freeze({ kind: "halt", halt: seen.halt });
+  if (seen.kind === "finalized") return Object.freeze({ kind: "used" });
+  // `not_due`（確定の anchor の時刻が `validBefore` の前 = まだ使える署名）・読めない・格上げ: 放さない。
+  if (seen.kind !== "expired") return Object.freeze({ kind: "unresolved" });
+  const evidence = seen.evidence;
+  if (evidence.finalizedAnchor.number !== pin.number || evidence.finalizedAnchor.hash !== pin.hash) return Object.freeze({ kind: "unresolved" });
+  if (!evidence.transferFree) return Object.freeze({ kind: "unresolved" });
+  const clear: RefundOutboundClear = Object.freeze({ kind: "refund_outbound_clear", key: outboundClearKeyOf(order.paymentId, m.from, m.nonce, signingDigest), signingDigest, anchor: evidence.finalizedAnchor });
+  REFUND_OUTBOUND.add(clear);
+  return Object.freeze({ kind: "clear", evidence: clear });
+}
+
+/**
+ * 封の使い道（1 つの段と 1 つの対象）。予定の読み取りは予定にだけ（要求の取引の鍵）、署名の許しの読み取りはその予定の署名の許しにだけ
+ * （予定の id と購入）使える。
+ */
+export type RefundChainStep = { readonly step: "plan"; readonly inboundKey: string } | { readonly step: "sign"; readonly refundId: string; readonly paymentId: string };
+
+function sameRefundChainStep(a: RefundChainStep, b: RefundChainStep): boolean {
+  if (a.step === "plan") return b.step === "plan" && a.inboundKey === b.inboundKey;
+  return b.step === "sign" && a.refundId === b.refundId && a.paymentId === b.paymentId;
+}
+
+/**
+ * 1 回の返金の操作の chain の読み取りの全体（受信の側と送信の側。同じ確定の anchor）。`sealRefundChainEvidence` だけが作る。1 度だけ、封の使い道
+ * （`step`）にだけ使える。送信の側の確かめの組は封の外（この module の private な WeakMap）にあり、`refundChainOutboundCleared` で問うだけ
+ * （封に口を持たせない: prototype や値を書き換えても答えは変わらない）。
+ */
+export interface RefundChainEvidence {
+  readonly kind: "refund_chain";
+  readonly network: string;
+  readonly asset: string;
+  readonly transaction: string;
+  readonly inclusion: { readonly number: bigint; readonly hash: string };
+  readonly anchor: { readonly number: bigint; readonly hash: string };
+  readonly uses: readonly RefundChainUse[];
+  readonly step: RefundChainStep;
+}
+
+/** 封の実体（この module の外では作れない。値だけで、振る舞いを持たない。値と prototype は凍らせる）。 */
+class SealedRefundChain implements RefundChainEvidence {
+  readonly kind = "refund_chain" as const;
+  readonly network: string;
+  readonly asset: string;
+  readonly transaction: string;
+  readonly inclusion: { readonly number: bigint; readonly hash: string };
+  readonly anchor: { readonly number: bigint; readonly hash: string };
+  readonly uses: readonly RefundChainUse[];
+  readonly step: RefundChainStep;
+
+  constructor(inbound: RefundInboundEvidence, step: RefundChainStep) {
+    this.network = inbound.network;
+    this.asset = inbound.asset;
+    this.transaction = inbound.transaction;
+    this.inclusion = inbound.inclusion;
+    this.anchor = inbound.anchor;
+    this.uses = inbound.uses;
+    this.step = step;
+    Object.freeze(this);
+  }
+}
+Object.freeze(SealedRefundChain.prototype);
+Object.freeze(SealedRefundChain);
+
+/** 使える封（1 度だけ）。 */
+const REFUND_CHAIN = new WeakSet<SealedRefundChain>();
+/** 封ごとの、送信の側の確かめの鍵の組（作った時に写した組。外から触れない）。 */
+const REFUND_CHAIN_CLEARED = new WeakMap<SealedRefundChain, ReadonlySet<string>>();
+
+/** 封の使い道を写す（呼ぶ側の値を 1 度だけ読み、形を確かめる）。 */
+function refundChainStepOf(step: RefundChainStep): RefundChainStep {
+  const kind = step.step;
+  if (kind === "plan") {
+    const inboundKey = (step as { readonly inboundKey: unknown }).inboundKey;
+    if (typeof inboundKey !== "string") throw new RangeError("refund chain step is malformed");
+    return Object.freeze({ step: "plan", inboundKey });
+  }
+  if (kind === "sign") {
+    const { refundId, paymentId } = step as { readonly refundId: unknown; readonly paymentId: unknown };
+    if (typeof refundId !== "string" || typeof paymentId !== "string") throw new RangeError("refund chain step is malformed");
+    return Object.freeze({ step: "sign", refundId, paymentId });
+  }
+  throw new RangeError("refund chain step is malformed");
+}
+
+/**
+ * 受信の側と送信の側の読み取りを 1 つにする（使い道 `step` に結び付ける）。渡された配列は最初に 1 度だけ写し（各要素を 1 度だけ読む）、以後は
+ * 写しだけを確かめて使う（呼ぶ側が後から・読むたびに配列を変えても、封は変わらない）。読み取りはこの呼び出しで使い切る: この module が作って
+ * いない・既に封に使った読み取り（同じ読み取りの 2 度目の封、同じ確かめの重複を含む）は投げる。全ての anchor が同じ時だけ封を返す（違えば
+ * `undefined`: 「まだ」。読み取りは使い切ったまま）。
+ */
+export function sealRefundChainEvidence(inbound: RefundInboundEvidence, clears: readonly RefundOutboundClear[], step: RefundChainStep): RefundChainEvidence | undefined {
+  if (!Array.isArray(clears)) throw new RangeError("refund chain evidence is not a fresh read");
+  const length = clears.length;
+  if (typeof length !== "number" || !Number.isSafeInteger(length) || length < 0 || length > MARKED_REFUND_COMPONENT_MAX_ORDERS) throw new RangeError("refund chain evidence is not a fresh read");
+  const list: RefundOutboundClear[] = [];
+  for (let index = 0; index < length; index += 1) list.push(clears[index] as RefundOutboundClear);
+  const use = refundChainStepOf(step);
+  if (!REFUND_INBOUND.has(inbound) || !list.every((clear) => REFUND_OUTBOUND.has(clear)) || new Set(list).size !== list.length) throw new RangeError("refund chain evidence is not a fresh read");
+  REFUND_INBOUND.delete(inbound);
+  for (const clear of list) REFUND_OUTBOUND.delete(clear);
+  // 読み取りの値はこの module が凍らせて作ったもの（書き換えられない）。
+  if (!list.every((clear) => clear.anchor.number === inbound.anchor.number && clear.anchor.hash === inbound.anchor.hash)) return undefined;
+  const sealed = new SealedRefundChain(inbound, use);
+  REFUND_CHAIN.add(sealed);
+  REFUND_CHAIN_CLEARED.set(sealed, new Set(list.map((clear) => clear.key)));
+  return sealed;
+}
+
+/** 書く直前に 1 度だけ、その使い道で受け取る（2 度目・別の使い道・この module が作っていない値は `undefined`。どの試みでも封は使い切る）。 */
+export function takeRefundChainEvidence(value: unknown, step: RefundChainStep): RefundChainEvidence | undefined {
+  if (!(value instanceof SealedRefundChain) || !REFUND_CHAIN.has(value)) return undefined;
+  REFUND_CHAIN.delete(value);
+  return sameRefundChainStep(value.step, step) ? value : undefined;
+}
+
+/**
+ * 封の作った時の組に、その送信の側の確かめ（`outboundClearKeyOf`。Router が確定の anchor で「使われず、今後も使えない」と確かめた、記録の文の署名）が
+ * あるか。この module が作った封だけ（ほかは `false`）。
+ */
+export function refundChainOutboundCleared(chain: RefundChainEvidence, key: string): boolean {
+  const cleared = chain instanceof SealedRefundChain ? REFUND_CHAIN_CLEARED.get(chain) : undefined;
+  return cleared !== undefined && cleared.has(key);
 }
 
 /** 読み手の崩れ方と見た値の組（崩れ方ごとの判別の和）。 */

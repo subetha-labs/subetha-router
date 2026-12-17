@@ -18,7 +18,7 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 
 import { mainnetJournalIdentityOf, resolvedMainnetManagedStorageOf, type MainnetRuntimeConfig } from "../../src/config-mainnet.js";
 import { checkpointTextOf, openJournal, openMainnetJournal, type Journal, type JournalRecord, type MainnetJournal } from "../../src/core/journal.js";
-import { stableJson, type InternalStatus } from "../../src/core/intent.js";
+import { fingerprintOf, stableJson, type InternalStatus } from "../../src/core/intent.js";
 import {
   DEPLOYMENT_ROW_ID,
   ESCALATION_REASON_CODES,
@@ -188,7 +188,8 @@ function markedCreated(n: number, mark: unknown = 1): Record<string, unknown> {
       offer: { scheme: "exact", network: NET, asset: MAINNET_USDC, amount: "103000", payTo: TEST_HANDOVER_RECIPIENT, maxTimeoutSeconds: 60, extra: { entry: "usdc", challengeNonce: `0xq-${n}`, expiresAt: 1_800_000_110, routeBinding: handoverBindingOf("usdc-base", URL_A, orderDigest, GEN) } } as HandoverCreatedInput["source"]["offer"],
     },
     destination: { quoted: "100000", asset: MAINNET_USDC, network: NET },
-    quoteFingerprint: `sha256:${"0".repeat(64)}`,
+    // 選んだ上流の offer の指紋（印のある journal の再生は計算し直して照らす: 設計 §7.2、P-T5d）。
+    quoteFingerprint: fingerprintOf(UPSTREAM),
     approvalDeadlineMs: 1_800_000_050_000,
     handover: { orderDigest, pay: "usdc", profileId: "usdc-base", url: URL_A, gen: GEN, upstreamOffer: UPSTREAM, pricing: { upstreamAmount: "100000", converted: "100000", fee: "3000", total: "103000" }, acceptBy: 1_800_000_050_000, issueBy: 1_800_000_080_000, termsFingerprint: `sha256:${"7".repeat(64)}` },
   };
@@ -894,8 +895,13 @@ function refundRow(n: number, txRef: string, id = 1): Row {
     network: NET,
     reason: "not_sent",
     evidence: { inbound: { block: { number: "100", hash: blockHashOf(`${n}-0`) }, amount: "103000", payTo: TEST_HANDOVER_RECIPIENT } },
+    // 印のある journal の予定は、Router が chain で読んだ対象を持つ（P-T5d）。ここは取引の hash の保留だけを試すので、集合はこの注文と関係の無い
+    // authorization 1 つだけ（`authKey` の保留がこの注文に効かないようにする）。
+    observed: { authKey: unrelatedAuthKey, logIndex: "4", authKeys: [unrelatedAuthKey], anchor: { number: "130", hash: blockHashOf("refund-anchor") } },
   });
 }
+
+const unrelatedAuthKey = authKeyOf({ network: NET, asset: USDC, from: fromOf(900), nonce: nonceOf(900) });
 
 /** 純粋な reducer だけで行を当てはめた記録（状態は store の再生から取る）。 */
 function ledgerAfter(rows: readonly Row[]): MarkedLedger {

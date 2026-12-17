@@ -61,17 +61,20 @@ import { HANDOVER_MAX_HEADER_VALUE_BYTES } from "./handover-vault.js";
 import { fingerprintOf, handoverEntryOf, handoverProjectionOf, isTerminal, stableJson, toPublicStatus, type Intent, type IntentHandover, type PublicStatus } from "./intent.js";
 import { standardCredentialDigest } from "./orchestrator.js";
 import { LedgerDuplicateError, LedgerLifetimeError, LedgerRecordTooLargeError, MAX_QUOTE_LIFETIME_MS, type LedgerQuote } from "./quote-ledger.js";
-import { MarkedRowRefusedError, OutboundSignerChangedError, handoverBindingOf, handoverCreatedPatch, handoverFieldsOf, markedUnpaidHandoverFieldsOf, type IntentStore } from "./store.js";
+import { MarkedRowRefusedError, OutboundSignerChangedError, handoverBindingOf, handoverCreatedPatch, handoverFieldsOf, markedUnpaidHandoverFieldsOf, type IntentStore, type RefundEnv, type RefundStepResult } from "./store.js";
 import { issuedCredentialProblemOf } from "../shared/eip3009.js";
-import { refundSettlePatch } from "./inbound-key.js";
+import { inboundKeyOf, refundSettlePatch } from "./inbound-key.js";
 import {
   confirmDisplacement,
   confirmSettlement,
   escalationPayloadOf,
   expiryReconciledPayloadOf,
   haltPayloadOf,
+  readRefundInbound,
+  readRefundOutbound,
   realiasedPayloadOf,
   reconciledPayloadOf,
+  sealRefundChainEvidence,
   settledPayloadOf,
   settlementExpectationOf,
   unknownPayloadOf,
@@ -80,8 +83,11 @@ import {
   type AssumptionHalt,
   type EvidenceUnknownReason,
   type OrderRef,
+  type RefundOutboundClear,
+  type RefundChainStep,
   type SettlementOutcome,
 } from "./mainnet-evidence.js";
+import type { RefundPlanRequest, RefundRefusal } from "./refund-eligibility.js";
 import {
   HANDOVER_CLOSED_EVENT,
   OBSERVATION_CONFIRMED_AFTER_RESTART_REASON,
@@ -2147,6 +2153,86 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
     await witnessRunning;
   }
 
+  /* ──────────────────────────────────────────────────────────────────────────────
+   * 返金の側の chain の読み取り（印のある journal の配備だけ。設計 §2.6、タスク P-T5d）
+   * ────────────────────────────────────────────────────────────────────────────── */
+
+  /**
+   * 1 回の返金の操作（予定・署名の許し）の chain の読み取り。注文の鍵・store の列の外で読み、結果（1 度だけ使える）を store の判定に渡す。store は列の中で、
+   * 今の行で兄弟・保留・見届けを作り直して照らす（読んだ後に変わった行は、判定が断る）。読み取りは全て同じ確定の anchor `F` のもの:
+   * 1. 受信の側: 申告の取引を `F` で読み、全ての `AuthorizationUsed` と直後の `Transfer` を取り出す（要求の中の同一性は使わない）。
+   * 2. 送信の側: 兄弟（`store.markedRefundOutboundTargetsOf`。判定と同じ関数）の上流用の署名のそれぞれを「使われず、今後も使えない」と確かめる。
+   *    送信の側の読み取りは `F` に固定する（決着の確定の block が `F` でなければ放さない）。
+   * 3. 封（`sealRefundChainEvidence`）: 読み取りを使い切り、段と対象（`step`）に結び付ける。anchor が揃わなければ封を作らず、store が断る
+   *    （`chain_unverified`。読み直せば揃う）。
+   * 停止（X）を見たら柵を立てて停止を記録し、断る。読めない・まだは断る（「無い」とは言わない）。答えは固定の語だけ。
+   */
+  async function refundChainOf(network: unknown, inboundKey: unknown, step: (inboundKey: string) => RefundChainStep): Promise<{ readonly ok: true; readonly chain: unknown } | { readonly ok: false; readonly code: RefundRefusal | "unavailable" }> {
+    if (closed || evidence === undefined) return { ok: false, code: "unavailable" };
+    if (store.markedHalted) return { ok: false, code: "halted" };
+    if (typeof network !== "string" || typeof inboundKey !== "string" || !inboundKey.startsWith(`${network}|`)) return { ok: false, code: "malformed" };
+    const transaction = inboundKey.slice(network.length + 1);
+    if (inboundKeyOf(network, transaction) !== inboundKey) return { ok: false, code: "malformed" };
+    const { reader, settings, monotonicNow, deploymentId } = evidence;
+    if (reader.identity.network !== network) return { ok: false, code: "out_of_scope" };
+    const deadlineAt = monotonicNow() + settings.budgetMs;
+    const halted = async (paymentId: string, seen: AssumptionHalt): Promise<{ readonly ok: false; readonly code: "halted" }> => {
+      store.raiseHaltBarrier();
+      await recordHalt(paymentId, seen);
+      return { ok: false, code: "halted" };
+    };
+    let inbound: Awaited<ReturnType<typeof readRefundInbound>>;
+    try {
+      inbound = await readRefundInbound(reader, { network, transaction, deadlineAt });
+    } catch {
+      return { ok: false, code: "unavailable" };
+    }
+    // 停止の行は注文に結び付ける（索引の購入があればそれ。無ければ行にできず、印だけが残る: `recordHalt`。診断に hash を出さない固定の名前で）。
+    if (inbound.kind === "halt") return halted(store.paymentsOfInbound(inboundKey)[0] ?? "refund", inbound.halt);
+    if (inbound.kind === "pending") return { ok: false, code: "inbound_unreadable" };
+    if (inbound.kind === "absent") return { ok: false, code: "inbound_unconfirmed" };
+    if (inbound.kind === "conflict") return { ok: false, code: "inbound_conflict" };
+    const authKeys = [...new Set(inbound.evidence.uses.map((use) => use.authKey))].sort();
+    const clears: RefundOutboundClear[] = [];
+    for (const { paymentId, statement } of store.markedRefundOutboundTargetsOf(inboundKey, network, authKeys)) {
+      // 照らす値は、署名の前の記録（行を書く時と再生で確かめた記録）だけから、読み取りが作る（digest を計算し直して記録と照らす）。
+      let seen: Awaited<ReturnType<typeof readRefundOutbound>>;
+      try {
+        seen = await readRefundOutbound(reader, { deploymentId, paymentId, record: statement },{ confirmations: settings.confirmations, logWindowBlocks: settings.logWindowBlocks }, { deadlineAt, pin: inbound.evidence.anchor });
+      } catch {
+        // 読み手が上流の network・資産を読まない（別の chain の署名）・読み手の失敗: 確かめられない。
+        return { ok: false, code: "outbound_unresolved" };
+      }
+      if (seen.kind === "halt") return halted(paymentId, seen.halt);
+      if (seen.kind === "used") return { ok: false, code: "outbound_used" };
+      if (seen.kind === "unresolved") return { ok: false, code: "outbound_unresolved" };
+      clears.push(seen.evidence);
+    }
+    // 封（受信と送信の読み取りが同じ anchor で、この呼び出しの読み取りであること）を作れなければ `undefined`: store が chain_unverified で断る。
+    try {
+      return { ok: true, chain: sealRefundChainEvidence(inbound.evidence, clears, step(inboundKey)) };
+    } catch {
+      return { ok: false, code: "unavailable" };
+    }
+  }
+
+  async function planRefund(request: RefundPlanRequest, env: RefundEnv): ReturnType<IntentStore["planRefund"]> {
+    const read = await refundChainOf(request?.network, request?.inboundKey, (inboundKey) => ({ step: "plan", inboundKey }));
+    const result = read.ok ? await store.planRefund(request, env, read.chain) : read;
+    note?.(`refund plan by the operator: ${result.ok ? "planned" : result.code}`);
+    return result;
+  }
+
+  async function markRefundSigned(refundId: string, env: RefundEnv): Promise<RefundStepResult> {
+    const current = store.refunds.find((refund) => refund.refundId === refundId);
+    // 無い予定・別の状態の予定は、chain を読まずに store が断る（`not_found`・`wrong_state`）。
+    if (current === undefined || current.state !== "planned") return store.markRefundSigned(refundId, env);
+    const read = await refundChainOf(current.network, current.inboundKey, () => ({ step: "sign", refundId, paymentId: current.paymentId }));
+    const result = read.ok ? await store.markRefundSigned(refundId, env, read.chain) : read;
+    note?.(`refund signing permission by the operator: ${result.ok ? "allowed" : result.code}`);
+    return result;
+  }
+
   async function resolveWithTransaction(paymentId: string, txRef: string): Promise<HandoverOperatorResolution> {
     if (typeof txRef !== "string" || !/^0x[0-9a-f]{64}$/.test(txRef)) return { ok: false, code: "invalid" };
     if (closed || evidence === undefined) return { ok: false, code: "unavailable" };
@@ -2637,6 +2723,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
     startWitness,
     stopWitness,
     resolveWithTransaction,
+    ...(evidence === undefined ? {} : { planRefund, markRefundSigned }),
     // 再起動の照合（設計 §8）。済んだ印は保管の数え直し（`vault.recount`）で、`createOrder`・`purchase` はそれを見て受付を開く。
     reconcile,
     async close(): Promise<void> {

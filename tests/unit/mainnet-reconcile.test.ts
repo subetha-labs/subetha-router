@@ -1288,15 +1288,17 @@ describe("同じ注文の購入と見届けは、注文の鍵で 1 つずつ", (
     pastDeadlines(rig.world);
     const network = rig.store.byPaymentId(paymentId)!.source.network;
     const inboundKey = settledInboundKeyOf(network, tx.hash)!;
-    const plan = (): ReturnType<IntentStore["planRefund"]> => rig.store.planRefund(validPlanOf(rig, paymentId, presented, tx.hash, network, inboundKey), { ...refundEnvOf(undefined), policy: "manual" });
-    // 見届けより先に走った予定は、まだ返金の事実が無いので断られる。後の 2 つの予定は、ちょうど 1 つだけが通る（2 つ目は保留で断る）。
+    // P-T5d: 予定は Router が chain を読む道だけ（core の `planRefund`）。読み取りは列の外なので、見届けと同時に走った予定が、見届けの行の前・後の
+    // どちらで判定されるかは決めない。決まりは: 見届けの決着の前に判定された予定は断られ、3 つの予定のうちちょうど 1 つだけが通る（ほかは保留で断る）。
+    const plan = (): ReturnType<IntentStore["planRefund"]> => rig.core.planRefund!(validPlanOf(rig, paymentId, presented, tx.hash, network, inboundKey), { ...refundEnvOf(undefined), policy: "manual" });
     const [, early] = await Promise.all([rig.core.witnessPass(), plan()]);
     const [late1, late2] = await Promise.all([plan(), plan()]);
     expect(rowOf(rig, paymentId, "source_reconciled")).toMatchObject({ outcome: "paid_finalized" });
     expect(eventsOf(rig, paymentId)).toContain("handover_closed");
-    expect(early.ok).toBe(false);
-    expect([late1, late2].filter((result) => result.ok)).toHaveLength(1);
-    expect([late1, late2].find((result) => !result.ok)).toMatchObject({ ok: false, code: "already_planned_or_sent" });
+    const plannedBeforeReconcile = eventsOf(rig, paymentId).indexOf("refund_planned") < eventsOf(rig, paymentId).indexOf("source_reconciled");
+    expect(plannedBeforeReconcile).toBe(false);
+    expect([early, late1, late2].filter((result) => result.ok)).toHaveLength(1);
+    expect([late1, late2].filter((result) => !result.ok).every((result) => !result.ok && result.code === "already_planned_or_sent")).toBe(true);
     expect(eventsOf(rig, paymentId).filter((event) => event === "refund_planned")).toHaveLength(1);
     expect(refundCandidatesOf(rig.store, paymentId)).toHaveLength(1);
     expectRuntimeEqualsReplay(rig);
@@ -1317,10 +1319,11 @@ describe("同じ注文の購入と見届けは、注文の鍵で 1 つずつ", (
     const other = `0x${"7a".repeat(20)}`;
     const valid = validPlanOf(rig, paymentId, presented, tx.hash, network, inboundKey);
     // 別の宛先と、それを支える運用者の根拠（`evidence.payer`）: 記録した払った者と違うので断る。
-    const diverted = await rig.store.planRefund({ ...valid, to: other, evidence: { ...valid.evidence, payer: { from: other, basis: "operator says so" } } }, env);
+    // P-T5d: 予定は Router が chain を読む道だけ（core の `planRefund`）。
+    const diverted = await rig.core.planRefund!({ ...valid, to: other, evidence: { ...valid.evidence, payer: { from: other, basis: "operator says so" } } }, env);
     expect(diverted).toMatchObject({ ok: false, code: "payer_mismatch" });
     expect(refundCandidatesOf(rig.store, paymentId)[0]?.payer?.toLowerCase()).toBe(bound);
-    const planned = await rig.store.planRefund(valid, env);
+    const planned = await rig.core.planRefund!(valid, env);
     expect(planned.ok).toBe(true);
     expectRuntimeEqualsReplay(rig);
   });

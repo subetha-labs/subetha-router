@@ -323,8 +323,12 @@ export interface EvidenceReader {
   }): Promise<TransactionObservationResult>;
   /** anchor での実装の確かめだけ（停止の解除の前に、確定した anchor で）。 */
   readImplementation(request: { readonly anchor: AnchorKind; readonly deadlineAt: number }): Promise<ImplementationResult>;
-  /** 取引の無い `authorizationState` の観測（anchor の hash に固定）。 */
-  readAuthorizationState(request: { readonly binding: AuthorizationBinding; readonly anchor: AnchorKind; readonly deadlineAt: number }): Promise<AuthorizationStateResult>;
+  /**
+   * 取引の無い `authorizationState` の観測（anchor の hash に固定）。`pin`（`finalized` の anchor でだけ受ける）があれば、anchor はその確定の block
+   * （hash で読み、今の `finalized` の block 以下でその祖先、かつ今の `latest` の祖先であることを確かめる。確定していない block の固定は「まだ」。
+   * `observeTransaction`・`searchAuthorizationEvents` の `pin` も同じ決まり）。
+   */
+  readAuthorizationState(request: { readonly binding: AuthorizationBinding; readonly anchor: AnchorKind; readonly deadlineAt: number; readonly pin?: BlockRef }): Promise<AuthorizationStateResult>;
   /** 載り直しの探索（探す検索。結果は手がかりだけ）。範囲は `[latest − logWindowBlocks, latest]` を `logChunkBlocks` ごとに番号の小さい順。 */
   searchAuthorizationEvents(request: { readonly binding: AuthorizationBinding; readonly deadlineAt: number; readonly pin?: BlockRef }): Promise<SearchResult>;
   /**

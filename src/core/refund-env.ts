@@ -41,11 +41,22 @@ export function refundRecipientsOf(config: RouterConfig | undefined): readonly R
   ];
 }
 
+/**
+ * 設定にある署名を返す形の受取先（受信が x402 の USDC のプロファイルの `source.payTo`。設計 §7.2）。申告だけの支払いの受取先に足す。
+ * 足すのは印のある journal の判定だけ（store が `RefundEnv.handoverRecipients` を使う所を印のある journal に限る）: testnet の判定は今までどおり。
+ */
+export function refundHandoverRecipientsOf(config: RouterConfig | undefined): readonly RefundRecipient[] {
+  return (config?.handover?.profiles ?? []).flatMap((profile) =>
+    profile.sourceRail === "x402" && typeof profile.source.payTo === "string" ? [{ network: profile.source.network, asset: profile.source.asset, payTo: profile.source.payTo }] : [],
+  );
+}
+
 /** 設定が無ければ方針は `none`（道具の `list` は判定を書かないので、方針は区分に使わない）。 */
 export function refundEnvOf(config: RouterConfig | undefined): RefundEnv {
   return {
     policy: config?.refunds?.policy === "manual" ? "manual" : "none",
     sourceRailOf: (intent) => refundSourceRailOf(config, intent),
     recipients: refundRecipientsOf(config),
+    handoverRecipients: refundHandoverRecipientsOf(config),
   };
 }

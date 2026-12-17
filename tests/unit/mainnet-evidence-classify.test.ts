@@ -309,6 +309,13 @@ describe("公開の面: 目的ごとの操作だけ（途中の分類・判断�
         "witnessReconciliation",
         "haltPayloadOf",
         "pureEvidenceClassification",
+        // P-T5d: 返金の側の読み取り（受信の側・送信の側の 2 つの操作）と、1 回の操作の結果を 1 度だけ渡す封。
+        "readRefundInbound",
+        "readRefundOutbound",
+        // P-T5d（2 回目のレビュー）: 封の送信の側の確かめを問う口（封は値だけで振る舞いを持たない）。
+        "refundChainOutboundCleared",
+        "sealRefundChainEvidence",
+        "takeRefundChainEvidence",
         "realiasedPayloadOf",
         "reconciledPayloadOf",
         "settledPayloadOf",

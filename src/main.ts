@@ -72,6 +72,7 @@ import { createHandoverVault, type HandoverVault } from "./core/handover-vault.j
 import { managedStorageCollisionOf, openJournal, type Journal } from "./core/journal.js";
 import { HANDOVER_LEDGER_DIR, QuoteLedger } from "./core/quote-ledger.js";
 import { handoverBindingOf, IntentStore, openCheckedMainnetJournal, type HandoverRecipient } from "./core/store.js";
+import { refundEnvOf } from "./core/refund-env.js";
 import { createHandoverX402Rail } from "./adapters/outbound/x402-issue.js";
 import { createRouterCore, type RouterCore, type RouterCoreOptions } from "./core/orchestrator.js";
 import { startHttpServer } from "./http/app.js";
@@ -2487,8 +2488,16 @@ export async function openMainnetRouter(
   // 返金の運用者の口が先（常に 127.0.0.1 の専用の port）。立たなければ買い手の入口を開けない。
   let refundServer: RefundOperatorServer;
   try {
+    // 返金の予定と署名の許しは、Router が chain を読む道だけ（タスク P-T5d、設計 §2.6）。印のある journal の store は、chain の読み取りの無い予定・
+    // 署名の許しを断る（`chain_unverified`）。`env` は core と同じ設定から同じ関数で作る。
+    const refundEnv = refundEnvOf(composed.coreConfig);
+    const unavailable = { ok: false, code: "unavailable" } as const;
     refundServer = await startRefundOperator({
-      refunds: core.refunds,
+      refunds: {
+        ...core.refunds,
+        plan: (request) => readyHandover.planRefund?.(request, refundEnv) ?? Promise.resolve(unavailable),
+        signed: (refundId) => readyHandover.markRefundSigned?.(refundId, refundEnv) ?? Promise.resolve(unavailable),
+      },
       token: env["ROUTER_REFUND_OPERATOR_TOKEN"] ?? "",
       port: config.http.refundOperatorPort,
       // 運用者が示した取引での見届け（タスク P-T5c）。core が持つ時だけ（証拠の道の無い core は `unavailable`）。
