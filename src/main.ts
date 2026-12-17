@@ -66,7 +66,8 @@ import { tempo as tempoMainnet, tempoModerato } from "viem/tempo/chains";
 import { DynamicGate } from "./core/dynamic-gate.js";
 import { Budget } from "./core/budget.js";
 import { createHandoverCore } from "./core/handover.js";
-import type { HandoverCore, HandoverHooksForTest, HandoverInbound } from "./core/handover-types.js";
+import type { HandoverCore, HandoverEvidenceDeps, HandoverHooksForTest, HandoverInbound } from "./core/handover-types.js";
+import type { EvidenceReader } from "./ports/evidence.js";
 import { createHandoverVault, type HandoverVault } from "./core/handover-vault.js";
 import { managedStorageCollisionOf, openJournal, type Journal } from "./core/journal.js";
 import { HANDOVER_LEDGER_DIR, QuoteLedger } from "./core/quote-ledger.js";
@@ -165,6 +166,13 @@ export interface RouterCapabilities {
   readonly coreHooksForTest?: RouterCoreOptions["hooksForTest"];
   /** 試験だけ: credential handover の core の停止点（`HandoverHooksForTest`）。本番の入口は渡さない。 */
   readonly handoverHooksForTest?: HandoverHooksForTest;
+  /**
+   * mainnet の形の、受信の証拠の読み手（`docs/mainnet-public-i1-design.md` §2.2・§2.3、タスク P-T5b）。コードから注入したときだけ、この口は
+   * 印のある行の流れ（束縛 → 決済 → 証拠の確かめ → 発行）を持つ。読むのは `openMainnetRouter` だけ（testnet の合成は見ない）。
+   * **実際の RPC への transport は、P-T13 の承認まで、どの入口も作らない**（試験は合成の chain の読み手を渡す）。渡されなければ、mainnet の形は
+   * 開くが、注文の作成と購入を受けない（`handover_unavailable`）。`monotonicNow` は読み手の期限と同じ時計。
+   */
+  readonly mainnetEvidence?: { readonly reader: EvidenceReader; readonly monotonicNow: () => number; readonly sleep?: (ms: number) => Promise<void> };
   /**
    * Circle の facilitator（kind `circle`）を使う network ごとの売り手証明の能力（multirail 設計 §3）。起動側が
    * `tools/real-seller-proof-capability.ts` で作る。route／プロファイルの `source.payTo` と一致しなければ起動しない。
@@ -1204,6 +1212,13 @@ export interface HandoverCoreWiringDeps {
   readonly diagnostics?: DiagnosticsSink;
   /** 試験だけ: core の停止点。 */
   readonly hooksForTest?: HandoverHooksForTest;
+  /**
+   * 印のある journal の配備だけ（タスク P-T5b）: この配備の送信の署名者（小文字のアドレス）。core を作る前に、store に 1 度だけ置く
+   * （`setLiveOutboundSigner`。注文の `created` の署名者の欄と、署名者の入れ替えの決まりが使う）。
+   */
+  readonly outboundSigner?: string;
+  /** 印のある journal の配備だけ: 受信の証拠の道（起動時の検査を通した読み手）。 */
+  readonly evidence?: HandoverEvidenceDeps;
   /** 照合が済んだ core を受け取る（HTTP の口に渡す）。照合が済むまで呼ばれない = それまで受付は無い。 */
   readonly onCore: (core: HandoverCore) => void;
 }
@@ -1217,9 +1232,12 @@ export function handoverCoreOptionsOf(wiring: HandoverWiring, deps: HandoverCore
   return {
     attach: async ({ journal, store, now, nextPaymentId }) => {
       const storage = await wiring.open({ journal, store, journalPath: deps.journalPath, now });
-      let core: HandoverCore | undefined;
+      let core: ReturnType<typeof createHandoverCore> | undefined;
       try {
+        // 印のある journal の配備: 今の設定の署名者を、注文を 1 つも受ける前に store に置く（置けなければ起動しない）。
+        if (deps.outboundSigner !== undefined) store.setLiveOutboundSigner(deps.outboundSigner);
         core = createHandoverCore({
+          ...(deps.evidence === undefined ? {} : { evidence: deps.evidence }),
           handover: wiring.config,
           canonicalBaseUrl: deps.canonicalBaseUrl,
           ...(deps.refundsManual === true ? { refundsManual: true } : {}),
@@ -1240,6 +1258,12 @@ export function handoverCoreOptionsOf(wiring: HandoverWiring, deps: HandoverCore
         });
         // 再起動の照合（設計 §8）。済むまで HTTP の口には渡さない。
         await core.reconcile();
+        // 確かめの済んでいない注文（前のプロセスが証拠の確かめの途中で落ちた）の確かめ直し。受付を開く前に 1 度（証拠の道が無ければ何もしない）。
+        // 済まなかった注文が残れば、回復の柵が残る: 起動はするが、新しい注文も決済も発行も受けない（見届け P-T5c が、続けて呼んで進める）。
+        if (deps.evidence !== undefined) {
+          const recovery = await core.recoverObservations();
+          if (recovery.open > 0) deps.note?.(`handover observation recovery is not complete (open=${recovery.open}); new orders, settlement and issuance stay unavailable until it completes`);
+        }
       } catch (error) {
         await core?.close().catch(() => undefined);
         await storage.ledger.close().catch(() => undefined);
@@ -2394,6 +2418,30 @@ export async function openMainnetRouter(
   // 管理されるディレクトリどうしが重なれば、どの部品も作る・消す前に起動しない（実際のディレクトリの同一性で）。
   const collision = await managedStorageCollisionOf(managedStorage);
   if (collision !== undefined) throw new ConfigError(`mainnet shape: ${collision}`);
+  // この配備の送信の署名者（承認した network の能力。合成が、あることを確かめた）。注文の `created` に書く値で、store に 1 度だけ置く。
+  const profile = config.router.handover.profiles[0]!;
+  const signing = outboundCapabilitiesOf(capabilities).evmByNetwork.get(profile.destination.network);
+  if (signing === undefined) throw new SignerNotAuthorizedError();
+  // 受信の証拠の読み手（注入されたときだけ。実際の RPC への transport は、P-T13 の承認まで、どの入口も作らない）: この口の network と資産の読み手で
+  // あることと、起動時の検査（chain id・実装・domain・履歴の contract・頭の新しさ）を、journal を開く前に確かめる。通らなければ起動しない。
+  const injected = capabilities.mainnetEvidence;
+  let evidence: HandoverEvidenceDeps | undefined;
+  if (injected !== undefined) {
+    const identity = injected.reader.identity;
+    if (identity.network !== profile.source.network || identity.asset !== profile.source.asset.toLowerCase()) {
+      throw new ConfigError("mainnet shape: the evidence reader does not read the handover profile's inbound network and asset");
+    }
+    const startup = await injected.reader.startupCheck(injected.monotonicNow() + config.inboundEvidence.budgetMs);
+    if (!startup.ok) throw new ConfigError(`mainnet shape: the evidence reader failed its startup check (${/^[a-z_]{1,64}$/.test(String(startup.refusal)) ? String(startup.refusal) : "refused"})`);
+    const e = config.inboundEvidence;
+    evidence = {
+      reader: injected.reader,
+      deploymentId: config.router.deploymentId,
+      settings: { confirmations: e.confirmations, logWindowBlocks: e.logWindowBlocks, pollMs: e.pollMs, budgetMs: e.budgetMs, searchReserveMs: e.searchReserveMs, expectedImplementation: e.expectedImplementation },
+      monotonicNow: injected.monotonicNow,
+      ...(injected.sleep === undefined ? {} : { sleep: injected.sleep }),
+    };
+  }
   let handoverCore: HandoverCore | undefined;
   const core = await createRouterCore({
     journalPath,
@@ -2412,6 +2460,8 @@ export async function openMainnetRouter(
       journalPath: resolvedJournalPath,
       refundsManual: true,
       note,
+      outboundSigner: signing.signer.address.toLowerCase(),
+      ...(evidence === undefined ? {} : { evidence }),
       ...(capabilities.diagnostics === undefined ? {} : { diagnostics: capabilities.diagnostics }),
       ...(capabilities.handoverHooksForTest === undefined ? {} : { hooksForTest: capabilities.handoverHooksForTest }),
       onCore: (created) => {
@@ -2419,11 +2469,14 @@ export async function openMainnetRouter(
       },
     }),
   });
-  const readyHandover = handoverCore;
-  if (readyHandover === undefined) {
+  const attachedHandover = handoverCore;
+  if (attachedHandover === undefined) {
     await core.close().catch(() => undefined);
     throw new ConfigError("mainnet shape: the handover core did not attach");
   }
+  // 証拠の読み手の無い mainnet の形は、注文の作成と購入を受けない。断るのは handover の core そのもの（印のある journal に証拠の道が無ければ、
+  // `open`・`purchase` が行を書く前・外を呼ぶ前に `inbound_unavailable` を返す。ここで包んで重ねない）。説明・既にある注文の状態・持ち主の照合は今までどおり。
+  const readyHandover: HandoverCore = attachedHandover;
   // 返金の運用者の口が先（常に 127.0.0.1 の専用の port）。立たなければ買い手の入口を開けない。
   let refundServer: RefundOperatorServer;
   try {

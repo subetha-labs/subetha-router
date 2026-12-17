@@ -26,10 +26,15 @@ import {
   type InternalStatus,
   type ProxyReservation,
 } from "./intent.js";
-import { isMainnetJournal, openMainnetJournal, type Journal, type JournalRecord, type MainnetJournal, type OpenMainnetJournalOptions } from "./journal.js";
+import { isMainnetJournal, MainnetJournalRefusedError, openMainnetJournal, type Journal, type JournalRecord, type MainnetJournal, type OpenMainnetJournalOptions } from "./journal.js";
 import {
   decimalSecondsToSafeNumber,
+  DEPLOYMENT_HALTED_EVENT,
+  DEPLOYMENT_ROW_ID,
   emptyMarkedLedger,
+  type HaltMarkerCause,
+  isMarkedObservationRow,
+  markedUnrecordedHaltOf,
   HANDOVER_CLOSED_EVENT,
   issuanceBlockersOf,
   markedAuthKeyOf,
@@ -49,6 +54,7 @@ import {
   type MarkedCreatedFacts,
   type MarkedIssuanceWork,
   type MarkedLedger,
+  type MarkedOrder,
   type MarkedRow,
   type MarkedRowContext,
   type MarkedSigningRecord,
@@ -1324,6 +1330,30 @@ export function markedIntentPatchOf(event: string, patch: Patch): Patch {
   return patch;
 }
 
+/**
+ * 止まっている（`IntentStore.markedHalted`）のに停止の行が無い間（見たばかりでまだ行になっていない・行に書けなかった停止）に、生きた追記で拒む行と、
+ * その理由（停止の行がある時に reducer が返すのと同じ理由。停止の行が効いている時は reducer だけが拒む。`reduceMarkedRow` の、停止を見る行の全て: 決済の述語の 3 行と、発行の述語の 3 行）。
+ */
+const UNRECORDED_HALT_STOPS: ReadonlyMap<string, MarkedViolation> = new Map([
+  [SOURCE_CREDENTIAL_BOUND_EVENT, "settlement_blocked"],
+  ["source_pending", "settlement_blocked"],
+  [HANDOVER_BUDGET_RESERVED_EVENT, "settlement_blocked"],
+  ["source_settled", "issuance_blocked"],
+  [HANDOVER_RESERVED_EVENT, "issuance_blocked"],
+  [HANDOVER_AUTHORIZATION_EVENT, "issuance_blocked"],
+]);
+
+/**
+ * 印のある journal の配備の、未払いの注文の控えの行（昇格の時の `created` 行そのもの）を読む（タスク P-T5b）。印（`handover.evidence = 1`）と署名者
+ * （`handover.outboundSigner`。正しいアドレス）の両方がある行だけを、この口の既存の読み取りに渡す。どちらかが欠ければ読めない注文（`handoverInvalid`）。
+ * 昇格の時の `created` の追記は、記録の reducer と署名者の入れ替えの決まりが、同じ 2 つの欄をもう一度確かめる。
+ */
+export function markedUnpaidHandoverFieldsOf(patch: Patch): { readonly handover?: IntentHandover; readonly handoverInvalid?: boolean } {
+  const raw = patch["handover"];
+  if (!isPlainRecord(raw) || raw["evidence"] !== 1 || outboundSignerOfCreated(patch) === undefined) return { handoverInvalid: true };
+  return handoverFieldsOf(markedIntentPatchOf("created", patch));
+}
+
 /** store の、行から作る状態の写し（印のある journal の追記の遷移が作り、行を書けた後に公開する）。 */
 interface StoreRowState {
   readonly marked: MarkedLedger | undefined;
@@ -1339,7 +1369,16 @@ interface StoreRowState {
  * `IntentStore.load` は、この関数で開いた印のある journal だけを受ける。
  */
 export async function openCheckedMainnetJournal(options: Omit<OpenMainnetJournalOptions, "beforeRecovery">): Promise<MainnetJournal> {
-  const journal = await openMainnetJournal({ ...options, beforeRecovery: (records) => void IntentStore.replayMarked(records) });
+  const journal = await openMainnetJournal({
+    ...options,
+    beforeRecovery: (records) => {
+      IntentStore.replayMarked(records);
+      // 前提の崩れを見た跡があるのに、停止の行が効いていない（止める行も停止の印も残せなかった配備）: 印と同じに、起動しない。解くのは運用者だけ。
+      if (markedUnrecordedHaltOf(records)) {
+        throw new MainnetJournalRefusedError("halt_unrecorded", "the journal records an order stopped by a broken evidence assumption, but no deployment halt is in effect. The Router does not start until an operator verifies the deployment and records the halt and its release");
+      }
+    },
+  });
   CHECKED_JOURNALS.add(journal);
   return journal;
 }
@@ -1447,6 +1486,18 @@ export class IntentStore {
   #queue: Promise<void> = Promise.resolve();
   /** 今の設定の署名者（印のある journal の生きた追記の決まりに使う。行からは作らない: 再生では使わない）。 */
   #liveOutboundSigner: string | undefined;
+  /** 見た停止の柵（`raiseHaltBarrier`。このプロセスの間だけ。行からは作らない: 再生では使わない。下ろす口は無い）。 */
+  #haltBarrier = false;
+  /**
+   * 回復の柵のもと: 起動（`load`）で読み込んだ行の終わりの `recoveryCandidates`（**行だけから決まる**。読み込みの終わりに 1 度だけ決める）。前のプロセスが
+   * 落ちた時に、証拠の確かめ（購入の確かめ・取り込みの見直し）が走っていたかもしれない注文。落ちた確かめが前提の崩れ（X）を見ていたかもしれない。
+   * このプロセスが自分で始めた確かめの注文は入らない。
+   */
+  #recoveryAtLoad: ReadonlyMap<string, "settlement" | "inclusion"> = new Map();
+  /** `#recoveryAtLoad` のうち、このプロセスで取り込みの見直しが済んだ注文（「変わらない」は行を書かないので、プロセスの記憶に持つ。再起動でやり直す）。 */
+  readonly #rechecked = new Set<string>();
+  /** 今、確かめ直しの操作（`runObservationRecovery`）が持っている注文。柵のもとの注文の行は、持ち主だけが書ける。 */
+  #recoveryOwner: { readonly paymentId: string; readonly token: object } | undefined;
 
   private constructor(journal: Journal, marked = false) {
     this.#journal = journal;
@@ -1511,8 +1562,28 @@ export class IntentStore {
     for (const record of journal.records) {
       store.#applyRow(record);
     }
+    // 再起動の照合の行（`paid_undelivered`・`unknown`）を先に書く: 照合は確かめの途中の注文を閉じず（`isInterrupted` に `source_acknowledged` は無い）、
+    // 決着も書かないので、柵のもと（`recoveryCandidates`）は照合の前でも後でも同じ。先に書くのは、柵のもとの注文の行を、後では確かめ直しだけが書けるため。
     await store.#resolveInterrupted();
+    // 起動の読み込みの終わりに 1 度だけ。読むだけの写し（`replayMarked`）には掛けない（写しは行だけ: 停止の柵・今の署名者と同じ扱い。
+    // 写しの `recoveryCandidates` が、同じ行の列から起動した store の柵のもとと同じ: 試験が境で比べる）。
+    store.#recoveryAtLoad = new Map(store.recoveryCandidates.map((paymentId) => [paymentId, store.#intents.get(paymentId)?.status === "source_acknowledged" ? "settlement" : "inclusion"]));
     return store;
+  }
+
+  /**
+   * **行だけから**: プロセスが今落ちたら、証拠の確かめの途中だったかもしれない注文（journal に現れた順）。起動（`load`）は、読み込んだ行の終わりの
+   * この組を、回復の柵のもとにする。動いている store でも、同じ行の列を読んだ写し（`replayMarked`）でも、同じ答え。印のある journal でなければ空。
+   * - (a) 受け付けの行（`source_acknowledged`）の後、確かめの結果の行（`source_settled`・`unknown`）がまだ無い注文（購入の確かめの途中）。
+   * - (b) `source_settled` があり、決着（`source_reconciled`）がまだ無い注文（外れ・付け替えの途中を含む）: 取り込みの見直し（`recheckInclusion`）の
+   *   対象そのもの。見直しは、始める前に行を書かないので、落ちた時に走っていたかは行から分からない。よって全てを数える。発行済み・未発行で
+   *   終わった注文も入る（その注文の発行は懸かっていないが、見直しが見たかもしれない崩れは配備の全体に掛かる）。
+   *   閉じた注文を別に除く必要は無い: `source_settled` のある注文を閉じる行は、発行しない決着の後にだけ書ける（決着で既に外れている）。
+   * **大きさ**: (b) は、決済から決着（確定の確かめ。見届け P-T5c が書く）までの間の注文の数。見届けが決着を書くまでは、決済した全ての注文が残る。
+   */
+  get recoveryCandidates(): readonly string[] {
+    if (this.#marked === undefined) return [];
+    return [...this.#marked.orders].filter(([paymentId, order]) => this.#intents.get(paymentId)?.status === "source_acknowledged" || (order.rows.includes("source_settled") && order.reconciled === undefined)).map(([paymentId]) => paymentId);
   }
 
   /**
@@ -1657,6 +1728,135 @@ export class IntentStore {
     return this.#marked !== undefined;
   }
 
+  /** 今の設定の署名者（`setLiveOutboundSigner` で置いた値。置いていなければ `undefined`）。注文を作る側が、`created` の署名者の欄に書く。 */
+  get liveOutboundSigner(): string | undefined {
+    return this.#liveOutboundSigner;
+  }
+
+  /**
+   * 見た停止の柵を立てる（タスク P-T5b）。**同期**（待ちを挟まない）: 前提の崩れを見た所が、何かを待つ前に呼ぶ。止める行の追記は列に並ぶので、
+   * 行が見えるまでの間に、別の注文の書きかけの行が書き終わって鍵へ進める。柵は、その間も・行が書けなかった後も、停止の行があるのと同じに答えさせる
+   * （`markedHalted` の 1 か所）。行が書けたら行が効く（柵は下ろさない: 重なっても同じ答え）。下ろす口は無い（プロセスの間ずっと）。
+   * 行から作る状態ではないので、再生には掛けない（再生は行だけ）。
+   */
+  raiseHaltBarrier(): void {
+    this.#haltBarrier = true;
+  }
+
+  /**
+   * 配備の全体の停止の中か。**「止まっているか」を決める 1 つの関数**: 停止の行が効いている、または見た停止の柵が立っている。述語の入力（`#markedFactsOf`:
+   * 鍵の直前・発行の続きの列・決済の述語）、行の門（`#appendLocked`。停止の行がまだ無い間だけ働く）、受付（`open`・`purchase`）が、これだけを見る。印のある journal の store でなければ `false`。
+   */
+  get markedHalted(): boolean {
+    return this.#marked !== undefined && (this.#marked.halt.halted !== undefined || this.#haltBarrier);
+  }
+
+  /**
+   * 柵のもとのうち、まだ確かめ直しの済んでいない注文（読むだけの写しでは空）。外れるのは、確かめ直し（`HandoverCore.recoverObservations`）が済ませた時だけ:
+   * - 購入の確かめの途中だった注文（今も `source_acknowledged`）: 確かめ直しが結果の行（`source_settled`・`unknown`）を書いた時。
+   * - 取り込みの見直しの対象だった注文: 確かめ直しが、見直しを最後まで走らせた時（`markObservationRechecked`。このプロセスの記憶）。
+   * ほかの所は、これらの注文の行を書けない（行の門 `recovery_owned`）: 確かめずに柵が下りることは無い。
+   */
+  get openObservations(): readonly string[] {
+    return [...this.#recoveryAtLoad.keys()].filter((paymentId) => this.#recoveryKindOf(paymentId) !== undefined);
+  }
+
+  /** 柵のもとの注文の、残っている確かめの種類（済んでいれば・柵のもとでなければ `undefined`）。 */
+  #recoveryKindOf(paymentId: string): "settlement" | "inclusion" | undefined {
+    const kind = this.#recoveryAtLoad.get(paymentId);
+    // 購入の確かめの途中だった注文は、結果の行が書かれたら済み（その後に `source_settled` があっても、見直しの対象にはしない: 今、確かめたばかり）。
+    if (kind === "settlement") return this.#intents.get(paymentId)?.status === "source_acknowledged" ? kind : undefined;
+    return kind === "inclusion" && !this.#rechecked.has(paymentId) ? kind : undefined;
+  }
+
+  /**
+   * 確かめ直しの操作の中で、1 つの注文の確かめを走らせる（**確かめ直しの操作 `HandoverCore.recoverObservations` だけが、注文の鍵の中で呼ぶ**）。
+   * `run` の間だけ、この注文の行をこの呼び出しが書ける。`run` には残っている確かめの種類を渡す（済んでいれば呼ばない）。`run` が `true` を返したら、
+   * 取り込みの見直しが最後まで走ったものとして、この注文を済みにする（購入の確かめは、結果の行で済みになる）。
+   */
+  async runObservationRecovery(
+    paymentId: string,
+    run: (kind: "settlement" | "inclusion", write: (event: string, patch: Patch) => Promise<void>) => Promise<boolean>,
+  ): Promise<void> {
+    const kind = this.#recoveryKindOf(paymentId);
+    if (kind === undefined) return;
+    if (this.#recoveryOwner !== undefined) throw new Error("an observation recovery is already running");
+    // この 1 回の確かめ直しだけの追記の口: 札（`token`）はここで作り、`write` の中にだけ在る。行の門は、札を持つ追記だけを通す。
+    // 同じ注文の id で、ほかの所から来た追記（`append`）は、確かめ直しが証拠を待っている間でも通らない。`run` が終われば札は無効。
+    const token = Object.freeze({});
+    this.#recoveryOwner = Object.freeze({ paymentId, token });
+    try {
+      if ((await run(kind, (event, patch) => this.#enqueueAppend(paymentId, event, patch, token))) && kind === "inclusion") this.#rechecked.add(paymentId);
+    } finally {
+      this.#recoveryOwner = undefined;
+    }
+  }
+
+  /** 追記が、今の確かめ直しの口（`runObservationRecovery` が渡した `write`）から来たか。 */
+  #ownedByRecovery(paymentId: string, token: object | undefined): boolean {
+    return token !== undefined && this.#recoveryOwner?.token === token && this.#recoveryOwner.paymentId === paymentId;
+  }
+
+  /**
+   * **回復の柵**の中か（タスク P-T5b）: 確かめ直しの済んでいない注文が 1 つでも残っている。前のプロセスが、前提の崩れ（X）を見た後・停止の印も行も
+   * durable になる前に落ちていたら、行に残るのは、確かめの途中だった注文の跡だけ（`recoveryCandidates`）。その確かめをやり直して X でないと分かるまで、
+   * 配備の全体を停止と同じに扱う: 述語の入力（`#markedFactsOf` → 理由 `recovery_pending`: 鍵の直前・発行の続きの列・決済の述語）、行の門（`#appendLocked`）、
+   * 受付（`open`・`purchase`）。記録した停止（`markedHalted`）とは別の理由で答える。余分な書き込みは要らない（行から導く）。
+   * 設計 §2.4 の再起動の表（`source_acknowledged` で落ちた注文は再起動で `unknown`）とは、ここが違う: 再起動の照合は書かず、確かめ直しが結果の行を書く。
+   */
+  get recoveryPending(): boolean {
+    return this.openObservations.length > 0;
+  }
+
+  /**
+   * 前提の崩れを見た時の、配備の停止（設計 §2.4。記録 §4）。順は固定:
+   * 1. 柵は、崩れを見た所が**先に**同期に立てている（`raiseHaltBarrier`。立てる所は 1 つ）。立っていなければ、ここは何もせずに投げる（柵の無い追記の待ちを作らない）。
+   * 2. **停止の印のファイル（`haltMarkerPathOf`）を先に書く**（事情 `observed_row_pending`。store の追記の列を通らない: 並んだ行を待たない）。崩れを見てから
+   *    durable な跡が残るまでの間を、1 つのファイルの書き込みだけに縮める。印は Router が消さない（行が書けた後も残る。解くのは運用者: P-T5c）。
+   *    印が在る間、次の起動は、journal に停止の行が在っても無くても拒まれる。
+   * 3. 止める行（`deployment_halted`）を追記する。既に停止の行が効いていれば、足さない。行が書けた（効いている）なら `recorded`。
+   * 4. 行を残せなかった（作れない・拒まれた・書き込みか控えの同期の失敗）時: 2 の印が書けていれば `marker`。書けていなければ、行の失敗の事情でもう 1 度
+   *    印を書く（`marker`）。それも書けなければ、残るのは柵だけ（`process_only`）: **このプロセスの間は止まるが、再起動の後に止まっている保証は無い**
+   *    （行が残っていれば再生が止める。確かめの途中の注文が残っていれば回復の柵 `recoveryPending` が止める。どちらも無ければ、頼れるのは起動時の検査と
+   *    次の観測だけ）。呼ぶ側が、その事実を診断の口へ出す。
+   * `patchOf` は行の中身を作る（作れなければ `undefined` を返すか、投げる）。
+   */
+  async recordDeploymentHalt(patchOf: () => Readonly<Record<string, unknown>> | undefined): Promise<"recorded" | "marker" | "process_only"> {
+    const journal = this.#journal;
+    if (this.#marked === undefined || !isMainnetJournal(journal)) throw new Error("a deployment halt needs a marked journal");
+    if (!this.#haltBarrier) throw new Error("the halt barrier must be raised before the halt is recorded");
+    const writeMarker = (cause: HaltMarkerCause): Promise<boolean> => journal.writeHaltMarker(cause).then(
+      () => true,
+      () => false,
+    );
+    const markedFirst = await writeMarker("observed_row_pending");
+    let cause: HaltMarkerCause = "row_unbuildable";
+    if (this.#marked.halt.halted !== undefined) return "recorded";
+    let patch: Readonly<Record<string, unknown>> | undefined;
+    try {
+      patch = patchOf();
+    } catch {
+      patch = undefined;
+    }
+    if (patch !== undefined) {
+      try {
+        await this.append(DEPLOYMENT_ROW_ID, DEPLOYMENT_HALTED_EVENT, patch);
+        return "recorded";
+      } catch {
+        // 待っている間に、別の注文が見た停止の行が先に書けていれば、それが効いている（2 つ目の行は reducer が拒む）。
+        if (this.#marked.halt.halted !== undefined) return "recorded";
+        cause = journal.appendFailure() ?? "row_refused";
+      }
+    }
+    if (markedFirst) return "marker";
+    return (await writeMarker(cause)) ? "marker" : "process_only";
+  }
+
+  /** 印のある journal の 1 つの注文の記録（凍結済み。reducer が返した値そのもの）。無ければ `undefined`。 */
+  markedOrderOf(paymentId: string): MarkedOrder | undefined {
+    return this.#marked?.orders.get(paymentId);
+  }
+
   /** 発行の予約の鍵（印のある journal の注文だけ。束縛の行の authorization から: `markedIssuanceIdentityOf`）。束縛が無ければ `undefined`。 */
   markedIssuanceIdentityFor(paymentId: string): string | undefined {
     const order = this.#marked?.orders.get(paymentId);
@@ -1672,6 +1872,9 @@ export class IntentStore {
    * 最後の守りの検査の列（設計 §3 の「鍵を呼ぶ」のうち、記録と控え。印のある journal の注文だけ）。署名の口が、鍵の呼び出しと同じ同期の区間で確かめる。
    * どの検査も、呼ばれた時の store と journal の状態を読む（同期）。述語・時計・上流の範囲の検査は、後のタスクがこの列に足す。
    * - `authorization_recorded`: これから署名する文の digest が、この注文の署名の前の記録（耐久に書けて公開した状態）の digest と同じで、発行の記録がまだ無い。
+   *   **発行してよい条件の 4 か所目**（タスク P-T5b。設計 §2.4）もこの検査の中: 鍵を呼ぶ直前の、今の行だけから作った述語（`issuanceBlockersFor`:
+   *   ほかの 3 か所と同じ 1 つの述語）が空であること。署名の前の記録を書いた後に入った停止・外れ・返金の保留・終端は、ここで鍵を止める。
+   *   （検査を別の名前で足さないのは、列の名前と数を今のままにするため。述語の中身は `issuanceBlockersOf` の 1 か所。）
    * - `checkpoint_synced`: journal の追記が失敗しておらず、控えが、署名の前の記録の行まで進んでいる。
    */
   signingGuardFor(paymentId: string): SigningLastGuard {
@@ -1681,7 +1884,9 @@ export class IntentStore {
         name: "authorization_recorded",
         holds: (statement: SigningStatement): boolean => {
           const record = recorded();
-          return record !== undefined && record.signingDigest === statement.signingDigest && this.#marked?.orders.get(paymentId)?.rows.includes(HANDOVER_ISSUED_EVENT) === false;
+          if (!(record !== undefined && record.signingDigest === statement.signingDigest && this.#marked?.orders.get(paymentId)?.rows.includes(HANDOVER_ISSUED_EVENT) === false)) return false;
+          const blockers = this.issuanceBlockersFor(paymentId);
+          return blockers !== undefined && blockers.length === 0;
         },
       }),
       Object.freeze({
@@ -1742,7 +1947,11 @@ export class IntentStore {
   #markedFactsOf(paymentId: string): EvidenceOrderFacts | undefined {
     const order = this.#marked?.orders.get(paymentId);
     if (this.#marked === undefined || order === undefined) return undefined;
-    return markedOrderFactsOf(order, this.#marked.halt, this.#intents.get(paymentId)?.status, this.#markedRefundHeld(paymentId, markedHoldIdentitiesOf(order)));
+    const facts = markedOrderFactsOf(order, this.#marked.halt, this.#intents.get(paymentId)?.status, this.#markedRefundHeld(paymentId, markedHoldIdentitiesOf(order)));
+    // 止まっているかは `markedHalted` の 1 か所（行になっていない停止も、停止の行があるのと同じに扱う。述語そのものは変えない: 入力の 1 つの欄だけ）。
+    // 回復の柵（`recoveryPending`）も同じ入口から入る（別の欄・別の理由。行だけから作る述語の入力には無い: 生きた store だけが立てる）。
+    const recoveryPending = this.recoveryPending;
+    return facts.deploymentHalted === this.markedHalted && !recoveryPending ? facts : Object.freeze({ ...facts, deploymentHalted: this.markedHalted, ...(recoveryPending ? { recoveryPending } : {}) });
   }
 
   /** 発行を止める理由（行だけから。空なら発行してよい）。印のある journal の注文でなければ `undefined`。 */
@@ -1761,7 +1970,8 @@ export class IntentStore {
   markedIssuanceQueue(): readonly MarkedIssuanceWork[] | undefined {
     const marked = this.#marked;
     if (marked === undefined) return undefined;
-    return markedIssuanceQueueOf(marked, (id) => this.#intents.get(id)?.status, (id, txRefs) => this.#markedRefundHeld(id, txRefs));
+    // 述語の入力は、鍵の直前（`issuanceBlockersFor`）と同じ `#markedFactsOf`（列と鍵の直前が、同じ注文に違う理由を答えない）。
+    return markedIssuanceQueueOf(marked, (id) => this.#intents.get(id)?.status, (id, txRefs) => this.#markedRefundHeld(id, txRefs), (id) => this.#markedFactsOf(id));
   }
 
   /** 見届けの列（印のある journal だけ。発行の続きの列とは別に作る）。 */
@@ -2357,7 +2567,12 @@ export class IntentStore {
    * （呼び出し側が持つ可変オブジェクトではない）。
    */
   append(paymentId: string, event: string, patch: Patch): Promise<void> {
-    const appended = this.#queue.then(() => this.#appendLocked(paymentId, event, patch));
+    return this.#enqueueAppend(paymentId, event, patch, undefined);
+  }
+
+  /** `append` の中身。`recoveryToken` は、確かめ直しの口（`runObservationRecovery` の `write`）だけが渡す。 */
+  #enqueueAppend(paymentId: string, event: string, patch: Patch, recoveryToken: object | undefined): Promise<void> {
+    const appended = this.#queue.then(() => this.#appendLocked(paymentId, event, patch, recoveryToken));
     this.#queue = appended.then(
       () => undefined,
       () => undefined,
@@ -2365,7 +2580,7 @@ export class IntentStore {
     return appended;
   }
 
-  async #appendLocked(paymentId: string, event: string, patch: Patch): Promise<void> {
+  async #appendLocked(paymentId: string, event: string, patch: Patch, recoveryToken?: object): Promise<void> {
     // 衝突する `created` は 1 バイトも書かずに拒否する。
     if (event === "created") {
       this.#assertFreshIdentity(paymentId, asString(patch["quoteId"]));
@@ -2385,6 +2600,17 @@ export class IntentStore {
       // 生きた追記だけの決まり（再生には掛けない）: 今の設定の署名者と違う署名者の注文は、作らない・決済を始めない。
       const rowSigner = this.#signerOfLiveRow(prepared.record);
       if (rowSigner !== undefined && rowSigner !== this.#liveOutboundSigner) throw new OutboundSignerChangedError();
+      // 生きた追記だけの決まり: 止まっている（`markedHalted`）のに、停止の行がまだ無い・書けなかった間は、停止の行があれば reducer が拒む行を、同じ理由で
+      // 拒む。停止の行が効いている時は、記録の reducer の述語だけが拒む（同じ決まりを 2 か所で重ねない: reducer の述語を外した変更を、ここが隠さない）。
+      const haltStopped = this.markedHalted && this.#marked.halt.halted === undefined ? UNRECORDED_HALT_STOPS.get(event) : undefined;
+      if (haltStopped !== undefined) throw new MarkedRowRefusedError(haltStopped, event, prepared.record.seq);
+      // 生きた追記だけの決まり: 回復の柵の中（`recoveryPending`）も、同じ行を同じ理由で拒む（行だけを見る reducer は、読み込んだ位置を知らない）。
+      // 通すのは 1 つだけ: 確かめ直しの操作が今持っている注文の `source_settled`（その結果の行。これが書けないと柵が下りない。この注文は発行へ進まない）。
+      const recoveryStopped = this.recoveryPending && !(event === "source_settled" && this.#ownedByRecovery(paymentId, recoveryToken)) ? UNRECORDED_HALT_STOPS.get(event) : undefined;
+      if (recoveryStopped !== undefined) throw new MarkedRowRefusedError(recoveryStopped, event, prepared.record.seq);
+      // 生きた追記だけの決まり（持ち主）: 確かめ直しの済んでいない注文の、決済・証拠・発行・見届けの行（閉じる行・`unknown` を含む）は、確かめ直しの操作
+      // （`runObservationRecovery`）だけが書く。ほかの所が書けると、確かめずに柵が下りる。保管の期限の行と返金の行は対象でない（`isMarkedObservationRow`）。
+      if (this.#recoveryKindOf(paymentId) !== undefined && !this.#ownedByRecovery(paymentId, recoveryToken) && isMarkedObservationRow(event)) throw new MarkedRowRefusedError("recovery_owned", event, prepared.record.seq);
       const next = this.#stagedTransition(prepared.record);
       await journal.appendPrepared(prepared);
       this.#installRowState(next);

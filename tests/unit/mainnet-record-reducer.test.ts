@@ -1562,7 +1562,9 @@ describe("再起動: 各境・決着の後で同じ状態", () => {
     source_credential_bound: "created",
     source_pending: "unknown",
     handover_budget_reserved: "unknown",
-    source_acknowledged: "unknown",
+    // タスク P-T5b（2 回目のレビューの後の決定）: 証拠の確かめの途中で落ちた注文は、再起動の照合が閉じない。状態は `source_acknowledged` のまま残り、
+    // 確かめ直しが済むまで配備は回復の柵の中（`recoveryPending`。結果の行は確かめ直しが書く。試験は `mainnet-accept-issue.test.ts`）。
+    source_acknowledged: "source_acknowledged",
     source_settled: "paid_undelivered",
     handover_issuance_reserved: "unknown",
     handover_authorization: "unknown",
@@ -1582,7 +1584,25 @@ describe("再起動: 各境・決着の後で同じ状態", () => {
     const second = await IntentStore.load(secondJournal);
     expect(readFileSync(config.journalPath, "utf8")).toBe(rowsAfterFirst);
     expect(markedStateOf(second)).toEqual(markedStateOf(first));
-    expect(markedStateOf(IntentStore.replayMarked(secondJournal.records))).toEqual(markedStateOf(second));
+    // 起動の境の等しさ（タスク P-T5b）: 回復の柵は、起動した store だけが立てる（行だけの写し `replayMarked` は柵を持たない）。柵のもとは、
+    // 同じ行の列の写しの `recoveryCandidates` と同じ: 購入の確かめの途中だった注文（`source_acknowledged`）と、決済が済んで決着の無い注文
+    // （取り込みの見直しの対象。発行済みも含む）。その時だけ、起動した store の述語の答えに `recovery_pending` が加わる。それを除けば、写しと同じ。
+    const replay = IntentStore.replayMarked(secondJournal.records);
+    const interrupted = HAPPY.indexOf(last) >= HAPPY.indexOf("source_acknowledged");
+    expect(replay.recoveryCandidates).toEqual(interrupted ? [pid(1)] : []);
+    expect(replay.recoveryPending).toBe(false);
+    expect(replay.openObservations).toEqual([]);
+    expect(second.recoveryCandidates).toEqual(replay.recoveryCandidates);
+    expect(second.openObservations).toEqual(replay.recoveryCandidates);
+    expect(second.recoveryPending).toBe(interrupted);
+    const withoutRecovery = (value: unknown): unknown => JSON.parse(JSON.stringify(value, (_key, v: unknown) => (typeof v === "bigint" ? v.toString() : Array.isArray(v) ? v.filter((entry) => entry !== "recovery_pending") : v)));
+    const replayed = markedStateOf(replay);
+    if (interrupted) {
+      expect(markedStateOf(second)).not.toEqual(replayed);
+      expect(withoutRecovery(markedStateOf(second))).toEqual(withoutRecovery(replayed));
+    } else {
+      expect(markedStateOf(second)).toEqual(replayed);
+    }
   });
 
   test("決着の後の再起動（発行済み・未発行・発行しない決着）", async () => {

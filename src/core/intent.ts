@@ -96,8 +96,9 @@ const TERMINAL: ReadonlySet<InternalStatus> = new Set<InternalStatus>([
  */
 const INTERRUPTED: ReadonlySet<InternalStatus> = new Set<InternalStatus>([
   "source_pending",
-  // 印のある journal だけ: 受け付けの後・証拠の確かめの前に落ちた注文は `unknown`（設計 §2.4 の再起動の表）。
-  "source_acknowledged",
+  // `source_acknowledged`（印のある journal だけ）は**含めない**: 証拠の確かめの途中で落ちた注文を、再起動の照合が `unknown` で閉じると、落ちた確かめが
+  // 前提の崩れを見ていたかもしれない、という事実が行から消える。状態を `source_acknowledged` のまま残し、確かめ直しが済むまで配備を回復の柵の中に置く
+  // （`IntentStore.recoveryPending`。結果の行は確かめ直し `HandoverCore.recoverObservations` が書く）。
   "source_settled",
   "destination_pending",
   "destination_submitted",

@@ -32,7 +32,10 @@ import type {
   HandoverDescription,
   HandoverDisclosure,
   HandoverInbound,
+  HandoverInclusionRecheck,
+  HandoverInclusionWitness,
   HandoverIssuedResult,
+  HandoverObservationRecovery,
   HandoverNotAcceptedReason,
   HandoverOpenInput,
   HandoverOpenResult,
@@ -54,9 +57,11 @@ import { HANDOVER_MAX_HEADER_VALUE_BYTES } from "./handover-vault.js";
 import { fingerprintOf, handoverEntryOf, handoverProjectionOf, stableJson, toPublicStatus, type Intent, type IntentHandover } from "./intent.js";
 import { standardCredentialDigest } from "./orchestrator.js";
 import { LedgerDuplicateError, LedgerLifetimeError, LedgerRecordTooLargeError, MAX_QUOTE_LIFETIME_MS, type LedgerQuote } from "./quote-ledger.js";
-import { handoverBindingOf, handoverCreatedPatch, handoverFieldsOf, type IntentStore } from "./store.js";
+import { MarkedRowRefusedError, OutboundSignerChangedError, handoverBindingOf, handoverCreatedPatch, handoverFieldsOf, markedUnpaidHandoverFieldsOf, type IntentStore } from "./store.js";
 import { issuedCredentialProblemOf } from "../shared/eip3009.js";
 import { refundSettlePatch } from "./inbound-key.js";
+import { confirmSettlement, haltPayloadOf, realiasedPayloadOf, settledPayloadOf, settlementExpectationOf, unknownPayloadOf, type AssumptionHalt, type EvidenceUnknownReason, type OrderRef, type SettlementOutcome } from "./mainnet-evidence.js";
+import { OBSERVATION_CONFIRMED_AFTER_RESTART_REASON, SOURCE_ACKNOWLEDGED_EVENT, SOURCE_DISPLACED_EVENT, SOURCE_REALIASED_EVENT, boundAuthorizationOf, type MarkedInclusion } from "./mainnet-records.js";
 
 export type * from "./handover-types.js";
 
@@ -350,10 +355,55 @@ export function markedSigningBoundaryOf(store: IntentStore, paymentId: string): 
   } satisfies MarkedSigningBoundary);
 }
 
-export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
+/** facilitator の成功の応答の取引の hash として受ける形（小文字の 32 バイトの hex だけ。ほかの形は成功として扱わない）。 */
+const ACK_TX_HASH = /^0x[0-9a-f]{64}$/;
+
+/**
+ * 束縛の行（印のある journal。設計 §2.5）を、買い手の credential から正準の形で作る: アドレスと nonce は小文字にする。数は読み替えない
+ * （先頭の 0 の無い 10 進の文字列でなければ作らない。形の検査は、記録の側の 1 か所 `boundAuthorizationOf`）。network と資産は注文の受信の値。
+ * 形が合わなければ `undefined`（束縛しない）。
+ */
+function markedBoundRowOf(digest: string, presented: HandoverPresented, source: { readonly network: string; readonly asset: string }): Record<string, unknown> | undefined {
+  const a = presented.authorization;
+  const texts = [a.from, a.to, a.value, a.validAfter, a.validBefore, a.nonce];
+  if (!texts.every((value) => typeof value === "string")) return undefined;
+  const from = a.from.toLowerCase();
+  const row = { digest, payer: from, network: source.network, asset: source.asset.toLowerCase(), from, to: a.to.toLowerCase(), value: a.value, validAfter: a.validAfter, validBefore: a.validBefore, nonce: a.nonce.toLowerCase() };
+  return boundAuthorizationOf(row) === undefined ? undefined : row;
+}
+
+export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & HandoverInclusionWitness {
   const { handover, store, budget, ledger, vault, gate, outbound, now, note } = deps;
   const randomBytes = deps.randomBytes ?? ((size: number): Uint8Array => cryptoRandomBytes(size));
   const denyHosts = deps.denyHosts ?? [];
+  /**
+   * 受信の証拠の道（印のある journal の配備。タスク P-T5b）。これがある core だけが、印のある行の流れ（`created` の印と署名者 → 束縛 → `source_pending` →
+   * 予算 → `source_acknowledged` → 証拠の確かめ → `source_settled rv:3` → 発行）を書く。無い core は今までどおり（testnet）。
+   * 印のある journal の store に、これの無い core を合わせても、行は 1 行も書けない（記録の reducer が、印の無い `created` を拒む）。
+   */
+  const evidence = deps.evidence;
+  if (evidence !== undefined) {
+    if (!store.marked) throw new Error("the handover evidence path needs a marked journal");
+    const s = evidence.settings;
+    const positive = (value: number): boolean => Number.isSafeInteger(value) && value > 0;
+    if (![s.confirmations, s.logWindowBlocks, s.pollMs, s.budgetMs, s.searchReserveMs].every(positive) || s.searchReserveMs >= s.budgetMs) {
+      throw new Error("the handover evidence settings must be positive integers with searchReserveMs below budgetMs");
+    }
+  }
+  /**
+   * 印のある journal の store に、証拠の道の無い core（合成が読み手を渡さなかった）。**この core の中で**断る（合成の包みだけに頼らない）: 注文を作る・
+   * 支払いを受ける入口（`open`・`purchase`）は、行を書く前・外を呼ぶ前に `inbound_unavailable` を返す。束縛の後に止まった注文への同じ credential の再送も
+   * 同じ（証拠の道の無い続きは、`source_pending`・verify・予算の予約・settle を起こせてしまう）。ほかの入口: `recheckInclusion` は元から `unavailable`。
+   * `reconcile`・`retrieve`・期限の timer は開けておく: 手元の照合（保管の数え直し・期限の行）と、発行済みの保管を読む・期限で消すだけで、決済も発行も
+   * しない。`reconcile` の complete の掃き出し（外を呼ぶ）は zUSDC の受信の注文だけが対象で、印のある journal の配備（受信は x402 の USDC だけ）には
+   * 対象の注文が無い。逆の組（印の無い journal に証拠の道）は、上で投げる。
+   */
+  const evidenceMissing = store.marked && evidence === undefined;
+  const sleep = evidence?.sleep ?? ((ms: number): Promise<void> => new Promise((resolve) => void setTimeout(resolve, ms)));
+  /** 注文の時点の設定の指紋（印のある journal の配備でも同じ作り。印と署名者は、控えの行を読む所 `unpaidFieldsOf` が 1 か所で求める）。 */
+  const termsFingerprintOf = (profile: HandoverProfile): string => fingerprintOf(handoverAuthoritativeTermsOf(profile, handover));
+  /** 未払いの注文の控えの行を読む（印のある journal の配備は、印と署名者のある行だけ: 印の無い core が作った控えの注文は読めない注文）。 */
+  const unpaidFieldsOf = (record: Readonly<Record<string, unknown>>): ReturnType<typeof handoverFieldsOf> => (evidence === undefined ? handoverFieldsOf(record) : markedUnpaidHandoverFieldsOf(record));
   /** 開示の文。返金の方針が `manual` の配備では、USDC の注文の `no_refund` を差し替える（`docs/refund-requirements.md` FR-R9）。 */
   // 上流が MPP の入口は、配備の返金の方針に依らず同じ集合（返金を約束しない）。x402 の入口だけが方針を見る。
   const disclosuresFor = (pay: HandoverPay, rail?: "mpp"): readonly HandoverDisclosure[] => handoverDisclosuresOf(pay, rail === "mpp" ? "mpp" : deps.refundsManual === true);
@@ -517,7 +567,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
       if (recorded !== undefined && (handoverEntryOf(recorded) !== pay || recorded.url !== url)) return { kind: "order_mismatch" };
       return stateOfPromoted(found.intent);
     }
-    const recorded = handoverFieldsOf(found.quote.record).handover;
+    const recorded = unpaidFieldsOf(found.quote.record).handover;
     // 控えの行が読めない: その値の注文は「ある」が使えない。期限で消えるまで開いたまま（新しい注文を重ねない）。
     if (recorded === undefined) return { kind: "order_open" };
     if (handoverEntryOf(recorded) !== pay || recorded.url !== url) return { kind: "order_mismatch" };
@@ -559,6 +609,12 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     if (budget.blocked !== undefined) return refuse({ kind: "handover_unavailable", reason: "budget_blocked" });
     const inbound = deps.inbound[profile.profileId];
     if (inbound === undefined) return refuse({ kind: "handover_unavailable", reason: "inbound_unavailable" });
+    // 印のある journal の配備: 停止の中では新しい注文を作らない。この注文で署名に使う署名者（今の設定の署名者）が無ければ作らない。
+    const outboundSigner = evidence === undefined ? undefined : store.liveOutboundSigner;
+    if (evidence !== undefined && store.markedHalted) return refuse({ kind: "handover_unavailable", reason: "halted" });
+    // 回復の柵の中（確かめの済んでいない注文が残っている）でも作らない。記録した停止とは別の理由で答える。
+    if (evidence !== undefined && store.recoveryPending) return refuse({ kind: "handover_unavailable", reason: "recovery_pending" });
+    if (evidence !== undefined && outboundSigner === undefined) return refuse({ kind: "handover_unavailable", reason: "outbound_unavailable" });
 
     // 門: quote の受付（送信元・全体の頻度と同時数、未払いの注文の数）。通らなければ I/O をしない（設計 §4 の 3）。
     const sourceTag = typeof input.sourceTag === "string" && SOURCE_TAG_PATTERN.test(input.sourceTag) ? input.sourceTag : undefined;
@@ -693,7 +749,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
       // 記録（設計 §4 の 7）: 控えに 1 行。中身は昇格のときの `created` 行そのもの（注文の値は無い。digest だけ）。
       const paymentId = deps.nextPaymentId();
       const settleWindow = settleWindowOf(inbound.rail, sourceOffer);
-      const record = handoverCreatedPatch({
+      const plain = handoverCreatedPatch({
         quoteId,
         principalId: input.principalId,
         requestId,
@@ -713,11 +769,14 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
           pricing,
           acceptBy,
           issueBy,
-          termsFingerprint: fingerprintOf(handoverAuthoritativeTermsOf(profile, handover)),
+          termsFingerprint: termsFingerprintOf(profile),
         },
       });
+      // 印のある journal の配備: 注文の行に、印（`evidence: 1`）と、この注文で署名に使う署名者を書く（設計 §2.4。昇格の時の `created` 行そのもの）。
+      // 上流の offer（`upstreamOffer`）と URL（`url`）は、発行の時に署名の口へ渡す値そのもの（発行は、この行の値を渡し、照らし合わせもこの行の値と比べる）。
+      const record = outboundSigner === undefined ? plain : { ...plain, handover: { ...(plain["handover"] as Record<string, unknown>), evidence: 1, outboundSigner } };
       // 書く前に、store の専用の復元が読める形であることを確かめる（読めない行を控えに置かない）。
-      if (handoverFieldsOf(JSON.parse(JSON.stringify(record)) as Record<string, unknown>).handover === undefined) {
+      if (unpaidFieldsOf(JSON.parse(JSON.stringify(record)) as Record<string, unknown>).handover === undefined) {
         return refuse({ kind: "handover_unavailable", reason: "record_invalid" });
       }
       await stop("order_before_record", paymentId);
@@ -731,7 +790,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
         return refuse({ kind: "handover_unavailable", reason: "ledger_write_failed" });
       }
       const written = ledger.get(quoteId);
-      const stored = written === undefined ? undefined : handoverFieldsOf(written.record).handover;
+      const stored = written === undefined ? undefined : unpaidFieldsOf(written.record).handover;
       if (written === undefined || stored === undefined) return refuse({ kind: "handover_unavailable", reason: "ledger_write_failed" });
       await stop("order_after_record", paymentId);
       // 応答（設計 §4 の 8）: 控えに書いた行を読み戻した値から組む。
@@ -753,6 +812,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
 
   async function open(input: HandoverOpenInput): Promise<HandoverOpenResult> {
     if (closed) return { kind: "handover_unavailable", reason: "closed" };
+    if (evidenceMissing) return { kind: "handover_unavailable", reason: "inbound_unavailable" };
     const orderDigest = handoverOrderDigestOf(input.principalId, input.order);
     if (orderDigest === undefined) return { kind: "invalid_order" };
     return withOrder(orderDigest, async () => {
@@ -789,6 +849,9 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
    * ────────────────────────────────────────────────────────────────────────────── */
 
   /** journal への追記。書けなければ `JournalWriteError`（実行を閉じ、先の段へ進まない。設計 §8）。 */
+  /** 1 つの注文の行を書く口（既定は store の追記。確かめ直しの操作は、store から受けた自分だけの口を使う: `runObservationRecovery`）。 */
+  type RowWriter = (event: string, patch: Readonly<Record<string, unknown>>) => Promise<void>;
+
   async function journalAppend(paymentId: string, event: string, patch: Readonly<Record<string, unknown>>): Promise<void> {
     try {
       await store.append(paymentId, event, patch);
@@ -823,7 +886,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     // 方式（x402 / MPP）・`pay`・入口の名前が注文と同じプロファイルだけ。上流が MPP なら、その方式の rail と `handover.tempo` があること。
     if (profile === undefined || (profile.rail === "mpp") !== (recorded.rail === "mpp") || profile.pay !== recorded.pay || profile.entry !== handoverEntryOf(recorded)) return undefined;
     if (profile.rail === "mpp" && (deps.outboundMpp === undefined || handover.tempo === undefined)) return undefined;
-    return recorded.termsFingerprint === fingerprintOf(handoverAuthoritativeTermsOf(profile, handover)) ? profile : undefined;
+    return recorded.termsFingerprint === termsFingerprintOf(profile) ? profile : undefined;
   }
 
   /** adapter の同期の `preflight`（設計 §5.1 の 3 (c)）。通れば `undefined`、落ちれば固定の理由。 */
@@ -953,6 +1016,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     // 2. 上流の読み直し（2 回目）: 宛先ホストの枠 → `discover` → 保存した上流の offer と完全一致、`issueBy` の内、設定の指紋。
     const parsed = parseUpstreamUrl(recorded.url, { denyHosts });
     if (!parsed.ok) return undelivered("offer_unavailable");
+    // `parsed.url` は `recorded.url` そのもの（`parseUpstreamUrl` は正準でない入力を拒み、受けた文字列をそのまま返す。`tests/unit/upstream-url.test.ts`）。
     const host = gate.admitHost(parsed.host);
     if (!host.ok) {
       note?.(`handover upstream re-read before issuance was not admitted by the destination gate (paymentId=${paymentId})`);
@@ -1012,6 +1076,14 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     // 返金の保留（`docs/refund-design.md` §6.3）: 予約していない = 署名は作られていない。未発行の終端にする（`unknown` ではない）。
     if (reserved === "held") return undelivered("refund_hold");
     if (reserved === "collision") return unknown("handover_issuance_duplicate", "none");
+    if (reserved !== "reserved" && evidence !== undefined) {
+      // 印のある journal の注文: 予約の行を、発行してよい条件（述語の 2 か所目。記録の reducer）が止めた。行は 1 バイトも書いていない（注文の記録に
+      // 予約の行が無い）ので、未発行の終端にする（設計 §3 の表: 予約の所で止めたら `paid_undelivered`）。止める理由が無いのに書けなかった時は下の `unknown`。
+      const blockers = store.issuanceBlockersFor(paymentId);
+      if (blockers !== undefined && blockers.length > 0 && store.markedOrderOf(paymentId)?.rows.includes("handover_issuance_reserved") === false) {
+        return undelivered(blockers.includes("assumption_broken") ? "source_evidence_assumption" : "handover_issuance_blocked");
+      }
+    }
     if (reserved !== "reserved") return unknown("handover_issuance_unknown");
     await stop("issue_after_reservation", paymentId);
 
@@ -1308,9 +1380,271 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     })();
   }
 
+  /* ──────────────────────────────────────────────────────────────────────────────
+   * 受信の証拠の確かめと行（印のある journal の配備だけ。設計 §2.3・§2.4、タスク P-T5b）
+   * ────────────────────────────────────────────────────────────────────────────── */
+
+  /** 証拠を縛る注文（束縛の行のある、印のある journal の注文）。無ければ `undefined`。 */
+  function orderRefOf(paymentId: string): OrderRef | undefined {
+    const bound = store.markedOrderOf(paymentId)?.bound;
+    return evidence === undefined || bound === undefined ? undefined : { deploymentId: evidence.deploymentId, paymentId, bound };
+  }
+
   /**
-   * 設計 §5.1 の 6〜10（読み直し 1 回目 → `source_pending` → verify → 予算の予約 → 期限 → settle → `source_settled`）と、発行の呼び出し。
-   * **結び付けの行が journal にある注文だけ**に呼ぶ。7 の前で戻るときは必ず `source_failed {not_sent}` を書く（§5.1 の 11）。
+   * 前提の崩れ（X）を見た時の、配備の停止（設計 §2.4: 止める条件を見つけたら、**先に**その行を書く。呼ぶ側は、この後に注文の行を書く）。
+   * 順（柵 → 印 → 行）は store の 1 つの操作（`recordDeploymentHalt`）: 柵は同期に立ち（崩れを返した所 `confirmWithinBudget` が先に立てている）、
+   * 次に停止の印のファイルを durable に書き（追記の列を通らない）、その後に止める行を追記する。印は行が書けた後も残る（次の起動は、停止の行が
+   * 在っても無くても拒まれる。解くのは運用者だけ: P-T5c）。行にできない崩れ（崩れを見た block が正準の形でない）・書けなかった行は、印だけが残る。
+   * **残る穴（そのまま書く）**:
+   * - 印も行も書けなかった時は、止まるのはこのプロセスの間だけ。その事実は診断の口（`note`）へ出す（注文の id だけ。値・URL・秘密は出さない）。
+   * - 崩れを見てから印が durable になるまでの間に落ちた時は、印も行も残らない。購入の確かめの途中なら、その注文の `source_acknowledged` が残るので、
+   *   再起動の後は回復の柵（`store.recoveryPending`）が配備を止め、確かめ直し（`recoverObservations`）が同じ確かめをやり直す。
+   * - それでも残るもの: 落ちた時から確かめ直しまでの間に、実装が**替えられて戻された**時。確かめ直しは崩れを見ない。読み手が見るのは次の 3 つだけ:
+   *   (1) 起動時の検査（`startupCheck`）= その時の頭の block（hash に固定）での実装の slot の値。(2) 確かめの時の anchor（その時の頭）・取り込みの block・
+   *   その親の block（それぞれ hash に固定）での実装の slot の値。(3) 取り込みの block **だけ**の proxy の `Upgraded` の log（`eth_getLogs` を block の hash で）。
+   *   それ以外の block の `Upgraded` の log は、範囲を取って読まない。よって、取り込みの block とその親より後の block で替えて、確かめ直しの anchor より
+   *   前に戻した変更は、見えない。取り込みの見直し（`recheckInclusion`）の途中で落ちた時も、回復の柵が立つ（見直しの対象になりうる注文の全てを、
+   *   起動のたびに確かめ直す: `store.recoveryCandidates` の (b)）。
+   * - 印も行も残せなかった（`process_only`）時は、崩れを見た注文に何も書かない（`source_acknowledged` を跡として残す）。それでも理由が
+   *   `source_evidence_assumption` の行が、停止の行の無いまま journal に残った時（柵に止められたほかの注文の行など）は、次の起動が拒まれる
+   *   （`markedUnrecordedHaltOf` → `halt_unrecorded`）。
+   */
+  async function recordHalt(paymentId: string, halt: AssumptionHalt): Promise<"recorded" | "marker" | "process_only"> {
+    if (evidence === undefined) return "process_only";
+    const held = await store.recordDeploymentHalt(() => {
+      const row = haltPayloadOf(halt, { expectedImplementation: evidence.settings.expectedImplementation, paymentId });
+      if (row.kind === "unwritable") return undefined;
+      if (row.kind === "reported_inconsistent") note?.(`handover evidence assumption broke with an inconsistent report (paymentId=${paymentId}); recording the halt without the observed value`);
+      return row.patch;
+    });
+    if (held === "marker") note?.(`handover halt row could not be journaled (paymentId=${paymentId}); a halt marker was written and the Router will not start again until an operator releases it`);
+    if (held === "process_only") {
+      note?.(`handover halt row could not be journaled and the halt marker could not be written (paymentId=${paymentId}); issuance stays halted for this process only: do not restart before an operator has verified the deployment`);
+    }
+    return held;
+  }
+
+  /**
+   * 証拠の確かめを、時間の決まり（設計 §2.3 の進め方）で繰り返す。**注文の鍵の中で呼ぶこと**（確かめと、その直後の行の書き込みを、注文ごとに直列にする）。
+   * - 「まだ」（読めない・深さが足りない・確かめ直しが読めない）は失敗にしない: `pollMs` 待って、**最初から**確かめ直す（前の観測を持ち越さない）。
+   * - 観測に使える時間（`budgetMs − searchReserveMs`）を過ぎたら、最初の hash が読めなくても探索へ進む（`search: "now"`）。
+   * - **探索の取り分を守る**: 観測の段（`if_unrelated`）の確かめに渡す期限は、観測に使える時間の終わり（`observeUntil`）まで。全体の期限は渡さない
+   *   （遅い読み取りが、探索の取り分を食わない）。観測の段の中の探索が、その期限に切られて不完全で終わった時は、探索の段（全体の期限）でやり直す。
+   *   期限を過ぎて返った**成功**の読み取りを捨てるのは読み手と応答の表の仕事（タスク P-T6）。ここは期限を渡すだけ。`search: "now"` の 1 回の確かめの中の
+   *   最初の観測には、別の期限を渡せない（確かめは 1 つの期限を取る）。
+   * - 全体の時間（`budgetMs`）が尽きても「まだ」なら、諦める（`recheck_pending`）。回数にも上限を置く（時計が進まなくても終わる）。
+   * - 停止（X）を見たら、**何も待たずに**停止の柵を立てる（`store.raiseHaltBarrier`）。止める行の追記は呼ぶ側が続けて行う（`recordHalt`）が、その追記が
+   *   列に並んでいる間に、別の注文の書きかけの行が書き終わって鍵へ進めるので、柵が先。
+   * 返すのは、`pending` でない結果（確かめた・停止・進めない）。読み手が投げた時（配線の誤り）は `undefined`。
+   */
+  async function confirmWithinBudget(ref: OrderRef, transaction: string, firstSearch: "if_unrelated" | "now"): Promise<Exclude<SettlementOutcome, { kind: "pending" }> | { readonly kind: "gave_up" } | undefined> {
+    if (evidence === undefined) return undefined;
+    const { reader, settings, monotonicNow } = evidence;
+    const startedAt = monotonicNow();
+    const observeUntil = startedAt + settings.budgetMs - settings.searchReserveMs;
+    const deadlineAt = startedAt + settings.budgetMs;
+    const maxAttempts = Math.ceil(settings.budgetMs / settings.pollMs) + 2;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const search = firstSearch === "now" || monotonicNow() >= observeUntil ? "now" : "if_unrelated";
+      const until = search === "now" ? deadlineAt : observeUntil;
+      let outcome: SettlementOutcome;
+      try {
+        outcome = await confirmSettlement(reader, settlementExpectationOf(ref, { confirmations: settings.confirmations, logWindowBlocks: settings.logWindowBlocks }), { transaction, deadlineAt: until, search });
+      } catch {
+        return undefined;
+      }
+      if (outcome.kind === "halt") store.raiseHaltBarrier();
+      // 観測の段の期限に切られた探索（不完全）は、結果にしない: 探索の段でやり直す。
+      const cutByPhase = search !== "now" && outcome.kind === "unresolved" && outcome.code === "search_incomplete" && monotonicNow() >= observeUntil;
+      if (outcome.kind !== "pending" && !cutByPhase) return outcome;
+      const at = monotonicNow();
+      if (at >= deadlineAt) return { kind: "gave_up" };
+      await sleep(Math.max(1, Math.min(settings.pollMs, (search === "now" ? deadlineAt : observeUntil) - at)));
+      // 待った後に時間が残っていなければ、読みに行かない（期限の切れた読み取りの「読めない」を、探索の不完全と取り違えない）。
+      if (monotonicNow() >= deadlineAt) return { kind: "gave_up" };
+    }
+    return { kind: "gave_up" };
+  }
+
+  /**
+   * `source_acknowledged` の後: 証拠を確かめ、通った時だけ `source_settled rv:3` を書く（設計 §2.3）。**注文の鍵の中で呼ぶこと。**
+   * - 確かめた証拠は、その直後のこの 1 回の書き込みのためだけに使う（保存・持ち越し・遅らせて使わない。間に待ちを置かない）。
+   * - 行を書く時に、記録の reducer が発行してよい条件（述語の 1 か所目）を、書こうとする行を合わせて確かめる。止められたら `unknown`（設計 §3 の表）。
+   * - 停止（X）は、先に `deployment_halted`、次にこの注文の `unknown`。進めない結果（食い違い・不完全な探索・見つからない・確かめ直しの食い違い）と、
+   *   時間が尽きた「まだ」は `unknown`（理由つき）。再 settle も再発行もしない。
+   * 返すのは、`source_settled` を書けたか。
+   */
+  async function confirmAndRecordSettlement(
+    paymentId: string,
+    ackTxRef: string,
+    patch: Readonly<Record<string, unknown>>,
+    mode: "purchase" | "recovery" = "purchase",
+    write: RowWriter = (event, row) => store.append(paymentId, event, row),
+  ): Promise<boolean> {
+    const stopWith = async (payload: Readonly<Record<string, unknown>>): Promise<boolean> => {
+      try {
+        await write("unknown", { ...payload, ...patch });
+      } catch {
+        throw new JournalWriteError();
+      }
+      return false;
+    };
+    const unresolvedWith = (reason: EvidenceUnknownReason): Promise<boolean> => stopWith(unknownPayloadOf(reason));
+    // 再起動の後の確かめ直し（`recoverObservations`）: 確かめが**最後まで走らなかった**結果（読み手が無い・投げた、時間が尽きた、探索が不完全、
+    // 探索の候補がまだ決まらない）では、何も書かない（注文は `source_acknowledged` のまま = 回復の柵が残る。次の確かめ直しがやり直す）。
+    // 走り切らなかった確かめは、崩れを見落としうる。
+    const unfinished = (reason: "source_evidence_unavailable" | "recheck_pending" | "search_incomplete" | "search_candidate_pending"): Promise<boolean> =>
+      mode === "recovery" ? Promise.resolve(false) : reason === "source_evidence_unavailable" ? stopWith({ outcome: "unknown", reason }) : unresolvedWith(reason);
+    const ref = orderRefOf(paymentId);
+    if (ref === undefined) return unfinished("source_evidence_unavailable");
+    const outcome = await confirmWithinBudget(ref, ackTxRef, "if_unrelated");
+    if (outcome === undefined) return unfinished("source_evidence_unavailable");
+    if (outcome.kind === "gave_up") return unfinished("recheck_pending");
+    if (outcome.kind === "halt") {
+      // 停止の印も止める行も残せなかった時は、この注文に**何も書かない**: `source_acknowledged` が、崩れを見たことの唯一の durable な跡になる
+      // （再起動の後、回復の柵がそこから立つ。ここで `unknown` を書くと、その跡を自分で消す）。このプロセスの間は、柵が止めている。
+      if ((await recordHalt(paymentId, outcome.halt)) === "process_only") return false;
+      return unresolvedWith("source_evidence_assumption");
+    }
+    if (outcome.kind === "unresolved") {
+      // （`recheck_pending` は証拠の core が返す符号ではない: 上の `gave_up` の時に、ここが使う。）
+      return outcome.code === "search_incomplete" || outcome.code === "search_candidate_pending" ? unfinished(outcome.code) : unresolvedWith(outcome.code);
+    }
+    try {
+      await write("source_settled", settledPayloadOf(outcome.evidence, ref));
+    } catch (error) {
+      if (error instanceof MarkedRowRefusedError) {
+        // 1 バイトも書いていない。発行してよい条件が止めた（別の注文が見た停止・返金の保留など）か、行が記録と合わない。
+        return stopWith({ outcome: "unknown", reason: error.violation === "issuance_blocked" ? (store.markedHalted ? "source_evidence_assumption" : "handover_issuance_blocked") : "source_evidence_refused" });
+      }
+      // 行が書けたか分からない。別の行を書こうとせず、発行へ進まない（帰結は再起動の後、残った行で決まる）。
+      note?.(`source_settled could not be journaled (paymentId=${paymentId}); answering unresolved`);
+      return false;
+    }
+    return store.statusOf(paymentId) === "source_settled";
+  }
+
+  /**
+   * 1 つの注文の、取り込みの見直し（設計 §2.4 の見届けのうち、外れと別名の付け替えの行。見届けの巡回・格上げ・決着・閉じるは P-T5c）。
+   * 確かめと行の書き込みを、注文の鍵の中で直列に行う 1 つの操作:
+   * 1. 今の取り込みの取引を最初の hash にして、探索つきで確かめる。確かめた取り込みが今の取り込みと同じなら、何も書かない。
+   * 2. 違う取り込みを**確かめた**時だけ（読めない・見つからない・食い違いでは外さない）、`source_displaced { lost: 今の取り込み }` を書く。
+   * 3. 新しく確かめ直し、通った直後に `source_realiased { inclusion, previous }` を書く（1 の証拠は、間に行を書いたので使わない）。
+   * 既に外れている注文（2 の後で止まった）は 3 から。停止（X）は `deployment_halted` を書く。発行の同一性（予約の鍵）は束縛の行から作るので、
+   * 付け替えても変わらない（署名は高々 1 回のまま）。
+   */
+  function recheckInclusion(paymentId: string): Promise<HandoverInclusionRecheck> {
+    const orderDigest = store.byPaymentId(paymentId)?.handover?.orderDigest;
+    if (closed || evidence === undefined || orderDigest === undefined) return Promise.resolve("unavailable");
+    return withOrder(orderDigest, async () => {
+      // 柵のもとの注文は、確かめ直しの操作（`recoverObservations`）だけが見直す（ここからは行を書けない: 行の門 `recovery_owned`）。
+      if (store.openObservations.includes(paymentId)) return "unavailable";
+      return (await recheckWithinOrder(paymentId)).result;
+    });
+  }
+
+  /**
+   * 取り込みの見直しの中身（**注文の鍵の中で呼ぶこと**）。行は `write` で書く（既定は store の追記。確かめ直しの操作は、store から受けた自分だけの
+   * 追記の口を渡す）。`complete` は、確かめ直しの操作が、柵のもとの注文を済みにしてよいか: この呼び出しの中で、確かめが少なくとも 1 回、最後まで
+   * 走って崩れを見ず、**書こうとした行が全て書けた**時だけ真（変わらない・付け替えた・外れを記録して付け替えの確かめがまだ）。行を書けなかった時
+   * （外れの行でも付け替えの行でも）と、「外れたまま」で 1 回も走り切っていない時は偽。
+   */
+  async function recheckWithinOrder(paymentId: string, write: RowWriter = (event, patch) => store.append(paymentId, event, patch)): Promise<{ readonly result: HandoverInclusionRecheck; readonly complete: boolean }> {
+    let observed = false;
+    const answer = (result: HandoverInclusionRecheck, complete = false): { readonly result: HandoverInclusionRecheck; readonly complete: boolean } => ({ result, complete });
+    if (closed) return answer("unavailable");
+    const before = store.markedOrderOf(paymentId);
+    const ref = orderRefOf(paymentId);
+    const previous: MarkedInclusion | undefined = before?.alias;
+    if (before === undefined || ref === undefined || previous === undefined || before.reconciled !== undefined) return answer("unavailable");
+    /** 確かめた直後の、付け替えの行の中身（確かめた証拠からだけ作る。`previous` は今の取り込み）。 */
+    const confirmOnce = async (): Promise<{ readonly inclusion: MarkedInclusion; readonly previous: MarkedInclusion } | "halted" | "pending"> => {
+      const outcome = await confirmWithinBudget(ref, previous.txRef, "now");
+      if (outcome === undefined || outcome.kind === "gave_up" || outcome.kind === "unresolved") return "pending";
+      if (outcome.kind === "halt") {
+        await recordHalt(paymentId, outcome.halt);
+        return "halted";
+      }
+      observed = true;
+      return realiasedPayloadOf(outcome.evidence, ref, previous) as { readonly inclusion: MarkedInclusion; readonly previous: MarkedInclusion };
+    };
+    const same = (a: MarkedInclusion, b: MarkedInclusion): boolean => a.txRef === b.txRef && a.blockNumber === b.blockNumber && a.blockHash === b.blockHash && a.logIndex === b.logIndex;
+    try {
+      if (!before.displaced) {
+        const seen = await confirmOnce();
+        if (seen === "halted" || seen === "pending") return answer(seen);
+        if (same(seen.inclusion, previous)) return answer("unchanged", true);
+        await write(SOURCE_DISPLACED_EVENT, { lost: { ...seen.previous } });
+      }
+      // 外れの行を書いた後は、前の確かめを使わない: 新しく確かめ、その直後に付け替えの行を書く。
+      const fresh = await confirmOnce();
+      if (fresh === "halted") return answer("halted");
+      // 付け替えの確かめがまだ: この呼び出しで外れを確かめて記録していれば済み（`observed`）。外れたままで来て 1 回も走り切っていなければ、済みでない。
+      if (fresh === "pending") return answer("displaced", observed);
+      await write(SOURCE_REALIASED_EVENT, fresh);
+      return answer("realiased", true);
+    } catch {
+      // 行を書けなかった（拒まれた・追記の失敗）。今の行の状態で答える（済みにはしない: `complete` は偽）。
+      note?.(`handover inclusion recheck could not journal a row (paymentId=${paymentId})`);
+      return answer(store.markedOrderOf(paymentId)?.displaced === true ? "displaced" : "pending");
+    }
+  }
+
+  /**
+   * 確かめの済んでいない注文の確かめ直し（タスク P-T5b。**この 1 つの操作だけ**が行う）。対象は `store.openObservations`（起動で読み込んだ行の終わりの
+   * `store.recoveryCandidates`）の 2 種類:
+   * - **取り込みの見直しの対象だった注文**（`source_settled` があり、決着が無い。発行済み・未発行で終わった注文も含む）: 見直し（`recheckInclusion` の中身）を
+   *   最後まで走らせる。変わらない・付け替えた・外れを記録した → 済み（プロセスの記憶。行は見直しが書くものだけ）。読めない・対象でない → 残る。
+   *   停止（X）→ 柵 → 停止の印 → `deployment_halted`。その注文の発行は懸かっていないが、見直しが見たかもしれない崩れは配備の全体に掛かる。
+   * - **購入の確かめの途中だった注文**（下）: 前のプロセスが
+   * `source_acknowledged` の後・結果の行の前に落ちた注文。落ちた確かめが前提の崩れ（X）を見ていたかもしれないので、済むまで回復の柵
+   * （`store.recoveryPending`）が配備の全体を止めている。注文ごとに、購入と同じ鍵の中で、同じ確かめ（`confirmAndRecordSettlement` →
+   * `confirmSettlement`）を、同じ時間の決まりで走らせ、ふつうの行を書く:
+   * - 確かめた → `source_settled rv:3`、続けて `paid_undelivered`（受信は成立・未発行。落ちた試みの発行はやり直さない: 設計 §2.4 の再起動の表）。
+   * - 進めない結果（食い違い・見つからない・候補の食い違い・決まらない候補）→ `unknown`（購入の時と同じ理由）。
+   * - 停止（X）→ 柵 → 停止の印 → `deployment_halted` → この注文の `unknown`（購入の時と同じ）。次の起動は印で拒まれる。
+   * - 走り切らなかった（読めない・時間が尽きた・探索が不完全・探索の候補がまだ決まらない）→ **何も書かない**。注文は `source_acknowledged` のままで、柵は残る（閉じる側に倒す）。
+   * 起動時に、受付を開く前に 1 度呼ぶ（`openMainnetRouter`）。残った注文は、見届け（P-T5c）が続けて呼んで進める。
+   */
+  function recoverObservations(): Promise<HandoverObservationRecovery> {
+    const report = (): HandoverObservationRecovery => ({ open: store.openObservations.length, halted: store.markedHalted });
+    // 確かめ直しは 1 つずつ（同時に呼ばれた 2 つ目は、1 つ目の後に、残りだけを見る）。
+    return withKey("handover-observation-recovery", async (): Promise<HandoverObservationRecovery> => {
+      if (closed || evidence === undefined) return report();
+      for (const paymentId of store.openObservations) {
+        // 止まっている配備では確かめない（停止が既に全てを止めている。柵は残る: 停止を解いた後の起動が、確かめ直しから始める）。
+        if (store.markedHalted) break;
+        const orderDigest = store.byPaymentId(paymentId)?.handover?.orderDigest;
+        if (orderDigest === undefined) continue;
+        // 注文の鍵の中で、store の持ち主の印の下で走らせる（その間だけ、この注文の行を書ける。済んだ注文は `run` が呼ばれない）。
+        await withOrder(orderDigest, () =>
+          store.runObservationRecovery(paymentId, async (kind, write): Promise<boolean> => {
+            if (closed) return false;
+            // この注文の行は、store から受けた `write`（この 1 回の確かめ直しだけの追記の口）で書く。ほかの所の追記は、行の門が拒む。
+            // 取り込みの見直し: 済みにするのは、確かめが走り切って崩れを見ず、書こうとした行が全て書けた時だけ（`complete`）。
+            if (kind === "inclusion") return (await recheckWithinOrder(paymentId, write)).complete;
+            const ackTxRef = store.markedOrderOf(paymentId)?.ackTxRef;
+            if (ackTxRef === undefined) return false;
+            try {
+              if (!(await confirmAndRecordSettlement(paymentId, ackTxRef, {}, "recovery", write))) return false;
+              await write("paid_undelivered", { outcome: "not_sent", reason: OBSERVATION_CONFIRMED_AFTER_RESTART_REASON });
+            } catch {
+              // 行を書けなかった。今の行の状態のまま（済んでいなければ柵が残る）。
+              note?.(`handover observation recovery could not journal a row (paymentId=${paymentId})`);
+            }
+            return false;
+          }),
+        );
+      }
+      return report();
+    });
+  }
+
+  /**
+   * 設計 §5.1 の 6〜10 と、発行の呼び出し。**結び付けの行が journal にある注文だけ**に呼ぶ。7 の前で戻るときは必ず `source_failed {not_sent}` を書く（§5.1 の 11）。
+   * - testnet（証拠の道の無い core）: 読み直し 1 回目 → `source_pending` → verify → 予算の予約 → 期限 → settle → `source_settled` → 発行。
+   * - 印のある journal の配備（証拠の道）: 読み直し 1 回目 → `source_pending` → verify → 予算の予約 → 期限 → settle → 成功の応答を `source_acknowledged` →
+   *   chain の証拠の確かめ（書く直前の確かめ直しまで）→ `source_settled rv:3` → 発行。各段の前に、決済の述語（停止など）を確かめる。
    */
   async function settleLeg(
     paymentId: string,
@@ -1362,11 +1696,38 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     }
     await stop("purchase_after_reread", paymentId);
 
+    /**
+     * 決済を止める理由（印のある journal の注文だけ。止めなければ `undefined`）。行だけから作る store の述語（`settlementBlockersFor`）をそのまま使う:
+     * 受け付け（`source_pending` を書く前）と、続き（verify・予算の予約・settle を呼ぶ直前）。別の注文が見た停止も、ここで止まる。
+     */
+    const settlementStop = (stage: "admission" | "continuation"): string | undefined => {
+      if (evidence === undefined) return undefined;
+      const blockers = store.settlementBlockersFor(paymentId, stage);
+      if (blockers === undefined) return "settlement_blocked";
+      if (blockers.length === 0) return undefined;
+      return blockers.includes("assumption_broken") ? "source_evidence_assumption" : "settlement_blocked";
+    };
+
     // 7. `source_pending`（**verify の前**。ここから先で止まれば、再起動の後は受信レグ `unknown`: verify を送ったかもしれない）。
-    await journalAppend(paymentId, "source_pending", {});
+    if (evidence === undefined) {
+      await journalAppend(paymentId, "source_pending", {});
+    } else {
+      const refused = settlementStop("admission");
+      if (refused !== undefined) return notSent(refused);
+      try {
+        await store.append(paymentId, "source_pending", {});
+      } catch (error) {
+        // 1 バイトも書かずに断った行（署名者の入れ替え・決済の述語）は、journal の失敗とは別に扱う: 外へは何も送っていないので「送っていない」で終える。
+        if (error instanceof OutboundSignerChangedError) return notSent("outbound_signer_changed");
+        if (error instanceof MarkedRowRefusedError) return notSent("settlement_blocked");
+        throw new JournalWriteError();
+      }
+    }
     await stop("purchase_after_source_pending", paymentId);
 
-    // 8. verify（ここで初めて credential が Router の外へ出る）。
+    // 8. verify（ここで初めて credential が Router の外へ出る）。印のある journal の注文は、呼ぶ直前に決済の述語（続き）をもう一度見る。
+    const beforeVerify = settlementStop("continuation");
+    if (beforeVerify !== undefined) return notSent(beforeVerify);
     let verified: InboundVerifyResult;
     try {
       verified = await inbound.rail.verify(offer, credential, { routeId: intent.routeId });
@@ -1401,6 +1762,9 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
       return at >= recorded.acceptBy || at >= offer.extra.expiresAt * 1000;
     };
     if (pastSettleDeadline()) return stoppedBeforeSettle("approval_expired");
+    // 印のある journal の注文: 予算の予約の行を書く前に、決済の述語（続き）を見る（行は reducer も同じ述語で確かめる。先に見るのは、拒まれる行で予算を止めないため）。
+    const beforeBudget = settlementStop("continuation");
+    if (beforeBudget !== undefined) return stoppedBeforeSettle(beforeBudget);
 
     // 9. 予算の予約: 検査 → 行 `handover_budget_reserved` → 加算を同じ mutex の中で。資金の無い署名は verify で落ちるので、ここへ来ない。
     let reserved;
@@ -1421,6 +1785,9 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
 
     // 10. 期限（settle を呼ぶ直前）→ settle → `source_settled`。予約は戻さない（通算で回復しない）。
     if (pastSettleDeadline()) return stoppedBeforeSettle("approval_expired");
+    // 印のある journal の注文: settle を呼ぶ直前に、決済の述語（続き）をもう一度見る（買い手の資金を、発行できない配備へ動かさない）。
+    const beforeSettle = settlementStop("continuation");
+    if (beforeSettle !== undefined) return stoppedBeforeSettle(beforeSettle);
     let settled: unknown;
     try {
       settled = await inbound.rail.settle(offer, credential, { routeId: intent.routeId });
@@ -1438,6 +1805,35 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     }
     const txRef = isRecord(settled) ? settled["txRef"] : undefined;
     const eventId = isRecord(settled) ? settled["eventId"] : undefined;
+    if (evidence !== undefined) {
+      /*
+       * 印のある journal の注文（設計 §2.3・§2.4、タスク P-T5b）: facilitator の成功の応答は **証拠ではない**。成功の応答だけを `source_acknowledged` に書き、
+       * chain の証拠を確かめてから `source_settled rv:3` を書く。
+       *
+       * P-T6 の継ぎ目: facilitator の応答の表（成功・拒否・不明の全ての形と、その扱い）は P-T6 が決める。ここが成功として受ける形は 1 つだけ
+       *（`outcome` が `settled` で、取引の hash が小文字の 32 バイトの hex）。それ以外の形は、知らない形として `unknown` のまま（発行に進まない）。
+       *
+       * **P-T6 までの一時の例外（そのまま書く）**: (1) 上の `outcome === "rejected"` は、応答の表に照らさずに `source_failed {rejected}` にする
+       *（「支払いは起きなかった」を facilitator の言葉だけで書く。発行には進まないが、実際には載っていた支払いの見届けは P-T5c・表は P-T6）。
+       * (2) 今の受信の adapter は、表に合わない応答を成功の形に直して返すことがある（この core からは見分けられない）。どちらの場合も、発行は
+       * chain の証拠だけが決める（成功の形でも、証拠が通らなければ `source_settled` を書かない）。mainnet の本番の入口は P-T13 まで閉じている。
+       */
+      if (!(outcome === "settled" && typeof txRef === "string" && ACK_TX_HASH.test(txRef))) {
+        await journalAppend(paymentId, "unknown", { outcome: "none", reason: "source_settle_unknown", ...precisePatch });
+        return done();
+      }
+      try {
+        await store.append(paymentId, SOURCE_ACKNOWLEDGED_EVENT, { ackTxRef: txRef, kind: "success" });
+      } catch {
+        // 成功の応答を記録できなかった。別の行を書こうとせず、先へ進まない（帰結は再起動の後、残った行で決まる）。
+        note?.(`source_acknowledged could not be journaled (paymentId=${paymentId}); answering unresolved`);
+        return done();
+      }
+      await stop("purchase_after_acknowledged", paymentId);
+      if (!(await confirmAndRecordSettlement(paymentId, txRef, precisePatch))) return done();
+      await stop("purchase_after_settle", paymentId);
+      return issue(paymentId, recorded, profile, inbound);
+    }
     if (outcome === "settled" && typeof txRef === "string" && txRef !== "") {
       try {
         await store.append(paymentId, "source_settled", { txRef, ...(typeof eventId === "string" && eventId !== "" ? { eventId } : {}), ...refundSettlePatch(settled) });
@@ -1459,7 +1855,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     const promoted = found.kind === "promoted" ? found.intent : undefined;
     const unpaid = found.kind === "unpaid" ? found.quote : undefined;
     const paymentId = promoted !== undefined ? promoted.paymentId : (unpaid as LedgerQuote).paymentId;
-    const recorded = promoted !== undefined ? promoted.handover : handoverFieldsOf((unpaid as LedgerQuote).record).handover;
+    const recorded = promoted !== undefined ? promoted.handover : unpaidFieldsOf((unpaid as LedgerQuote).record).handover;
     const refuseWith = (reason: HandoverNotAcceptedReason, disclosures: readonly HandoverDisclosure[], presentedValidBefore?: number): HandoverPurchaseResult => ({
       kind: "payment_not_accepted",
       reason,
@@ -1502,6 +1898,9 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
       return stateOfPromoted(promoted);
     }
     if (digest === undefined) return refuse("credential_mismatch");
+    // 印のある journal の配備: 束縛の行（正準の形。authorization の 8 つの欄 + digest + payer）を、verify・settle の前に作る。作れない credential は受けない。
+    const boundRow = evidence === undefined ? undefined : markedBoundRowOf(digest, presented, { network: offer.network, asset: offer.asset });
+    if (evidence !== undefined && boundRow === undefined) return refuse("credential_mismatch");
     const inbound = deps.inbound[recorded.profileId];
     if (inbound === undefined) return { kind: "handover_unavailable", reason: "inbound_unavailable" };
     const credential: PaymentCredential = {
@@ -1511,6 +1910,17 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     };
 
     try {
+      if (promoted !== undefined && bound !== undefined && boundRow !== undefined) {
+        /*
+         * 印のある journal の注文の続き（束縛の後・`source_pending` の前に止まった注文への、同じ credential の再送）。決済の試みは、束縛の行を
+         * **書いた要求**のもの（試みの持ち主）。この要求は持ち主ではない（前の要求は終わったか、プロセスが落ちた）ので、verify・settle・発行を起こさず、
+         * 今の状態を返す。決着・閉じる行のある注文も同じ（続きを進めない）。止まった注文を終わらせるのは見届け（P-T5c）。
+         * 同じ credential かは、store の束縛の行と全ての欄を比べて決める（`bindMarkedCredential` の `continuation`）。1 つでも違えば衝突。
+         */
+        const again = await store.bindMarkedCredential(paymentId, boundRow);
+        if (again !== "continuation") return { kind: "credential_conflict", view: handoverViewOf(promoted, now()) };
+        return stateOfPromoted(promoted);
+      }
       if (promoted !== undefined && bound !== undefined) {
         // §5.5 の再開（結び付けの後・`source_pending` の前に止まった）: この要求の lease をそのまま使い、保管の枠を取り直してから 6 へ。
         // 期限・設定・手元の検査が外れた、枠が取れない → `source_failed {not_sent}`。
@@ -1535,6 +1945,11 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
           if (!stored) releaseVault(paymentId);
         }
       }
+
+      // 印のある journal の配備: 停止の中では、新しい決済の試みを始めない（何も書かない。束縛の行も、記録の reducer が同じ述語で拒む）。
+      if (evidence !== undefined && store.markedHalted) return { kind: "handover_unavailable", reason: "halted" };
+      // 回復の柵の中でも始めない（何も書かない。束縛の行は store の行の門が同じ決まりで拒む）。
+      if (evidence !== undefined && store.recoveryPending) return { kind: "handover_unavailable", reason: "recovery_pending" };
 
       // 3. 手元の検査（最初の credential）。落ちれば結び付けない・外へ送らない・何も書かない。
       const checked = await localChecks(recorded, inbound, offer, credential, presented);
@@ -1562,14 +1977,41 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
           if (store.handoverByOrderDigest(orderDigest).kind !== "none" || store.byPaymentId(paymentId) !== undefined || store.byQuoteId(unpaid.quoteId) !== undefined) {
             return { kind: "handover_unavailable", reason: "ledger_conflict" };
           }
-          await journalAppend(paymentId, "created", unpaid.record);
+          if (evidence === undefined) {
+            await journalAppend(paymentId, "created", unpaid.record);
+          } else {
+            try {
+              await store.append(paymentId, "created", unpaid.record);
+            } catch (error) {
+              // 署名者の入れ替え（前の署名者で作った未払いの注文）: 1 バイトも書かずに断られた。journal の失敗とは別に扱い、注文の条件が
+              // 今の配備のものでない、と答える（昇格させない・結び付けない・外へ送らない）。
+              if (error instanceof OutboundSignerChangedError) return refuse("quote_changed", checked.validBefore);
+              throw new JournalWriteError();
+            }
+          }
           const created = store.byPaymentId(paymentId);
           if (created === undefined || created.handover === undefined || created.handover.orderDigest !== orderDigest || created.status !== "created") throw new JournalWriteError();
           ledger.markPromoted(unpaid.quoteId);
           await stop("purchase_after_created", paymentId);
         }
         // 昇格の `created` だけがあって結び付きの無い注文（§5.5）は、`created` を書き直さず結び付けだけを書く。
-        await journalAppend(paymentId, "source_credential_bound", { digest, payer: presented.authorization.from, validBefore: checked.validBefore });
+        if (boundRow === undefined) {
+          await journalAppend(paymentId, "source_credential_bound", { digest, payer: presented.authorization.from, validBefore: checked.validBefore });
+        } else {
+          // 印のある journal の注文: authorization の持ち主を、store の同じ列の中で原子的に決める（設計 §2.5）。verify・settle の前。
+          const owner = await store.bindMarkedCredential(paymentId, boundRow);
+          if (owner === "credential_conflict") {
+            // 持ち主が別の注文（同じ authorization を別の注文に出した）。何も書いていない・外へ送らない。
+            const current = store.byPaymentId(paymentId);
+            return current === undefined ? { kind: "handover_unavailable", reason: "journal_unavailable" } : { kind: "credential_conflict", view: handoverViewOf(current, now()) };
+          }
+          if (owner === "unavailable") {
+            if (store.markedHalted) return { kind: "handover_unavailable", reason: "halted" };
+            throw new JournalWriteError();
+          }
+          // 束縛の行を書いたこの要求だけが、決済の試みの持ち主。それ以外（続き）は進めない。
+          if (owner !== "bound") return stateNow(paymentId);
+        }
         if (store.byPaymentId(paymentId)?.boundCredential?.digest !== digest) throw new JournalWriteError();
         await stop("purchase_after_bound", paymentId);
         const settledLeg = await settleLeg(paymentId, recorded, profile, inbound, credential);
@@ -1592,6 +2034,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
 
   async function purchase(input: HandoverPurchaseInput): Promise<HandoverPurchaseResult> {
     if (closed) return { kind: "handover_unavailable", reason: "closed" };
+    if (evidenceMissing) return { kind: "handover_unavailable", reason: "inbound_unavailable" };
     const orderDigest = handoverOrderDigestOf(input.principalId, input.order);
     if (orderDigest === undefined) return { kind: "invalid_order" };
     // 実行中の購入の計数（`docs/refund-design.md` §6.2 の 7）: `created` のまま上流を読みに行く間も数える。
@@ -1656,6 +2099,8 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore {
     retrieve,
     ownsPayment,
     purchase,
+    recheckInclusion,
+    recoverObservations,
     // 再起動の照合（設計 §8）。済んだ印は保管の数え直し（`vault.recount`）で、`createOrder`・`purchase` はそれを見て受付を開く。
     reconcile,
     async close(): Promise<void> {

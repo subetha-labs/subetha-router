@@ -19,6 +19,10 @@ import {
   chainDigestNext,
   chainDigestOfHeader,
   compareCheckpoint,
+  haltMarkerOfText,
+  haltMarkerPathOf,
+  haltMarkerTextOf,
+  type HaltMarkerCause,
   isIsoInstant,
   journalCheckpointOf,
   journalHeaderLine,
@@ -626,7 +630,11 @@ export type MainnetJournalRefusal =
   | "checkpoint_malformed"
   | "checkpoint_wrong_deployment"
   | "checkpoint_journal_shorter"
-  | "checkpoint_digest_mismatch";
+  | "checkpoint_digest_mismatch"
+  | "halt_marker_present"
+  | "halt_marker_unreadable"
+  /** 行の中に、前提の崩れを見た跡があるのに、停止の行が効いていない（`markedUnrecordedHaltOf`。行の中身の検査つきの開き方が返す）。 */
+  | "halt_unrecorded";
 
 /** 印のある journal を開かない（起動しない）。journal と控えには 1 バイトも書いていない。値（パス・id）は文言に出さない。 */
 export class MainnetJournalRefusedError extends Error {
@@ -756,7 +764,11 @@ async function readRegularFile(fs: DurableFs, file: string, expected: DurableSta
  * はここで重なりとして見える。解決したパス（解決した親 + 設定の名前）か、違反の種類を返す。印のある journal の操作は全て、この解決したパスから作る
  * （lock・一時ファイル・ディレクトリの fsync。字面の `path.join` は symlink の後の `..` を別のディレクトリに読んでしまう）。
  */
-async function resolvedPathsOf(fs: DurableFs, journalPath: string, checkpointPath: string): Promise<{ readonly journal: string; readonly checkpoint: string; readonly lock: string } | "missing" | "not_directory" | "overlap"> {
+async function resolvedPathsOf(
+  fs: DurableFs,
+  journalPath: string,
+  checkpointPath: string,
+): Promise<{ readonly journal: string; readonly checkpoint: string; readonly lock: string; readonly haltMarker: string } | "missing" | "not_directory" | "overlap"> {
   let journalDir: string;
   let checkpointDir: string;
   try {
@@ -772,8 +784,67 @@ async function resolvedPathsOf(fs: DurableFs, journalPath: string, checkpointPat
   const journal = path.join(journalDir, path.basename(journalPath));
   const checkpoint = path.join(checkpointDir, path.basename(checkpointPath));
   if (journalNamesProblemOf(journal, checkpoint) !== undefined) return "overlap";
-  return { journal, checkpoint, lock: journalLockPathOf(journal) };
+  return { journal, checkpoint, lock: journalLockPathOf(journal), haltMarker: haltMarkerPathOf(checkpoint) };
 }
+
+/**
+ * 停止の印（`haltMarkerPathOf`）を書く唯一の関数。排他の一時ファイル → fd の fsync → link（上書きしない）→ 一時ファイルを消す → ディレクトリの fsync。
+ * - 一時ファイルの名前が既に在った（`EEXIST`）時は、印が在ることにはしない: 新しい名前で作り直す（`HALT_MARKER_TEMP_ATTEMPTS` 回まで。尽きたら投げる）。
+ * - 「既に印が在る」と読むのは、**印の名前への link** が `EEXIST` で断られた時だけ（最初の印が残る。上書きしない）。
+ * - どの道でも、返る前に、印の名前に在るものがこの配備の正準の印であることを読んで確かめる（`haltMarkerRefusalOf` = 起動が読むのと同じ読み方）。
+ *   確かめられなければ投げる（書けたことにしない）。投げたら、印が durable かは分からない。
+ */
+async function writeHaltMarkerDurably(fs: DurableFs, markerPath: string, deploymentId: string, cause: HaltMarkerCause): Promise<void> {
+  const text = haltMarkerTextOf({ v: 1, deploymentId, at: new Date().toISOString(), cause });
+  let temp: string | undefined;
+  for (let attempt = 0; attempt < HALT_MARKER_TEMP_ATTEMPTS && temp === undefined; attempt += 1) {
+    try {
+      temp = (await writeTempDurably(fs, markerPath, "init", text)).temp;
+    } catch (error) {
+      if ((error as { code?: unknown }).code !== "EEXIST") throw error;
+    }
+  }
+  if (temp === undefined) throw new Error("the halt marker's temporary file could not be created under a fresh name");
+  try {
+    await fs.link(temp, markerPath);
+  } catch (error) {
+    // 印の名前が既に在る時だけ受ける（下で、それが正準の印であることを確かめる）。
+    if ((error as { code?: unknown }).code !== "EEXIST") {
+      await fs.unlink(temp).catch(() => undefined);
+      throw error;
+    }
+  }
+  await fs.unlink(temp).catch(() => undefined);
+  await fs.fsyncDir(path.dirname(markerPath));
+  if ((await haltMarkerRefusalOf(fs, markerPath, deploymentId)) !== "halt_marker_present") throw new Error("the halt marker could not be verified after writing");
+}
+
+/** 停止の印の一時ファイルを、新しい名前で作り直す回数の上限。 */
+const HALT_MARKER_TEMP_ATTEMPTS = 3;
+
+/**
+ * 停止の印があるか（起動と初期化の前に読む）。無ければ `undefined`。在れば拒否の理由: この配備の正準の印なら `halt_marker_present`、それ以外
+ * （普通のファイルでない・読めない・正準の形でない・別の配備の印）は `halt_marker_unreadable`。どちらでも起動しない（読めない印を「無い」と読まない）。
+ */
+async function haltMarkerRefusalOf(fs: DurableFs, markerPath: string, deploymentId: string): Promise<"halt_marker_present" | "halt_marker_unreadable" | undefined> {
+  const stat = await fs.lstat(markerPath);
+  if (stat === undefined) return undefined;
+  try {
+    // 普通のファイルでない名前（ディレクトリ・symlink など）は、`readRegularFile` が `not_file` で返す。
+    const bytes = await readRegularFile(fs, markerPath, stat);
+    if (bytes === "missing" || bytes === "not_file") return "halt_marker_unreadable";
+    const marker = haltMarkerOfText(bytes.toString("utf8"));
+    return marker !== undefined && marker.deploymentId === deploymentId ? "halt_marker_present" : "halt_marker_unreadable";
+  } catch {
+    return "halt_marker_unreadable";
+  }
+}
+
+const HALT_MARKER_DETAIL: Readonly<Record<"halt_marker_present" | "halt_marker_unreadable", string>> = Object.freeze({
+  halt_marker_present:
+    "a halt marker exists next to the checkpoint: an evidence assumption broke (the halt row may or may not be in the journal). The Router does not start until an operator verifies the deployment, records the release and removes the marker",
+  halt_marker_unreadable: "something exists at the halt marker name next to the checkpoint but it is not this deployment's canonical halt marker; the Router does not start until an operator inspects it",
+});
 
 /** 進み具合の控えの今の所（同期が済んだ行まで）と、次の行の同期。追記の列の中でだけ呼ぶ（行は 1 つずつ進む）。 */
 class CheckpointWriter {
@@ -831,6 +902,11 @@ export interface MainnetJournal extends Journal {
   prepareRow(entry: JournalAppend): PreparedRow;
   /** `prepareRow` の写しのバイト列を書く（間に別の行が書かれていれば、1 バイトも書かずに拒む）。 */
   appendPrepared(prepared: PreparedRow): Promise<void>;
+  /**
+   * 停止の印（`haltMarkerPathOf`）を durable に書く。前提の崩れを見た時に、store が、止める行の追記より先に呼ぶ（行が書けた後も印は残る。journal の
+   * 追記が使えなくなった後でも書ける: 別のファイル）。印が在る間、次の起動は拒まれる。消す口は持たない。投げたら、印が残ったかは分からない。
+   */
+  writeHaltMarker(cause: HaltMarkerCause): Promise<void>;
 }
 
 /** 印のある journal か（`openMainnetJournal` が開いたものだけが真）。 */
@@ -844,8 +920,17 @@ class FileMainnetJournal extends FileJournal implements MainnetJournal {
   readonly startup: "equal" | "ahead";
   readonly #checkpoint: CheckpointWriter;
   readonly #failure: { value: MarkedAppendFailure | undefined };
+  readonly #writeHaltMarker: (cause: HaltMarkerCause) => Promise<void>;
 
-  constructor(sink: RowSink, lock: FileHandle, records: JournalRecord[], checkpoint: CheckpointWriter, header: JournalHeader, startup: "equal" | "ahead") {
+  constructor(
+    sink: RowSink,
+    lock: FileHandle,
+    records: JournalRecord[],
+    checkpoint: CheckpointWriter,
+    header: JournalHeader,
+    startup: "equal" | "ahead",
+    writeHaltMarker: (cause: HaltMarkerCause) => Promise<void>,
+  ) {
     const failure: { value: MarkedAppendFailure | undefined } = { value: undefined };
     super(sink, lock, records, {
       checkpoint,
@@ -857,6 +942,11 @@ class FileMainnetJournal extends FileJournal implements MainnetJournal {
     this.header = header;
     this.startup = startup;
     this.#checkpoint = checkpoint;
+    this.#writeHaltMarker = writeHaltMarker;
+  }
+
+  writeHaltMarker(cause: HaltMarkerCause): Promise<void> {
+    return this.#writeHaltMarker(cause);
   }
 
   syncedCheckpoint(): JournalCheckpoint {
@@ -943,7 +1033,7 @@ export async function openMainnetJournal(options: OpenMainnetJournalOptions): Pr
   const journalPath = resolved.journal;
   const checkpointPath = resolved.checkpoint;
   // 管理されるディレクトリの中には置かない（lock を取る前・回復の前に。実際のディレクトリの同一性で）。
-  const managedConflict = await managedStorageConflictOf(fs, [journalPath, checkpointPath, resolved.lock], options.managedStorage);
+  const managedConflict = await managedStorageConflictOf(fs, [journalPath, checkpointPath, resolved.lock, resolved.haltMarker], options.managedStorage);
   if (managedConflict !== undefined) throw new MainnetJournalRefusedError("paths_invalid", managedStorageMessageOf(managedConflict));
   const journalStat = await fs.lstat(journalPath);
   if (journalStat === undefined) throw journalMissing();
@@ -960,6 +1050,10 @@ export async function openMainnetJournal(options: OpenMainnetJournalOptions): Pr
     // （控えの置き換えが lock のファイルを差し替え、別の Router が新しいファイルで lock を取れてしまう）。追記・回復の前に確かめる。
     const lockStat = await fs.fstat(lock);
     if (sameFile(lockStat, journalStat) || sameFile(lockStat, checkpointStat)) throw new MainnetJournalRefusedError("paths_invalid", "the journal lock file is the journal or the checkpoint");
+    // 停止の印が在れば起動しない（lock の中で読む: 動いている Router が印を書くのは lock を持っている間だけ。journal を開く前・回復の書き込みの前）。
+    // 前提の崩れを見たのに止める行を書けなかった配備は、起動時の検査が通っても、崩れが無かったことにはならない（解くのは運用者だけ。記録 §4）。
+    const haltMarker = await haltMarkerRefusalOf(fs, resolved.haltMarker, expected.deploymentId);
+    if (haltMarker !== undefined) throw new MainnetJournalRefusedError(haltMarker, HALT_MARKER_DETAIL[haltMarker]);
     try {
       // 作らずに開く（`O_CREAT` なし、symlink は辿らない）。lstat の後に消えていたら同じ拒否。
       handle = await fs.open(journalPath, "append");
@@ -1038,7 +1132,7 @@ export async function openMainnetJournal(options: OpenMainnetJournalOptions): Pr
       },
       close: () => fs.close(journalHandle),
     };
-    return new FileMainnetJournal(sink, lock, records, writer, header, outcome);
+    return new FileMainnetJournal(sink, lock, records, writer, header, outcome, (cause) => writeHaltMarkerDurably(fs, resolved.haltMarker, header.deploymentId, cause));
   } catch (error) {
     try {
       if (handle !== undefined) await fs.close(handle);
@@ -1085,8 +1179,12 @@ export async function initMainnetJournalFiles(options: {
   const journalPath = resolved.journal;
   const checkpointPath = resolved.checkpoint;
   // 管理されるディレクトリの中には作らない（何かを書く前に。実際のディレクトリの同一性で）。
-  const managedConflict = await managedStorageConflictOf(fs, [journalPath, checkpointPath, resolved.lock], options.managedStorage);
+  const managedConflict = await managedStorageConflictOf(fs, [journalPath, checkpointPath, resolved.lock, resolved.haltMarker], options.managedStorage);
   if (managedConflict !== undefined) throw new MainnetJournalRefusedError("paths_invalid", managedStorageMessageOf(managedConflict));
+  // 停止の印が在る置き場所には作らない（印は、前の journal の配備が前提の崩れを見た印。止める行が書けたかは問わない。新しい journal で印を無かったことにしない）。形は見ない: 名前が在れば拒む。
+  if ((await fs.lstat(resolved.haltMarker)) !== undefined) {
+    throw new JournalInitRefusedError("halt_marker_exists", "a halt marker exists next to the checkpoint path (a previous journal's deployment observed a broken evidence assumption); nothing was written: an operator must resolve and remove it first");
+  }
   if ((await fs.lstat(journalPath)) !== undefined) throw new JournalInitRefusedError("journal_exists", "a journal already exists at the journal path");
   if ((await fs.lstat(checkpointPath)) !== undefined) throw new JournalInitRefusedError("checkpoint_exists", CHECKPOINT_WITHOUT_JOURNAL);
   // 検査の後に別の誰かが作っていても、link は上書きしない（`EEXIST` を同じ拒否にする）。
@@ -1219,9 +1317,9 @@ async function removeCreatedCheckpoint(fs: DurableFs, checkpointPath: string, cr
 /** 初期化の道具が上書きを拒んだ（何も書いていない）。 */
 export class JournalInitRefusedError extends Error {
   readonly code = "journal_init_refused";
-  readonly reason: "journal_exists" | "checkpoint_exists";
+  readonly reason: "journal_exists" | "checkpoint_exists" | "halt_marker_exists";
 
-  constructor(reason: "journal_exists" | "checkpoint_exists", detail: string) {
+  constructor(reason: "journal_exists" | "checkpoint_exists" | "halt_marker_exists", detail: string) {
     super(`journal init refused (${reason}): ${detail}`);
     this.name = "JournalInitRefusedError";
     this.reason = reason;

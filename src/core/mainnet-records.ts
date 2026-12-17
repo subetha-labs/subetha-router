@@ -47,6 +47,71 @@ export function journalLockPathOf(journalPath: string): string {
 }
 
 /**
+ * 停止の印のファイルの名前（控えと同じディレクトリ。`<控えの名前>.halted`）。名前を作るのはこの 1 つの関数だけ。
+ * 前提の崩れ（設計 §2.4 の X）を見た時に、止める行（`deployment_halted`）より**先に**作る。止める行が書けた後も残る（印が在ることは、行が書けなかった
+ * ことを意味しない: 行が在るかは journal を読む）。在る間、Router は起動しない
+ * （`openMainnetJournal`）・初期化の道具は作らない（`initMainnetJournalFiles`）。Router は消さない（消すのは、止めている間の運用者の操作だけ）。
+ * 控えの親に置くので、管理されるディレクトリの親の規則（`managedStorageProblemOf`）がそのまま覆う（この名前そのものも、同じ規則の対象に入れる）。
+ */
+export function haltMarkerPathOf(checkpointPath: string): string {
+  return path.join(path.dirname(checkpointPath), `${path.basename(checkpointPath)}.halted`);
+}
+
+/**
+ * 停止の印を書いた時の事情。ふつうは `observed_row_pending`: 前提の崩れを見た直後、止める行を追記する**前**に書いた（行がその後に書けたかは、印からは
+ * 分からない: journal を読む）。残りは、その最初の書き込みが失敗し、止める行も残せなかった後の 2 度目の書き込み: 止める行を作れなかった
+ * （`row_unbuildable`）、追記が 1 バイトも書かずに拒まれた（`row_refused`）、行の書き込みが失敗した（`row_write_failed`。行は残っているかもしれない）、
+ * 行は書けたが控えの同期が済まなかった（`checkpoint_sync_failed`）。
+ */
+export type HaltMarkerCause = "observed_row_pending" | "row_unbuildable" | "row_refused" | "row_write_failed" | "checkpoint_sync_failed";
+
+const HALT_MARKER_CAUSES: readonly HaltMarkerCause[] = ["observed_row_pending", "row_unbuildable", "row_refused", "row_write_failed", "checkpoint_sync_failed"];
+
+/**
+ * 再起動の後の確かめ直し（`HandoverCore.recoverObservations`）が支払いを確かめた時に、`source_settled` の直後に書く `paid_undelivered` の理由。
+ * 受信は確かめたが、落ちた試みの発行はやり直さない（設計 §2.4 の再起動の表: 決済も発行もやり直さない。見届けが引き取る）。
+ */
+export const OBSERVATION_CONFIRMED_AFTER_RESTART_REASON = "source_confirmed_after_restart";
+
+/** 停止の印の中身（秘密・URL・注文の値は入れない）。 */
+export interface HaltMarker {
+  readonly v: 1;
+  readonly deploymentId: string;
+  /** 書いた時刻（ISO）。 */
+  readonly at: string;
+  readonly cause: HaltMarkerCause;
+}
+
+/** 値としての停止の印の検査（欄の集合と各欄の形）。 */
+export function haltMarkerOf(value: unknown): HaltMarker | undefined {
+  if (!isPlainObject(value) || !exactKeys(value, ["v", "deploymentId", "at", "cause"])) return undefined;
+  const { v, deploymentId, at, cause } = value;
+  if (v !== 1) return undefined;
+  if (typeof deploymentId !== "string" || !DEPLOYMENT_ID.test(deploymentId)) return undefined;
+  if (typeof at !== "string" || !isIsoInstant(at)) return undefined;
+  const known = HALT_MARKER_CAUSES.find((candidate) => candidate === cause);
+  if (known === undefined) return undefined;
+  return Object.freeze({ v: 1, deploymentId, at, cause: known });
+}
+
+/** 停止の印のファイルのバイト列（1 行。改行で終わる。欄の順は固定）。 */
+export function haltMarkerTextOf(marker: HaltMarker): string {
+  return `${JSON.stringify({ v: marker.v, deploymentId: marker.deploymentId, at: marker.at, cause: marker.cause })}\n`;
+}
+
+/** 停止の印のファイルを読む: `haltMarkerTextOf` の出力と 1 文字も違わない時だけ受ける。違えば `undefined`。 */
+export function haltMarkerOfText(text: string): HaltMarker | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  const marker = haltMarkerOf(parsed);
+  return marker !== undefined && haltMarkerTextOf(marker) === text ? marker : undefined;
+}
+
+/**
  * 一時ファイルの種類: 控えの置き換え（`cp`）と、初期化の新しいファイル（`init`）。名前は書くたびに乱数（16 桁の hex）で、排他に作る（既にある名前には書かない）。
  */
 export type JournalTempKind = "cp" | "init";
@@ -76,8 +141,12 @@ export function isJournalTempNameOf(target: string, kind: JournalTempKind, name:
 export function journalNamesProblemOf(journalPath: string, checkpointPath: string): string | undefined {
   const names = [journalPath, checkpointPath, journalLockPathOf(journalPath)];
   if (new Set(names).size !== names.length) return "the journal, its lock and the checkpoint must be different paths";
-  for (const owner of [journalPath, checkpointPath]) {
-    for (const other of names) {
+  // 停止の印の名前（`haltMarkerPathOf`）は、ほかのどのファイルにも使わせない（journal や lock がその名前なら、起動の度に「印がある」と読む）。
+  const marker = haltMarkerPathOf(checkpointPath);
+  if (names.includes(marker)) return "the journal and its lock must not take the name of the checkpoint's halt marker";
+  const all = [...names, marker];
+  for (const owner of [journalPath, checkpointPath, marker]) {
+    for (const other of all) {
       if (other === owner || path.dirname(other) !== path.dirname(owner)) continue;
       if (TEMP_KINDS.some((kind) => isJournalTempNameOf(owner, kind, path.basename(other)))) return "the journal, its lock and the checkpoint must not have the form of a temporary file name of one another";
     }
@@ -119,7 +188,8 @@ export interface ManagedStorage {
  * 同一性（dev・ino）で照らす（`journal.ts`）。
  */
 export function managedStorageProblemOf(journalPath: string, checkpointPath: string, managed: readonly ManagedStorage[]): string | undefined {
-  const files = [journalPath, checkpointPath, journalLockPathOf(journalPath)].map((file) => path.resolve(file));
+  // 停止の印（`haltMarkerPathOf`）も同じ規則に入れる（その名前で部品がディレクトリを作ると、印が書けない・起動の度に「印がある」と読む）。
+  const files = [journalPath, checkpointPath, journalLockPathOf(journalPath), haltMarkerPathOf(checkpointPath)].map((file) => path.resolve(file));
   for (const storage of managed) {
     // 「ファイルがディレクトリそのものか、その下」= ディレクトリがファイルそのもの・親・親の祖先。
     if (files.some((file) => isSameOrInside(file, path.resolve(storage.dir)))) return managedStorageMessageOf(storage);
@@ -504,6 +574,12 @@ export interface EvidenceOrderFacts {
   readonly refundHold: boolean;
   /** 配備の全体の停止の中（`deployment_halted` の後、`deployment_halt_released` の前）。 */
   readonly deploymentHalted: boolean;
+  /**
+   * 回復の柵の中（動いている store だけが立てる。行だけから作る時は無い）: 前のプロセスが、証拠の確かめの途中（`source_acknowledged` の後・結果の行の前）で
+   * 落ちた注文があり、その確かめ直しがまだ済んでいない。落ちた確かめが前提の崩れ（X）を見ていたかもしれないので、済むまで配備の全体を止める
+   * （記録した停止とは別の理由 `recovery_pending` で答える）。
+   */
+  readonly recoveryPending?: boolean;
 }
 
 export type IssuanceBlocker =
@@ -515,6 +591,7 @@ export type IssuanceBlocker =
   | "reconciled_canceled"
   | "reconciled_paid_finalized"
   | "assumption_broken"
+  | "recovery_pending"
   | "refund_hold"
   | "closed";
 
@@ -531,6 +608,7 @@ export function issuanceBlockersOf(facts: EvidenceOrderFacts): readonly Issuance
   if (facts.reconciled === "canceled") blockers.push("reconciled_canceled");
   if (facts.reconciled === "paid_finalized") blockers.push("reconciled_paid_finalized");
   if (facts.deploymentHalted) blockers.push("assumption_broken");
+  if (facts.recoveryPending === true) blockers.push("recovery_pending");
   if (facts.refundHold) blockers.push("refund_hold");
   if (facts.closed) blockers.push("closed");
   return blockers;
@@ -550,12 +628,13 @@ export function mayIssue(facts: EvidenceOrderFacts): boolean {
  *
  * どちらでも、配備の全体の停止の中では進めない（買い手の資金を、発行できない配備へ動かさない）。
  */
-export type SettlementBlocker = "assumption_broken" | "closed" | "reconciled" | "already_pending" | "already_acknowledged" | "already_rejected";
+export type SettlementBlocker = "assumption_broken" | "recovery_pending" | "closed" | "reconciled" | "already_pending" | "already_acknowledged" | "already_rejected";
 export type SettlementStage = "admission" | "continuation";
 
 export function settlementBlockersOf(facts: EvidenceOrderFacts, stage: SettlementStage): readonly SettlementBlocker[] {
   const blockers: SettlementBlocker[] = [];
   if (facts.deploymentHalted) blockers.push("assumption_broken");
+  if (facts.recoveryPending === true) blockers.push("recovery_pending");
   if (facts.closed) blockers.push("closed");
   if (facts.reconciled !== undefined) blockers.push("reconciled");
   if (stage === "admission" && facts.pending && !facts.acknowledged && !facts.settled && !facts.rejected) blockers.push("already_pending");
@@ -1028,7 +1107,34 @@ export type MarkedViolation =
   /** 署名する文の `from` が、この注文の `created` の署名者と違う。 */
   | "signer_mismatch"
   /** `signingDigest` が、行の中の文から計算し直した値（`handover_authorization`）・署名の前の記録の値（`handover_issued`）と違う。 */
-  | "signing_digest";
+  | "signing_digest"
+  /**
+   * 生きた追記だけ: 回復の柵のもとの注文（確かめ直しの済んでいない注文）の行を、確かめ直しの操作でない所が書こうとした。確かめずに柵を下ろさせない
+   * （記録の reducer は返さない: store の行の門だけが返す）。
+   */
+  | "recovery_owned";
+
+/**
+ * **行だけから**: 前提の崩れを見た跡（理由が `source_evidence_assumption` の、注文を終わらせる行）があるのに、行の終わりで停止が効いておらず、
+ * 跡の後に解除も無い。崩れを見たのに、止める行も停止の印も残せなかった配備の跡（タスク P-T5b）。真なら起動しない
+ * （`openCheckedMainnetJournal` が `halt_unrecorded` で拒む。印と同じ扱い: 解くのは運用者）。
+ * - 行の終わりで停止の行が効いていれば（跡の前でも後でも）、偽: 配備は行で止まっている（起動して、止まったまま。解くのは運用者の解除の行）。
+ * - 跡の後の `deployment_halt_released`（運用者が確かめて解いた）は、それより前の跡を解く。
+ */
+export function markedUnrecordedHaltOf(records: readonly { readonly event: string; readonly patch: Readonly<Record<string, unknown>> }[]): boolean {
+  let halted = false;
+  let suspect = false;
+  for (const record of records) {
+    if (record.event === DEPLOYMENT_HALTED_EVENT) halted = true;
+    else if (record.event === DEPLOYMENT_HALT_RELEASED_EVENT) {
+      halted = false;
+      suspect = false;
+    } else if (ASSUMPTION_TRACE_EVENTS.includes(record.event) && record.patch["reason"] === "source_evidence_assumption") suspect = true;
+  }
+  return suspect && !halted;
+}
+/** 前提の崩れの跡になりうる行（崩れを見た注文の `unknown` と、見た停止の柵に止められたほかの注文の `source_failed`・`paid_undelivered`）。 */
+const ASSUMPTION_TRACE_EVENTS: readonly string[] = ["unknown", "source_failed", "paid_undelivered"];
 
 export type MarkedStep = { readonly ok: true; readonly ledger: MarkedLedger } | { readonly ok: false; readonly violation: MarkedViolation };
 
@@ -1041,6 +1147,14 @@ const CREDENTIAL_EXPIRED_EVENT = "handover_credential_expired";
 /** 発行の道の行（注文が終端の後は受けない）。見届けの行（外れ・別名・閉じる・決着・格上げ）は終端の後も受ける。 */
 const ISSUANCE_PATH_EVENTS: ReadonlySet<string> = new Set([SOURCE_CREDENTIAL_BOUND_EVENT, "source_pending", "handover_budget_reserved", SOURCE_ACKNOWLEDGED_EVENT, "source_settled", "handover_issuance_reserved", "handover_authorization", "handover_issued", ...STATUS_EVENTS]);
 const RULES: ReadonlyMap<string, RowRule> = new Map(EVIDENCE_ROW_RULES.map((entry) => [entry.event, entry]));
+
+/**
+ * 注文の決済・証拠・発行・見届けの行か（鎖の表の行と、状態を終わらせる行）。回復の柵のもとの注文には、確かめ直しの操作だけがこれらを書く
+ * （store の行の門）。保管の期限の行（`handover_credential_expired`）と返金の行は入らない（確かめの状態を変えない）。
+ */
+export function isMarkedObservationRow(event: string): boolean {
+  return RULES.has(event) || STATUS_EVENTS.includes(event);
+}
 
 const TX_HASH = /^0x[0-9a-f]{64}$/;
 const DIGEST_HEX = /^[0-9a-f]{64}$/;
@@ -1438,12 +1552,15 @@ export function markedIssuanceQueueOf(
   ledger: MarkedLedger,
   statusOf: (paymentId: string) => InternalStatus | undefined,
   refundHeld: (paymentId: string, txRefs: readonly string[]) => boolean,
+  liveFactsOf?: (paymentId: string) => EvidenceOrderFacts | undefined,
 ): readonly MarkedIssuanceWork[] {
   const work: MarkedIssuanceWork[] = [];
   for (const [paymentId, order] of ledger.orders) {
     const status = statusOf(paymentId);
     if (status !== "source_settled" || order.rows.includes("handover_issued")) continue;
-    work.push(Object.freeze({ paymentId, blockers: issuanceBlockersOf(markedOrderFactsOf(order, ledger.halt, status, refundHeld(paymentId, markedHoldIdentitiesOf(order)))) }));
+    // 動いている store は、鍵の直前の述語と同じ入力（`liveFactsOf`）を渡す: 行になっていない停止も、列と鍵の直前で同じに見える。行だけからの時は下の作り。
+    const facts = liveFactsOf?.(paymentId) ?? markedOrderFactsOf(order, ledger.halt, status, refundHeld(paymentId, markedHoldIdentitiesOf(order)));
+    work.push(Object.freeze({ paymentId, blockers: issuanceBlockersOf(facts) }));
   }
   return Object.freeze(work);
 }

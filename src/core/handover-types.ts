@@ -11,6 +11,7 @@
 
 import type { HandoverConfig } from "../config.js";
 import type { InboundOffer, InboundRail, OfferRefusalDetail } from "../ports/inbound.js";
+import type { EvidenceReader } from "../ports/evidence.js";
 import type { HandoverTempoRail } from "../ports/handover-outbound.js";
 import type { RecordAuthorization, SigningLastGuard } from "../ports/outbound.js";
 import type { IssuedCredentialProblem } from "../shared/eip3009.js";
@@ -195,7 +196,14 @@ export interface HandoverUnavailable {
     | "inbound_unavailable"
     | "outbound_unavailable"
     | "record_invalid"
-    | "journal_unavailable";
+    | "journal_unavailable"
+    /** 印のある journal の配備が、全体の停止の中（前提の崩れ。新しい注文も決済も始めない）。外への文言は P-T5c が決める。 */
+    | "halted"
+    /**
+     * 回復の柵の中（前のプロセスが証拠の確かめの途中で落ちた注文があり、その確かめ直しが済んでいない。記録した停止とは別の理由）。
+     * 新しい注文も決済も始めない。外への文言は P-T5c が決める。
+     */
+    | "recovery_pending";
 }
 
 /** 注文の作成の拒否（設計 §4。どれも 402 ではなく、何も記録しない）。 */
@@ -339,6 +347,7 @@ export type HandoverStopPoint =
   | "purchase_after_verify"
   | "purchase_after_budget"
   | "purchase_after_settle"
+  | "purchase_after_acknowledged"
   | "issue_after_release"
   | "issue_after_reread"
   | "issue_after_reservation"
@@ -352,7 +361,69 @@ export interface HandoverHooksForTest {
   readonly issueEntered?: (paymentId: string) => void;
 }
 
+/**
+ * 受信の証拠の道の部品（印のある journal の配備だけ。`docs/mainnet-public-i1-design.md` §2.3、タスク P-T5b）。これを渡した core だけが、
+ * 印のある行（`created` の印・束縛・`source_acknowledged`・`source_settled rv:3`・外れ・別名）を書く。
+ */
+export interface HandoverEvidenceDeps {
+  /** 読み取りの口（起動時の検査を通したもの。合成が確かめる）。 */
+  readonly reader: EvidenceReader;
+  /** journal の配備の識別子（16 バイトの小文字の hex）。 */
+  readonly deploymentId: string;
+  /** 設定の `inboundEvidence` の値（時間は ms）。 */
+  readonly settings: {
+    readonly confirmations: number;
+    readonly logWindowBlocks: number;
+    readonly pollMs: number;
+    readonly budgetMs: number;
+    readonly searchReserveMs: number;
+    readonly expectedImplementation: string;
+  };
+  /** 読み手の期限と同じ時計（単調。ms）。 */
+  readonly monotonicNow: () => number;
+  /** 待ち（既定は `setTimeout`）。 */
+  readonly sleep?: (ms: number) => Promise<void>;
+}
+
+/** 取り込みの見直し（`recheckInclusion`）の結果。 */
+export type HandoverInclusionRecheck =
+  /** 今の取り込みのまま（何も書いていない）。 */
+  | "unchanged"
+  /** 外れを記録し、新しい取り込みに付け替えた（`source_displaced` → `source_realiased`）。 */
+  | "realiased"
+  /** 外れを記録したが、付け替えはまだ（`source_displaced` だけ。次の見直しが続きを行う）。 */
+  | "displaced"
+  /** 読めない・決まらない（何も書いていない）。 */
+  | "pending"
+  /** 前提の崩れを見た（停止を記録した）。 */
+  | "halted"
+  /** 対象でない（印のある journal の注文でない・取り込みが無い・決着済み・証拠の道が無い・起動の確かめ直しがまだ済んでいない注文）。 */
+  | "unavailable";
+
+/** 見届けが使う、1 つの注文の取り込みの見直し（確かめと行の書き込みを、注文の鍵の中で直列に行う 1 つの操作）。 */
+export interface HandoverInclusionWitness {
+  recheckInclusion(paymentId: string): Promise<HandoverInclusionRecheck>;
+  /**
+   * 確かめの済んでいない注文の確かめ直し。**この 1 つの操作だけ**が行う。対象は、前のプロセスが落ちた時に確かめの途中だったかもしれない注文:
+   * `source_acknowledged` の後・結果の行の前に落ちた注文（購入の確かめ）と、決済が済んで決着の無い注文の全て（取り込みの見直し。発行済みも含む）。
+   * 起動時に、受付を開く前に 1 度呼ぶ。済まなかった注文が残れば回復の柵が残る（新しい仕事は受けない）ので、見届け（P-T5c）が続けて呼ぶ。
+   * 柵のもとの注文の行は、この操作だけが書ける（`recheckInclusion` は、その間 `unavailable` を返す）。止まっている配備では確かめない。
+   * 起動のたびの手間は、決済から決着までの間の注文の数に比例する（見届けが決着を書くまでは、決済した全ての注文）。
+   */
+  recoverObservations(): Promise<HandoverObservationRecovery>;
+}
+
+/** 確かめ直し（`recoverObservations`）の結果。 */
+export interface HandoverObservationRecovery {
+  /** まだ確かめの済んでいない注文の数（0 なら回復の柵は下りている）。 */
+  readonly open: number;
+  /** 配備が停止の中（確かめ直しが前提の崩れを見た、または前から止まっている）。 */
+  readonly halted: boolean;
+}
+
 export interface HandoverCoreDeps {
+  /** 受信の証拠の道（印のある journal の配備だけ。testnet では渡さない）。 */
+  readonly evidence?: HandoverEvidenceDeps | undefined;
   /** 設定の `handover` 節。 */
   readonly handover: HandoverConfig;
   /** 公開の base URL（末尾の `/` なし）。`resource.url` の組み立てに使う。 */
