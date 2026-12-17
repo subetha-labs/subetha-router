@@ -378,9 +378,15 @@ describe("鎖の違反（設計 §8 の「記録」）", () => {
   test("決着の条件: finalized は source_settled が要り、paid_finalized は source_settled が無いこと", () => {
     expectRefusedAtLast([...happyTo(1, "source_acknowledged"), reconciledRow(1, "finalized", inclusionOf(1, 0))], "reconcile_condition");
     expectRefusedAtLast([...happyTo(1, "source_settled"), reconciledRow(1, "paid_finalized", inclusionOf(1, 0))], "reconcile_condition");
-    // finalized は今の取り込みの確定だけ（別の取り込み・外れている間は受けない）。
+    // finalized は、外れていない注文では今の取り込みの確定だけ（別の取り込みは受けない）。
     expectRefusedAtLast([...happyTo(1, "source_settled"), reconciledRow(1, "finalized", inclusionOf(1, 1))], "reconcile_condition");
-    expectRefusedAtLast([...happyTo(1, "source_settled"), r(1, "source_displaced", { lost: inclusionOf(1, 0) }), reconciledRow(1, "finalized", inclusionOf(1, 0))], "reconcile_condition");
+    // P-T5c の決め: 外れた注文の finalized は、確定した取り込み（どの位置でも）を受け、別名をその取り込みに付け替えるが、外れたまま（発行は止まったまま）。
+    const displacedFinal = replay([...happyTo(1, "source_settled"), r(1, "source_displaced", { lost: inclusionOf(1, 0) }), reconciledRow(1, "finalized", inclusionOf(1, 1))]);
+    expect(displacedFinal.markedOrderOf(pid(1))?.displaced).toBe(true);
+    expect(displacedFinal.markedOrderOf(pid(1))?.alias?.txRef).toBe(inclusionOf(1, 1).txRef);
+    expect(displacedFinal.issuanceBlockersFor(pid(1))).toContain("displaced");
+    expect(displacedFinal.sourceDisclosureFor(pid(1))).toBe("unresolved");
+    expect(() => replay([...happyTo(1, "source_settled"), r(1, "source_displaced", { lost: inclusionOf(1, 0) }), reconciledRow(1, "finalized", inclusionOf(1, 0))])).not.toThrow();
     expect(() => replay([...happyTo(1, "source_settled"), reconciledRow(1, "finalized", inclusionOf(1, 0))])).not.toThrow();
     expect(() => replay([...happyTo(1, "source_acknowledged"), reconciledRow(1, "paid_finalized", inclusionOf(1, 0))])).not.toThrow();
     // 取り込みの欄: finalized・paid_finalized は必須、ほかは持たない。確定の anchor は取り込みより前でない。
@@ -742,6 +748,8 @@ describe("行ごとの条件", () => {
   test("閉じる行: 予約の後は無い、期限で閉じるのは決済の無い注文、決着で閉じるのは発行しない決着の後。閉じた後は決済に進まない", () => {
     expectRefusedAtLast([...happyTo(1, "handover_issuance_reserved"), r(1, "handover_closed", { reason: "expired_unsettled" })], "forbidden_predecessor");
     expectRefusedAtLast([...happyTo(1, "source_settled"), r(1, "handover_closed", { reason: "expired_unsettled" })], "status_conflict");
+    // P-T5c: 受け付けた（`source_acknowledged`）注文も期限では閉じない（払われたかもしれない。見届けの決着の後に `reconciled_without_settlement` で閉じる）。
+    expectRefusedAtLast([...happyTo(1, "source_acknowledged"), r(1, "handover_closed", { reason: "expired_unsettled" })], "status_conflict");
     expectRefusedAtLast([...happyTo(1, "source_credential_bound"), r(1, "handover_closed", { reason: "reconciled_without_settlement" })], "status_conflict");
     expectRefusedAtLast([...happyTo(1, "source_settled"), reconciledRow(1, "finalized", inclusionOf(1, 0)), r(1, "handover_closed", { reason: "reconciled_without_settlement" })], "status_conflict");
     expect(() => replay([...happyTo(1, "source_credential_bound"), reconciledRow(1, "canceled"), r(1, "handover_closed", { reason: "reconciled_without_settlement" })])).not.toThrow();
@@ -1401,6 +1409,13 @@ function candidatesOf(orders: OrderModel[], halted: number | undefined): Array<{
     if (o.stage >= 1 && !o.escalated && o.reconciled === undefined) add(r(o.n, "source_reconcile_escalated", { reason: "search_incomplete" }), 1, () => (o.escalated = true));
     if (o.stage >= 1 && o.reconciled === undefined) {
       if (o.stage >= 5 && !o.displaced) add(reconciledRow(o.n, "finalized", inclusionOf(o.n, o.aliasK)), 1, () => (o.reconciled = "finalized"));
+      // P-T5c: 外れた注文の finalized は、確定した別の取り込みを受けて別名を付け替える（外れたまま）。
+      if (o.stage >= 5 && o.displaced) {
+        add(reconciledRow(o.n, "finalized", inclusionOf(o.n, o.aliasK + 1)), 1, () => {
+          o.reconciled = "finalized";
+          o.aliasK += 1;
+        });
+      }
       if (o.stage < 5) add(reconciledRow(o.n, "paid_finalized", inclusionOf(o.n, 0)), 1, () => (o.reconciled = "paid_finalized"));
       add(reconciledRow(o.n, "unused_after_expiry"), 1, () => (o.reconciled = "unused_after_expiry"));
     }
@@ -1410,7 +1425,8 @@ function candidatesOf(orders: OrderModel[], halted: number | undefined): Array<{
         o.closed = true;
         end("closed")();
       };
-      if (o.stage < 5) add(r(o.n, "handover_closed", { reason: "expired_unsettled" }), 1, close);
+      // P-T5c: 期限で閉じるのは受け付け（`source_acknowledged`、段 4）の前だけ（受け付けた注文は見届けで決着してから閉じる）。
+      if (o.stage < 4) add(r(o.n, "handover_closed", { reason: "expired_unsettled" }), 1, close);
       if (o.reconciled !== undefined && o.reconciled !== "finalized") add(r(o.n, "handover_closed", { reason: "reconciled_without_settlement" }), 1, close);
     }
     if (o.stage === 8 && !o.expired) add(r(o.n, "handover_credential_expired"), 1, () => (o.expired = true));
@@ -1588,7 +1604,8 @@ describe("再起動: 各境・決着の後で同じ状態", () => {
     // 同じ行の列の写しの `recoveryCandidates` と同じ: 購入の確かめの途中だった注文（`source_acknowledged`）と、決済が済んで決着の無い注文
     // （取り込みの見直しの対象。発行済みも含む）。その時だけ、起動した store の述語の答えに `recovery_pending` が加わる。それを除けば、写しと同じ。
     const replay = IntentStore.replayMarked(secondJournal.records);
-    const interrupted = HAPPY.indexOf(last) >= HAPPY.indexOf("source_acknowledged");
+    // P-T5c のレビュー: 束縛の行があり決着の無い注文（見届けが観測する注文。回復の柵の (c)）も柵のもとに入る。
+    const interrupted = HAPPY.indexOf(last) >= HAPPY.indexOf("source_credential_bound");
     expect(replay.recoveryCandidates).toEqual(interrupted ? [pid(1)] : []);
     expect(replay.recoveryPending).toBe(false);
     expect(replay.openObservations).toEqual([]);

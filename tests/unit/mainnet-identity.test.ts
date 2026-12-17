@@ -442,6 +442,10 @@ describe("署名者の入れ替え（設計の D-R5 の 3）", () => {
     await rotatedJournal.close();
     // 対照: 同じ journal を前の署名者のままで開けば、決済に進める。
     const same = await loadLive(await workspace.open(config), A);
+    // P-T5c のレビュー: 束縛の行があり決着の無い注文は回復の柵の (c)。見届けの観測が 1 度済むまで決済に進めない（ここでは観測が済んだものとする）。
+    expect(same.openObservations).toEqual([pid(1)]);
+    await same.runObservationRecovery(pid(1), async (kind) => kind === "witness");
+    expect(same.recoveryPending).toBe(false);
     await same.append(pid(1), "source_pending", {});
     expect(same.statusOf(pid(1))).toBe("source_pending");
   });

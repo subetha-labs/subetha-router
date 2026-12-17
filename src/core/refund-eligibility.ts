@@ -459,6 +459,14 @@ export function refundDestinationSupported(network: string, to: string, recorded
   return evidencePayer !== undefined && sameAddress(network, evidencePayer.from, to);
 }
 
+/**
+ * 署名の印の直前の宛先の確かめ（§6.2 の 5）。印のある journal（`marked`）では、宛先は記録した払った者（束縛した authorization の `from`）だけ:
+ * 運用者の示した送り主（`evidence.payer`・申告の `inbound.from`）では代えない（P-T5c）。記録が無ければ署名させない。印の無い journal は今までどおり。
+ */
+export function refundSigningDestinationSupported(marked: boolean, network: string, to: string, recordedPayers: readonly (string | undefined)[], operatorPayer: RefundEvidence["payer"]): boolean {
+  return refundDestinationSupported(network, to, recordedPayers, marked ? undefined : operatorPayer);
+}
+
 export interface RefundRecord extends Omit<RefundPlan, "evidence"> {
   readonly refundId: string;
   readonly evidence: RefundEvidence;

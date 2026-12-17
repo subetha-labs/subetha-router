@@ -293,6 +293,7 @@ async function build(world: World, config: MainnetRuntimeConfig, journal: Mainne
     identity: real.identity,
     startupCheck: (deadlineAt) => real.startupCheck(deadlineAt),
     readAnchor: (kind, deadlineAt) => real.readAnchor(kind, deadlineAt),
+    readCanonicalBlock: (request) => real.readCanonicalBlock(request),
     observeTransaction: async (request) => {
       const nth = (observed.get(request.transaction) ?? 0) + 1;
       observed.set(request.transaction, nth);
@@ -477,6 +478,7 @@ function candidatesModelOf(records: readonly { readonly paymentId: string; reado
   const last = new Map<string, string>();
   const settled = new Set<string>();
   const reconciled = new Set<string>();
+  const bound = new Set<string>();
   const order: string[] = [];
   for (const record of records) {
     if (record.paymentId === DEPLOYMENT_ROW_ID) continue;
@@ -484,8 +486,10 @@ function candidatesModelOf(records: readonly { readonly paymentId: string; reado
     if (STATUS_ROWS.has(record.event)) last.set(record.paymentId, record.event);
     if (record.event === "source_settled") settled.add(record.paymentId);
     if (record.event === "source_reconciled") reconciled.add(record.paymentId);
+    if (record.event === "source_credential_bound") bound.add(record.paymentId);
   }
-  return order.filter((id) => last.get(id) === "source_acknowledged" || (settled.has(id) && !reconciled.has(id)));
+  // (c)（P-T5c のレビュー）: 束縛の行があり決着の無い注文（見届けが観測する注文）も入る。
+  return order.filter((id) => last.get(id) === "source_acknowledged" || (settled.has(id) && !reconciled.has(id)) || (bound.has(id) && !reconciled.has(id)));
 }
 
 /**
@@ -1190,15 +1194,27 @@ describe("載り直し（別名の付け替え）と再起動をまたいで、�
     expect(counted(again)).toMatchObject({ reservations: 0, key: 0 });
   });
 
-  test("読めない・見つからないだけでは外さない（別の取り込みを確かめた時だけ外す）", async () => {
+  test("読めないだけでは外さない。receipt が消え、完全な探索に代わりも無い時は外れを記録する（設計 §2.4 (A)。P-T5c の 2 回目のレビュー）", async () => {
     const rig = await start();
     const { created } = await buy(rig, 1);
     const id = created.paymentId;
     const alias = rig.store.markedOrderOf(id)!.alias!;
-    // 取引が消えた（どこにも載っていない）。
+    // 取引が消えた（どこにも載っていない）。読めない間は外さない。
     reorgFromTx(rig.world, alias.txRef, (old) => old.filter((entry) => entry.hash !== alias.txRef));
+    rig.probes.observeInstead = () => ({ kind: "not_yet", reason: "rpc_timeout" });
     expect(await rig.core.recheckInclusion(id)).toBe("pending");
     expect(eventsOf(rig, id)).toEqual([...HAPPY]);
+    delete rig.probes.observeInstead;
+    // 確定の anchor が取り込みの高さ + confirmations にまだ届かない間は、外さない（P-T5c の 3 回目のレビュー: 積極的な証拠の (i)）。
+    expect(await rig.core.recheckInclusion(id)).toBe("pending");
+    expect(eventsOf(rig, id)).toEqual([...HAPPY]);
+    rig.world.chain.mineMany(30);
+    settleTags(rig.world.chain);
+    // 確定の anchor の下で、取り込みの高さの block の hash が違い、receipt が無く、その高さを含む完全な探索に一致する候補が無い → 外れ
+    // （決済済みと言わない）。代わりは無いので付け替えない。
+    expect(await rig.core.recheckInclusion(id)).toBe("displaced");
+    expect(eventsOf(rig, id)).toEqual([...HAPPY, "source_displaced"]);
+    expect(rig.store.issuanceBlockersFor(id)).toContain("displaced");
     expect(await rig.core.recheckInclusion("no-such-order")).toBe("unavailable");
   });
 });
@@ -1232,7 +1248,10 @@ describe("署名者の入れ替えと、証拠の道の無い core", () => {
     await rig.core.purchase({ ...orderInput(1), presented }).catch(() => undefined);
     const again = await restart(rig, { kit: createSigningKit() });
     await again.core.purchase({ ...orderInput(1), presented });
-    expect(eventsOf(again, created.paymentId)).toEqual(["created", "source_credential_bound"]);
+    // 再起動の確かめ直し（回復の柵の (c)。P-T5c のレビュー）が、確定の anchor で束縛の authorization を読み、使われずに期限を過ぎていれば決着させて
+    // 閉じる（合成の chain の時刻は `validBefore` の後）。決済の続きの行（`source_pending` など）は無い。
+    expect(eventsOf(again, created.paymentId)).toEqual(["created", "source_credential_bound", "source_reconciled", "handover_closed"]);
+    expect(rowOf(again, created.paymentId, "source_reconciled")).toMatchObject({ outcome: "unused_after_expiry" });
     expect(counted(again)).toMatchObject({ verify: 0, settle: 0, reservations: 0 });
   });
 
@@ -2387,7 +2406,8 @@ describe("回復の柵: 証拠の確かめの途中で落ちた注文が残る�
     expect(rig.store.recoveryPending).toBe(false);
     expect((await rig.core.open(orderInput(2))).kind).toBe("created");
     const again = await restart(rig);
-    expect(again.loadedOpen).toEqual([]);
+    // P-T5c のレビュー: 束縛の行があり決着の無い注文は、柵のもと (c) に入る。起動の確かめ直しが 1 度観測し終えれば、柵は下りる。
+    expect(again.loadedOpen).toEqual([created.paymentId]);
     expect(again.store.recoveryPending).toBe(false);
     expect((await buy(again, 3)).result.kind).toBe("issued");
   });
@@ -2596,6 +2616,33 @@ describe("回復の柵（取り込みの見直し）: 決済が済んで決着�
     expect(third.store.markedOrderOf(id)!.alias!.txRef).toBe(moved);
   });
 
+  test("運用者の操作（resolveWithTransaction）でも、見直しの外れの行が書けなければそこで止める（決着を書かず、柵は残る。答えは journal_failed）", async () => {
+    const rig = await start();
+    const id = (await buy(rig, 1)).created.paymentId;
+    const moved = reinclude(rig, id, "operator-second-inclusion");
+    const again = await restart(rig, { recover: false });
+    // 最初の外れの行だけを拒む（2 度目からは通す: 止めなければ、続く決着が外れと確定を書いて柵を下ろしてしまう）。
+    let refusals = 0;
+    interceptRecoveryWrites(again, async (_paymentId, event, _patch, write) => {
+      if (event === "source_displaced" && refusals === 0) {
+        refusals += 1;
+        throw new Error("the row could not be journaled");
+      }
+      await write();
+    });
+    expect(await again.core.resolveWithTransaction(id, moved)).toEqual({ ok: false, code: "journal_failed" });
+    expect(refusals).toBe(1);
+    expect(eventsOf(again, id)).toEqual([...HAPPY]);
+    expect(again.store.openObservations).toEqual([id]);
+    expect(again.store.recoveryPending).toBe(true);
+    expect(await again.core.open(orderInput(9))).toEqual(RECOVERY_PENDING);
+    expectRuntimeEqualsReplay(again);
+    // 書けるようになれば、同じ操作で進む（外れ → 付け替え。柵は下りる）。
+    expect((await again.core.resolveWithTransaction(id, moved)).ok).toBe(true);
+    expect(eventsOf(again, id).slice(HAPPY.length, HAPPY.length + 2)).toEqual(["source_displaced", "source_realiased"]);
+    expect(again.store.openObservations).toEqual([]);
+  });
+
   test("持ち主は呼び出しごと: 確かめ直しが証拠を待っている間に、同じ注文の id でほかの所から来た追記は通らない。確かめ直し自身の行は通る", async () => {
     const rig = await start();
     const interrupted = await interruptAtAcknowledged(rig, 1);
@@ -2682,11 +2729,9 @@ describe("回復の柵（取り込みの見直し）: 決済が済んで決着�
   test("柵のもとになる注文が無い journal は、柵なしで起動する（確かめ直しは chain を読まず、待たない）", async () => {
     const rig = await start();
     expect(rig.loadedOpen).toEqual([]);
-    // 決済の行の無い注文だけ: 時間切れで `unknown` になった注文と、未払いの注文。
-    rig.probes.observeInstead = () => NOT_YET;
-    const timedOut = await buy(rig, 1);
-    delete rig.probes.observeInstead;
-    expect(eventsOf(rig, timedOut.created.paymentId)).not.toContain("source_settled");
+    // 束縛の行の無い注文だけ（未払いの注文）。束縛の行があり決着の無い注文（時間切れで `unknown` になった注文など）は、P-T5c のレビューから
+    // 柵のもと (c) に入る（見届けが観測する注文）: その場合は下の別の試験。
+    await openOrder(rig, 1);
     await openOrder(rig, 2);
     const again = await restart(rig);
     expect(again.loadedOpen).toEqual([]);
@@ -2747,6 +2792,7 @@ describe("合成（`openMainnetRouter`）", () => {
     identity: real.identity,
     startupCheck: (deadlineAt) => real.startupCheck(deadlineAt),
     readAnchor: (kind, deadlineAt) => real.readAnchor(kind, deadlineAt),
+    readCanonicalBlock: (request) => real.readCanonicalBlock(request),
     observeTransaction: (request) => real.observeTransaction(request),
     readImplementation: (request) => real.readImplementation(request),
     readAuthorizationState: (request) => real.readAuthorizationState(request),
@@ -2815,6 +2861,10 @@ describe("合成（`openMainnetRouter`）", () => {
     const real = readerOf(world);
     const foreign: EvidenceReader = { ...wrapped(real), identity: { ...real.identity, network: "eip155:1" } };
     await expect(openMainnetRouter(other, TEST_MAINNET_SHAPE_CONSTANTS, { evmSigning: world.kit.capability, mainnetEvidence: { reader: foreign, monotonicNow: () => world.clock.ms } }, ENV, () => {})).rejects.toThrow(/does not read/);
+    // 別の実装を承認する読み手（P-T5c のレビュー）: 読む前に起動しない。
+    const third = await files(world);
+    const otherImplementation: EvidenceReader = { ...wrapped(real), identity: { ...real.identity, expectedImplementation: OTHER_IMPLEMENTATION.toLowerCase() } };
+    await expect(openMainnetRouter(third, TEST_MAINNET_SHAPE_CONSTANTS, { evmSigning: world.kit.capability, mainnetEvidence: { reader: otherImplementation, monotonicNow: () => world.clock.ms } }, ENV, () => {})).rejects.toThrow(/verifies a different implementation/);
   });
 
   /** 確かめの途中で落ちた注文が 1 つ残る journal（閉じてある）。 */

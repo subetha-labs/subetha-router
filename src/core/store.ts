@@ -47,8 +47,12 @@ import {
   markedWitnessQueueOf,
   reduceMarkedRow,
   settlementBlockersOf,
+  sourceDisclosureOf,
+  EVIDENCE_RECORD_VERSION,
   SOURCE_ACKNOWLEDGED_EVENT,
   SOURCE_CREDENTIAL_BOUND_EVENT,
+  SOURCE_RECONCILED_EVENT,
+  type SourceDisclosure,
   type EvidenceOrderFacts,
   type IssuanceBlocker,
   type MarkedCreatedFacts,
@@ -87,6 +91,7 @@ import {
   sameRecipient,
   sameAddress,
   refundDestinationSupported,
+  refundSigningDestinationSupported,
 } from "./refund-eligibility.js";
 import {
   authorizationFactOf,
@@ -1493,8 +1498,11 @@ export class IntentStore {
    * 落ちた時に、証拠の確かめ（購入の確かめ・取り込みの見直し）が走っていたかもしれない注文。落ちた確かめが前提の崩れ（X）を見ていたかもしれない。
    * このプロセスが自分で始めた確かめの注文は入らない。
    */
-  #recoveryAtLoad: ReadonlyMap<string, "settlement" | "inclusion"> = new Map();
-  /** `#recoveryAtLoad` のうち、このプロセスで取り込みの見直しが済んだ注文（「変わらない」は行を書かないので、プロセスの記憶に持つ。再起動でやり直す）。 */
+  #recoveryAtLoad: ReadonlyMap<string, "settlement" | "inclusion" | "witness"> = new Map();
+  /**
+   * `#recoveryAtLoad` のうち、このプロセスで取り込みの見直し（`inclusion`）か見届けの観測（`witness`）が済んだ注文（「変わらない」は行を書かないので、
+   * プロセスの記憶に持つ。再起動でやり直す）。
+   */
   readonly #rechecked = new Set<string>();
   /** 今、確かめ直しの操作（`runObservationRecovery`）が持っている注文。柵のもとの注文の行は、持ち主だけが書ける。 */
   #recoveryOwner: { readonly paymentId: string; readonly token: object } | undefined;
@@ -1567,7 +1575,7 @@ export class IntentStore {
     await store.#resolveInterrupted();
     // 起動の読み込みの終わりに 1 度だけ。読むだけの写し（`replayMarked`）には掛けない（写しは行だけ: 停止の柵・今の署名者と同じ扱い。
     // 写しの `recoveryCandidates` が、同じ行の列から起動した store の柵のもとと同じ: 試験が境で比べる）。
-    store.#recoveryAtLoad = new Map(store.recoveryCandidates.map((paymentId) => [paymentId, store.#intents.get(paymentId)?.status === "source_acknowledged" ? "settlement" : "inclusion"]));
+    store.#recoveryAtLoad = store.#recoveryKindsOfRows();
     return store;
   }
 
@@ -1579,11 +1587,29 @@ export class IntentStore {
    *   対象そのもの。見直しは、始める前に行を書かないので、落ちた時に走っていたかは行から分からない。よって全てを数える。発行済み・未発行で
    *   終わった注文も入る（その注文の発行は懸かっていないが、見直しが見たかもしれない崩れは配備の全体に掛かる）。
    *   閉じた注文を別に除く必要は無い: `source_settled` のある注文を閉じる行は、発行しない決着の後にだけ書ける（決着で既に外れている）。
+   * - (c) 見届け（P-T5c）が観測する注文: 束縛の行があり、決着（`source_reconciled`）がまだ無い注文（束縛だけ・決済中・拒まれた・`unknown`・
+   *   決着の無いまま閉じた・格上げ中）。見届けの観測（確定の anchor の状態の読み取り・候補の観測）は行を書く前に崩れを見うるので、(b) と同じく全てを数える。
    * **大きさ**: (b) は、決済から決着（確定の確かめ。見届け P-T5c が書く）までの間の注文の数。見届けが決着を書くまでは、決済した全ての注文が残る。
+   * (c) は、束縛から決着までの全ての注文（格上げ中の注文は運用者が解くまで残る）。**可用性の代価**: 束縛して放棄された注文も、再起動の後に見届けが
+   * 1 度観測し終えるまで柵を立てたままにする（起動の確かめ直しが、期限の前でも 1 度だけ状態を読む）。
    */
   get recoveryCandidates(): readonly string[] {
-    if (this.#marked === undefined) return [];
-    return [...this.#marked.orders].filter(([paymentId, order]) => this.#intents.get(paymentId)?.status === "source_acknowledged" || (order.rows.includes("source_settled") && order.reconciled === undefined)).map(([paymentId]) => paymentId);
+    return [...this.#recoveryKindsOfRows().keys()];
+  }
+
+  /**
+   * 回復の柵のもとの全体（(a)・(b)・(c)）と、それぞれの確かめの種類を作る唯一の関数（行だけから）。(a) `settlement`（購入の確かめ）、
+   * (b) `inclusion`（取り込みの見直し）、(c) の残り `witness`（見届けの観測）。1 つの注文は、上から最初に合った 1 つの種類だけを持つ。
+   */
+  #recoveryKindsOfRows(): ReadonlyMap<string, "settlement" | "inclusion" | "witness"> {
+    const kinds = new Map<string, "settlement" | "inclusion" | "witness">();
+    if (this.#marked === undefined) return kinds;
+    for (const [paymentId, order] of this.#marked.orders) {
+      if (this.#intents.get(paymentId)?.status === "source_acknowledged") kinds.set(paymentId, "settlement");
+      else if (order.rows.includes("source_settled") && order.reconciled === undefined) kinds.set(paymentId, "inclusion");
+      else if (order.bound !== undefined && order.reconciled === undefined) kinds.set(paymentId, "witness");
+    }
+    return kinds;
   }
 
   /**
@@ -1605,7 +1631,46 @@ export class IntentStore {
       const intent = this.#intents.get(record.paymentId)!;
       this.#intents.set(record.paymentId, { ...intent, status: record.event === HANDOVER_CLOSED_EVENT ? "closed" : "source_acknowledged", updatedAt: record.at });
     }
+    if (record.event === SOURCE_RECONCILED_EVENT && record.patch["outcome"] === "paid_finalized") this.#indexPaidFinalized(record);
     this.#marked = step.ledger;
+  }
+
+  /**
+   * `paid_finalized` の決着の行は返金の事実を作る（設計 §2.4。タスク P-T5c）。**この 1 か所だけ**が、再生と追記の両方で同じ行から作る（行は 1 度だけ:
+   * reducer の鎖。よって事実も 1 度だけ）。事実は行と束縛の行から導く（行に欄を足さない: 記録 §3 の欄の表のまま）: network は注文の受信の値、
+   * 取り込みの hash は行の `inclusion.txRef`、払った者・`authKey`・受取先・額は束縛の行（`markedOrderOf(...).bound`）。
+   * 返金の索引（`#inboundIndex`）と候補の一覧（`#settledAt` の組）に入れる。発行の道には入らない（発行の述語が `reconciled_paid_finalized` で止める）。
+   * 版の印（`rv`）は `source_settled rv:3` の行と同じ扱い（`isRefundRecordVersion`。返金の判定の版の決まりは P-T5d）。
+   */
+  #indexPaidFinalized(record: JournalRecord): void {
+    const inclusion = record.patch["inclusion"];
+    const txRef = inclusion !== null && typeof inclusion === "object" ? (inclusion as Record<string, unknown>)["txRef"] : undefined;
+    const network = this.#intents.get(record.paymentId)?.source.network;
+    if (!this.#settledAt.has(record.paymentId)) this.#settledAt.set(record.paymentId, record.at);
+    const facts = this.#facts.get(record.paymentId);
+    if (facts !== undefined && facts.inboundKey !== undefined) return;
+    const inboundKey = settledInboundKeyOf(network, txRef);
+    this.#patchFacts(record.paymentId, { ...(facts === undefined ? { rv: isRefundRecordVersion(EVIDENCE_RECORD_VERSION) } : {}), ...(inboundKey === undefined ? {} : { inboundKey }) });
+    if (inboundKey !== undefined) this.#indexInbound(inboundKey, record.paymentId);
+    else this.#unindexedSettled.add(record.paymentId);
+  }
+
+  /**
+   * 買い手に見せる受信レグの状態（印のある journal の注文だけ。記録 §6 の表の 1 つの関数 `sourceDisclosureOf`）。行だけから作る（停止・回復の柵は使わない）。
+   * 印のある journal の注文でなければ `undefined`。
+   */
+  sourceDisclosureFor(paymentId: string): SourceDisclosure | undefined {
+    // 述語の入力は発行・決済の述語と同じ `#markedFactsOf`（見せ方が使う欄は行だけから決まる欄）。
+    const facts = this.#markedFactsOf(paymentId);
+    return facts === undefined ? undefined : sourceDisclosureOf(facts);
+  }
+
+  /** 買い手に見せる写しの材料（印のある journal の注文だけ）: 表の状態と、今の取り込みの取引（付け替えの後は新しい取引）。行だけから。 */
+  markedViewFactsFor(paymentId: string): { readonly disclosure: SourceDisclosure; readonly currentTxRef?: string } | undefined {
+    const disclosure = this.sourceDisclosureFor(paymentId);
+    if (disclosure === undefined) return undefined;
+    const current = this.#marked?.orders.get(paymentId)?.alias?.txRef;
+    return Object.freeze({ disclosure, ...(current === undefined ? {} : { currentTxRef: current }) });
   }
 
   /**
@@ -1755,6 +1820,7 @@ export class IntentStore {
    * 柵のもとのうち、まだ確かめ直しの済んでいない注文（読むだけの写しでは空）。外れるのは、確かめ直し（`HandoverCore.recoverObservations`）が済ませた時だけ:
    * - 購入の確かめの途中だった注文（今も `source_acknowledged`）: 確かめ直しが結果の行（`source_settled`・`unknown`）を書いた時。
    * - 取り込みの見直しの対象だった注文: 確かめ直しが、見直しを最後まで走らせた時（`markObservationRechecked`。このプロセスの記憶）。
+   * - 見届けが観測する注文（(c)）: 見届けの観測が 1 度、崩れも「まだ」も無く終わった時（確定の anchor の状態を読んだ。`not_due` も読んでいるので済み）。
    * ほかの所は、これらの注文の行を書けない（行の門 `recovery_owned`）: 確かめずに柵が下りることは無い。
    */
   get openObservations(): readonly string[] {
@@ -1762,11 +1828,11 @@ export class IntentStore {
   }
 
   /** 柵のもとの注文の、残っている確かめの種類（済んでいれば・柵のもとでなければ `undefined`）。 */
-  #recoveryKindOf(paymentId: string): "settlement" | "inclusion" | undefined {
+  #recoveryKindOf(paymentId: string): "settlement" | "inclusion" | "witness" | undefined {
     const kind = this.#recoveryAtLoad.get(paymentId);
     // 購入の確かめの途中だった注文は、結果の行が書かれたら済み（その後に `source_settled` があっても、見直しの対象にはしない: 今、確かめたばかり）。
     if (kind === "settlement") return this.#intents.get(paymentId)?.status === "source_acknowledged" ? kind : undefined;
-    return kind === "inclusion" && !this.#rechecked.has(paymentId) ? kind : undefined;
+    return kind !== undefined && !this.#rechecked.has(paymentId) ? kind : undefined;
   }
 
   /**
@@ -1776,7 +1842,7 @@ export class IntentStore {
    */
   async runObservationRecovery(
     paymentId: string,
-    run: (kind: "settlement" | "inclusion", write: (event: string, patch: Patch) => Promise<void>) => Promise<boolean>,
+    run: (kind: "settlement" | "inclusion" | "witness", write: (event: string, patch: Patch) => Promise<void>) => Promise<boolean>,
   ): Promise<void> {
     const kind = this.#recoveryKindOf(paymentId);
     if (kind === undefined) return;
@@ -1786,7 +1852,7 @@ export class IntentStore {
     const token = Object.freeze({});
     this.#recoveryOwner = Object.freeze({ paymentId, token });
     try {
-      if ((await run(kind, (event, patch) => this.#enqueueAppend(paymentId, event, patch, token))) && kind === "inclusion") this.#rechecked.add(paymentId);
+      if ((await run(kind, (event, patch) => this.#enqueueAppend(paymentId, event, patch, token))) && kind !== "settlement") this.#rechecked.add(paymentId);
     } finally {
       this.#recoveryOwner = undefined;
     }
@@ -2313,6 +2379,11 @@ export class IntentStore {
         }),
       });
       if (!decision.ok) return decision;
+      // 印のある journal の購入: 宛先は記録した返金先（束縛した authorization の `from`）が 1 つに決まり、それと同じ時だけ。運用者の根拠の送り主
+      // （`evidence.payer`）で代えない（判定の 5 の「決まらなければ根拠」を使わない。P-T5c。版 3 の判定の全体は P-T5d）。
+      if (this.#marked !== undefined && members.length > 0 && !refundDestinationSupported(decision.plan.network, decision.plan.to, members.map((paymentId) => this.#refundPayerOf(paymentId)), undefined)) {
+        return { ok: false, code: "payer_mismatch" };
+      }
       const refundId = (env.nextRefundId ?? randomUUID)();
       const { paymentId, ...row } = decision.plan;
       // 書く前に、再生と同じ関数で行を確かめる（再生で起動を止める行を書かない）: id の形、id の重複、行の全体。
@@ -2364,7 +2435,8 @@ export class IntentStore {
         // 一貫した journal では、予定と予約の順序の検査でこの組は出来ない: 回復のための念押し）。保留は残る。取り消しはできる。
         // 予約・署名の前の記録の行があるのに注文の欄が読めない購入も同じ（方式が分からない = MPP かもしれない）。
         if (members.some((paymentId) => this.#mppHandoverReserved(paymentId) || this.#handoverReservationUnreadable(paymentId))) return { ok: false, code: "mpp_handover_reserved" };
-        if (members.length > 0 && !refundDestinationSupported(current.network, current.to, members.map((paymentId) => this.#intents.get(paymentId)?.source.payer), operatorPayer)) {
+        // 印のある journal: 宛先は記録した返金先（束縛した authorization の `from`）だけ。運用者の示した送り主では代えない（P-T5c）。
+        if (members.length > 0 && !refundSigningDestinationSupported(this.#marked !== undefined, current.network, current.to, members.map((paymentId) => this.#refundPayerOf(paymentId)), operatorPayer)) {
           return { ok: false, code: "payer_unverified" };
         }
       }
@@ -2405,6 +2477,16 @@ export class IntentStore {
   }
 
   /** 判定に渡す兄弟の 1 件（§6.2）。どの種類にも読めない intent は `unreadable`。 */
+  /**
+   * 返金の宛先として記録した払った者。注文の `source.payer`（決済の行が書いた値）、無ければ印のある journal の注文の束縛した authorization の `from`
+   * （`paid_finalized` で決まった注文など、`source_settled` の無い注文でも、払った者は束縛の行が決めている）。
+   */
+  #refundPayerOf(paymentId: string): string | undefined {
+    const payer = this.#intents.get(paymentId)?.source.payer;
+    if (payer !== undefined) return payer;
+    return this.#marked === undefined ? undefined : this.#marked.orders.get(paymentId)?.bound?.from;
+  }
+
   #siblingOf(paymentId: string, env: RefundEnv): RefundSibling {
     const intent = this.#intents.get(paymentId);
     const facts = this.factsOf(paymentId);
@@ -2432,7 +2514,7 @@ export class IntentStore {
       ...(typeof sourceRail === "string" ? { sourceRail } : {}),
       status: intent.status,
       destinationOutcome: intent.destination?.outcome ?? "unknown",
-      source: { network: intent.source.network, asset: intent.source.asset, amount: intent.source.amount, payTo: recipientOfIntent(intent).payTo, ...(intent.source.payer === undefined ? {} : { payer: intent.source.payer }) },
+      source: { network: intent.source.network, asset: intent.source.asset, amount: intent.source.amount, payTo: recipientOfIntent(intent).payTo, ...(this.#refundPayerOf(paymentId) === undefined ? {} : { payer: this.#refundPayerOf(paymentId)! }) },
       // 署名の前の記録が効くのは、x402 の `exact` を EVM に送る送信だけ（§4.2）。
       destinationRecorded: scheme === "exact" && networkFamilyOf(intent.destination?.network ?? "") === "evm",
       ...(mppHandoverReserved ? { mppHandoverReserved: true } : {}),

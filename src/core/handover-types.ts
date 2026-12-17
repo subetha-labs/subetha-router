@@ -21,6 +21,7 @@ import type { Budget } from "./budget.js";
 import type { DynamicGate, GateRejection } from "./dynamic-gate.js";
 import type { HandoverVault } from "./handover-vault.js";
 import type { HandoverProjection, PublicStatus } from "./intent.js";
+import type { SourceDisclosure } from "./mainnet-records.js";
 import type { QuoteLedger } from "./quote-ledger.js";
 import type { IntentStore } from "./store.js";
 
@@ -120,7 +121,12 @@ export interface HandoverPaymentView {
     /** `none` = 発行の予約なし、`reserved` = 予約は消費済みで発行の記録なし、`issued` = 発行の記録あり。 */
     readonly issuance: "none" | "reserved" | "issued";
   };
-  /** 受信の領収（`PAYMENT-RESPONSE` の材料）。受信が成立したときだけ。 */
+  /**
+   * 印のある journal の注文だけ: 受信レグの見せる状態（`docs/mainnet-public-i1-records.md` §6 の表。`sourceDisclosureOf`）。`settled`・`settled_finalized` の
+   * 時だけ `source`（領収）が載る。
+   */
+  readonly sourceDisclosure?: SourceDisclosure;
+  /** 受信の領収（`PAYMENT-RESPONSE` の材料）。受信が成立したときだけ（印のある注文は、決済済みと言ってよい時だけ）。 */
   readonly source?: { readonly network: string; readonly txRef: string; readonly payer?: string };
   /** 「払われたかもしれない」上限（unix 秒。開示）。分かるときだけ。 */
   readonly mayStillSettleUntil?: number;
@@ -325,6 +331,8 @@ export interface HandoverCore {
   ownsPayment(paymentId: string, principalId: string, order: unknown): boolean;
   /** 起動時の照合（設計 §8）。済むまで受付を開かない。 */
   reconcile(): Promise<void>;
+  /** 印のある journal の配備だけ: 運用者の示した取引での見届け（`HandoverInclusionWitness.resolveWithTransaction`）。運用者の口が使う。 */
+  resolveWithTransaction?(paymentId: string, txRef: string): Promise<HandoverOperatorResolution>;
   close(): Promise<void>;
 }
 
@@ -383,6 +391,8 @@ export interface HandoverEvidenceDeps {
   readonly monotonicNow: () => number;
   /** 待ち（既定は `setTimeout`）。 */
   readonly sleep?: (ms: number) => Promise<void>;
+  /** 見届けの繰り返しの上限と時計（無い欄は既定の値）。 */
+  readonly witness?: Partial<HandoverWitnessSettings>;
 }
 
 /** 取り込みの見直し（`recheckInclusion`）の結果。 */
@@ -411,6 +421,59 @@ export interface HandoverInclusionWitness {
    * 起動のたびの手間は、決済から決着までの間の注文の数に比例する（見届けが決着を書くまでは、決済した全ての注文）。
    */
   recoverObservations(): Promise<HandoverObservationRecovery>;
+  /**
+   * 見届けの 1 回の巡回（タスク P-T5c。設計 §2.4）: 確かめ直しの済んでいない注文の確かめ直し（`recoverObservations`）→ 見届けの列の注文を、上限の数まで、
+   * 1 つずつ注文の鍵の中で見る（支払いの決着・外れと付け替え・格上げ・閉じる）。巡回は 1 つずつ（同時に呼ばれた 2 つ目は 1 つ目の後）。
+   */
+  witnessPass(): Promise<HandoverWitnessPass>;
+  /** 見届けの巡回を、時計（`HandoverWitnessSettings.scheduler`）で繰り返し始める（2 度目は何もしない）。構成が、受付を開く前の確かめ直しの後に呼ぶ。 */
+  startWitness(): void;
+  /** 繰り返しを止め、走っている巡回が終わるのを待つ（`close` も呼ぶ）。 */
+  stopWitness(): Promise<void>;
+  /**
+   * 運用者が示した取引の hash で、1 つの注文の見届けを走らせる（設計 §2.4「運用者が取引の hash を示せば、同じ確定の検査を通して決着を書ける」）。
+   * 示された値は手がかりとしてだけ使い、確定の anchor で観測して通った時だけ行を書く。行は見届けと同じ（運用者の操作の印は行に足さない）。
+   */
+  resolveWithTransaction(paymentId: string, txRef: string): Promise<HandoverOperatorResolution>;
+}
+
+/** 見届けの 1 回の巡回の結果。 */
+export interface HandoverWitnessPass {
+  /** この巡回で、注文の鍵を取って見た注文の数（`maxOrdersPerPass` まで）。 */
+  readonly examined: number;
+  /** 行を 1 つ以上書いた注文の数。 */
+  readonly progressed: number;
+  /** まだ確かめ直しの済んでいない注文の数（0 なら回復の柵は下りている）。 */
+  readonly open: number;
+  readonly halted: boolean;
+}
+
+/** 運用者の示した取引での見届けの結果（固定の語だけ。値・URL・秘密を返さない）。 */
+export type HandoverOperatorResolution =
+  /** `reconciled` = 決着の行がある（この呼び出しが書いた・既にあった）、`pending` = 読めない・決まらない（何も書いていない）、`not_due` = 確定の anchor の時刻が `validBefore` の前。 */
+  | { readonly ok: true; readonly outcome: "reconciled" | "pending" | "not_due" | "escalated" }
+  /**
+   * `invalid` = hash の形が違う、`not_found` = 印のある束縛のある注文でない、`unavailable` = 証拠の道が無い・閉じた、`halted` = 前提の崩れを見た、
+   * `journal_failed` = 書こうとした行が書けなかった（そこで止めた。決着・格上げは伝えない）。
+   */
+  | { readonly ok: false; readonly code: "invalid" | "not_found" | "unavailable" | "halted" | "journal_failed" };
+
+/** 見届けの繰り返しの時計（試験は偽物を渡す。既定は `setTimeout`。`unref` 済み）。返す関数は取り消し。 */
+export interface HandoverWitnessScheduler {
+  after(ms: number, run: () => void): () => void;
+}
+
+/** 見届けの繰り返しの上限（数を決める）。 */
+export interface HandoverWitnessSettings {
+  /** 巡回の間隔（ms）。既定 60,000。 */
+  readonly intervalMs: number;
+  /** 1 回の巡回で見る注文の数の上限。既定 16。注文は 1 つずつ見る（同時には 1 つ）。 */
+  readonly maxOrdersPerPass: number;
+  /** 読めない・決まらない注文の後回しの上限（ms。`intervalMs × 2^失敗の数` をこの値で頭打ち）。既定 900,000。 */
+  readonly maxBackoffMs: number;
+  /** 格上げした注文を読み続ける間隔（低い頻度。ms）。既定 1,800,000。 */
+  readonly escalatedIntervalMs: number;
+  readonly scheduler?: HandoverWitnessScheduler;
 }
 
 /** 確かめ直し（`recoverObservations`）の結果。 */

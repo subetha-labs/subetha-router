@@ -43,8 +43,9 @@
  *    `confirmSettlement` は `latest` の anchor だけで観測するので `pending`（`ancestry_unreachable`）のままで、`source_realiased` は書けない。祖先の確かめの続き
  *    （`resumeFrom`）は確定の anchor だけで、`verifyFinalized` はそれで `finalized` を返せる。ただし **今の reducer はその後の行を受けない**: 外れたままの
  *    `source_settled` のある注文に `source_reconciled: finalized` は `reconcile_condition`（外れている・今の取り込みと違う）で断られ、`paid_finalized` も
- *    `source_settled` があるので断られる。よってこの注文は格上げのまま止まる（発行はしない向き）。解く道（確定の証拠からの載り直しの行、または外れた注文の
- *    確定の決着を reducer が受けること）は P-T5c が決め、reducer の規則を変える。
+ *    `source_settled` があるので断られる。よってこの注文は格上げのまま止まる（発行はしない向き）。**P-T5c の決め**: reducer は、外れた注文の
+ *    `source_reconciled: finalized` を、今の別名と違う確定した取り込みでも受け、別名をその取り込みに付け替えるが、外れたままにする（発行は止まったまま、
+ *    決済済みとも言わない）。確定の anchor での観測は `witnessReconciliation`（祖先の確かめの途中の点から続ける）。
  *
  * **確かめた証拠の新しさの約束**: `ConfirmedSettlement` は、確かめ直しの直後のその 1 回の行の書き込みのためだけの値。作った後に chain が載り直しても
  * （例: 確かめた後の reorg で支払いが消え、新しい確かめは `search_not_found` を返す）、古い値はそのまま行の中身を作れてしまう。よって P-T5b は値を
@@ -507,6 +508,65 @@ export async function confirmSettlement(
   return recheckAndConfirm(reader, expectation, decision, deadlineAt);
 }
 
+/** `confirmDisplacement` の結果。 */
+export type DisplacementOutcome =
+  | { readonly kind: "displaced" }
+  | { readonly kind: "halt"; readonly halt: AssumptionHalt }
+  | { readonly kind: "pending"; readonly reason: EvidencePendingReason | SearchShortfall };
+
+/**
+ * 記録した取り込みが正規でなくなったことの、**積極的な証拠**（設計 §2.4 (A)「receipt が消えた → `source_displaced`」）。読み取りは全て、
+ * 最初に読んだ確定の anchor `A` に固定する。次の全てが成り立つ時だけ `displaced`:
+ * (i) `A` の番号 ≥ 記録した取り込みの番号 + `confirmations`（`A` は取り込みの高さを十分に越えている）、
+ * (ii) `A` の下の、取り込みの高さの正規の block の hash が、記録した hash と**違う**（同じなら取り込みは正規のまま: receipt が無くても読み手の
+ *      食い違いとして「まだ」）、
+ * (iii) `A` で終わる探索が完全で、範囲が取り込みの高さを含み、記録した取引を手がかりに挙げない、
+ * (iv) `A` で、記録した取引の receipt が無い（答えの anchor が `A`）。
+ * ほかは全て「まだ」（行を書かない）。遅れた頭・窓の外の古い取り込み・読み手の食い違いでは外さない。
+ */
+export async function confirmDisplacement(
+  reader: EvidenceReader,
+  expectation: SettlementExpectation,
+  recorded: { readonly transaction: string; readonly blockNumber: bigint; readonly blockHash: string },
+  deadlineAt: number,
+): Promise<DisplacementOutcome> {
+  assertExpectation(expectation);
+  assertReaderServes(reader, expectation);
+  const { transaction, blockNumber, blockHash } = recorded;
+  if (typeof transaction !== "string" || !HASH32.test(transaction) || typeof blockHash !== "string" || !HASH32.test(blockHash) || typeof blockNumber !== "bigint" || blockNumber < 0n) {
+    throw new RangeError("recorded inclusion must be canonical");
+  }
+  const pending = (reason: Extract<DisplacementOutcome, { kind: "pending" }>["reason"]): DisplacementOutcome => Object.freeze({ kind: "pending", reason });
+  const read = await reader.readAnchor("finalized", deadlineAt);
+  if (read.kind !== "anchor") return pending(read.reason);
+  const a = read.anchor;
+  if (a.kind !== "finalized" || typeof a.number !== "bigint" || typeof a.hash !== "string" || !HASH32.test(a.hash)) return pending("observation_malformed");
+  const pin = Object.freeze({ number: a.number, hash: a.hash });
+  const atPin = (anchor: { readonly kind?: unknown; readonly number?: unknown; readonly hash?: unknown } | undefined): boolean => anchor !== undefined && anchor.kind === "finalized" && anchor.number === pin.number && anchor.hash === pin.hash;
+  // (i)
+  if (pin.number < blockNumber + BigInt(expectation.confirmations)) return pending("depth_insufficient");
+  // (ii)
+  const canonical = await reader.readCanonicalBlock({ number: blockNumber, pin, deadlineAt });
+  if (canonical.kind !== "observed") return pending(canonical.reason);
+  if (!atPin(canonical.anchor) || canonical.block.number !== blockNumber) return pending("reads_disagree");
+  if (canonical.block.hash === blockHash) return pending("reads_disagree");
+  // (iv)
+  const receipt = await reader.observeTransaction({ transaction, binding: bindingOf(expectation), anchor: "finalized", deadlineAt, pin });
+  if (receipt.kind === "assumption_broken") return Object.freeze({ kind: "halt", halt: Object.freeze({ transaction, reported: receipt.break }) });
+  if (receipt.kind !== "not_yet") return pending("reads_disagree");
+  if (receipt.reason !== "receipt_absent") return pending(receipt.reason);
+  if (!atPin(receipt.anchor)) return pending("reads_disagree");
+  // (iii)
+  const search = await reader.searchAuthorizationEvents({ binding: bindingOf(expectation), deadlineAt, pin });
+  if (!search.complete) return pending(search.reason);
+  if (!atPin(search.anchor)) return pending("reads_disagree");
+  const shortfall = shortfallOfComplete(search, expectation);
+  if (shortfall !== undefined) return pending(shortfall);
+  if (search.fromBlock > blockNumber || search.toBlock < blockNumber) return pending("range_short");
+  if (search.hints.some((hint) => hint.transaction === transaction)) return pending("reads_disagree");
+  return Object.freeze({ kind: "displaced" });
+}
+
 /** 確定の anchor で確かめた取り込み（`verifyFinalized` だけが作り、登録する）。発行の道の証拠（`ConfirmedSettlement`）の代わりにならない。 */
 export interface FinalizedSettlement {
   readonly kind: "finalized_settlement";
@@ -567,6 +627,191 @@ export async function verifyFinalized(
       return Object.freeze({ kind: "finalized", evidence });
     }
   }
+}
+
+// ───────────────────────── 見届けの共通の決着（設計 §2.4 の (A)(B) 共通。タスク P-T5c）
+
+/** 確定の anchor で決めた、取り込みの無い決着（`unused_after_expiry`・`canceled`）の証拠。`witnessReconciliation` だけが作り、登録する。 */
+export interface ExpiryReconciliation {
+  readonly kind: "expiry_reconciliation";
+  readonly expectation: SettlementExpectation;
+  readonly outcome: "unused_after_expiry" | "canceled";
+  /** 決めた確定の anchor（`unused_after_expiry` は状態を読んだ anchor、`canceled` は取り消しの取引を観測した anchor）。 */
+  readonly finalizedAnchor: { readonly number: bigint; readonly hash: string };
+}
+
+const EXPIRY_RECONCILED = new WeakSet<ExpiryReconciliation>();
+
+/**
+ * 1 回の見届けの観測で、確かめる取引の数の上限（知っている取引 + 探索の新しい手がかりの合計。重複を除く）。越えたら（手がかりは観測せずに）「まだ」
+ * （格上げにはしない）。1 回の RPC の操作の数は、状態の読み取り 1 + 探索 1 + 取引の観測（合計でこの上限まで。それぞれ祖先の確かめの続きを
+ * `MAX_WITNESS_RESUMES` 回まで）。手がかりだけでも `MAX_SEARCH_CANDIDATES` を越えれば「まだ」。
+ */
+const MAX_WITNESS_TRANSACTIONS = 2 * MAX_SEARCH_CANDIDATES;
+/** 1 つの取引の確定の anchor での観測を、祖先の確かめの途中の点から続ける回数の上限（1 回の見届けの観測の中だけ）。 */
+const MAX_WITNESS_RESUMES = 8;
+
+/** `witnessReconciliation` の結果。 */
+export type WitnessOutcome =
+  /** 確定の anchor の時刻が、まだ `validBefore` より前（共通の決着の前。何も書かない）。 */
+  | { readonly kind: "not_due" }
+  /** 確定した取り込み（(A) は `finalized`、(B) は `paid_finalized`。行の中身は `reconciledPayloadOf`）。 */
+  | { readonly kind: "finalized"; readonly evidence: FinalizedSettlement }
+  /** `unused_after_expiry`・`canceled`（行の中身は `expiryReconciledPayloadOf`）。 */
+  | { readonly kind: "expired"; readonly evidence: ExpiryReconciliation }
+  /** 状態は真（使われた・取り消された）だが、確定した取り込みを決められない（格上げの理由）。 */
+  | { readonly kind: "escalate"; readonly reason: EscalationReasonCode }
+  /** 前提の崩れ（X）。 */
+  | { readonly kind: "halt"; readonly halt: AssumptionHalt }
+  /** 読めない・まだ決まらない（探索の不完全・決まらない候補を含む）。何も書かない。格上げにもしない。 */
+  | { readonly kind: "pending"; readonly reason: EvidencePendingReason | SearchShortfall | "state_malformed" | "too_many_transactions" };
+
+/**
+ * 見届けの共通の決着（設計 §2.4 の (A)(B) 共通: 確定の anchor `F` の時刻が `validBefore` 以上になってから）。読み取りは全て `finalized` の anchor:
+ * 1. `F` で `authorizationState` を読む（実装の確かめを含む。答えの anchor が確定のものでなければ「まだ」）。X → 停止。読めない → まだ。
+ *    `F` の時刻 < `validBefore` → `not_due`。偽 → `unused_after_expiry`。
+ * 2. 真: `F`（状態を読んだ確定の block の番号と hash）を 1 度だけ決め、以後の読み取りは全て `F` に固定する（答えの anchor が `F` でなければまだ）。
+ *    知っている取引（運用者が示した hash・受け付けの hash・別名など。手がかりとしてだけ使う）を全て、`F` で観測する。X → その場で停止。
+ * 3. `F` で終わる窓を探索し、新しい手がかりの取引を全て `F` で観測する（合計の上限越え → まだ）。全てを見てから、上から順（P-T5a の
+ *    完全さの順）: X → 停止 / 探索の不完全・範囲の不足 → まだ / まだ（d。載らなかった T の例外は本文）→ まだ（**読めないことは格上げにしない**）/
+ *    食い違い（a）→ 格上げ `evidence_conflict` / 観測の全体で、この nonce の成功した使用と取り消しの合計が 2 つ以上 → 格上げ `evidence_conflict` /
+ *    使用 1 つ → `finalized` / 取り消しだけ（成功した receipt・確定の anchor・一致する取り消しが 1 つ・use が無い・状態が「使われた」）1 つ →
+ *    `canceled` / 何も無い → 格上げ `search_not_found`。
+ * 1 回の読み手の操作の列。全て同じ `deadlineAt` で縛る。結果の証拠は、その直後の 1 回の行の書き込みのためだけ（保存・持ち越ししない）。
+ */
+export async function witnessReconciliation(
+  reader: EvidenceReader,
+  expectation: SettlementExpectation,
+  order: OrderRef,
+  request: { readonly knownTransactions: readonly string[]; readonly deadlineAt: number },
+): Promise<WitnessOutcome> {
+  assertExpectation(expectation);
+  assertSameOrder(expectation, order);
+  const validBefore = decimalOf(order.bound.validBefore);
+  if (validBefore === undefined) throw new RangeError("bound validBefore must be a canonical decimal");
+  const { deadlineAt } = request;
+  if (!Array.isArray(request.knownTransactions) || !request.knownTransactions.every((hash) => typeof hash === "string" && HASH32.test(hash))) throw new RangeError("known transactions must be lowercase 32-byte hex");
+  assertReaderServes(reader, expectation);
+  const known = [...new Set(request.knownTransactions)];
+  const pending = (reason: Extract<WitnessOutcome, { kind: "pending" }>["reason"]): WitnessOutcome => Object.freeze({ kind: "pending", reason });
+  const halt = (transaction: string, reported: ImplementationBreak): WitnessOutcome => Object.freeze({ kind: "halt", halt: Object.freeze({ transaction, reported }) });
+  if (known.length > MAX_WITNESS_TRANSACTIONS) return pending("too_many_transactions");
+
+  const state = await reader.readAuthorizationState({ binding: bindingOf(expectation), anchor: "finalized", deadlineAt });
+  if (state.kind === "assumption_broken") return halt(known[0] ?? "", state.break);
+  if (state.kind === "not_yet") return pending(state.reason);
+  // 状態は確定の anchor で読んだものだけ（`latest` などの anchor の答えは、決着の根拠にしない）。
+  if (state.anchor?.kind !== "finalized" || typeof state.anchor.number !== "bigint" || typeof state.anchor.timestamp !== "bigint" || typeof state.anchor.hash !== "string" || !HASH32.test(state.anchor.hash) || typeof state.used !== "boolean") return pending("state_malformed");
+  if (state.anchor.timestamp < validBefore) return Object.freeze({ kind: "not_due" });
+  const expired = (outcome: ExpiryReconciliation["outcome"], anchor: { readonly number: bigint; readonly hash: string }): WitnessOutcome => {
+    const evidence: ExpiryReconciliation = Object.freeze({ kind: "expiry_reconciliation", expectation, outcome, finalizedAnchor: Object.freeze({ number: anchor.number, hash: anchor.hash }) });
+    EXPIRY_RECONCILED.add(evidence);
+    return Object.freeze({ kind: "expired", evidence });
+  };
+  if (!state.used) return expired("unused_after_expiry", state.anchor);
+  // `F` はこの 1 回の決着で 1 度だけ決める（状態を読んだ確定の block）。以後の読み取り（観測・探索）は全て `F` に固定し、答えの anchor が `F` と
+  // 同じ番号・hash でなければ「まだ」（同じ高さの別の block の答えを混ぜない）。
+  const pin = Object.freeze({ number: state.anchor.number, hash: state.anchor.hash });
+  const atPin = (anchor: { readonly kind?: unknown; readonly number?: unknown; readonly hash?: unknown } | undefined): boolean => anchor !== undefined && anchor.kind === "finalized" && anchor.number === pin.number && anchor.hash === pin.hash;
+
+  /** 1 つの取引を `F` で観測した分類（取り消しだけの取引は別の符号）。 */
+  type Seen = EvidenceClassification | { readonly class: "cancel_only"; readonly transaction: string; readonly anchor: { readonly number: bigint; readonly hash: string } };
+  const observeFinalized = async (transaction: string): Promise<Seen> => {
+    let result = await reader.observeTransaction({ transaction, binding: bindingOf(expectation), anchor: "finalized", deadlineAt, pin });
+    // 古い取り込み: 読み手が返した祖先の確かめの途中の点から、同じ操作の中で続ける（`MAX_WITNESS_RESUMES` 回まで。点は保存しない）。
+    for (let resumes = 0; resumes < MAX_WITNESS_RESUMES && result.kind === "not_yet" && result.progress !== undefined; resumes += 1) {
+      result = await reader.observeTransaction({ transaction, binding: bindingOf(expectation), anchor: "finalized", deadlineAt, resumeFrom: result.progress, pin });
+    }
+    // `F` で読んだと示せない答え（別の block の anchor）は「まだ」。receipt の無さも、`F` で読んだと示せる時（答えの anchor が `F`）だけ、
+    // 下の「載らなかった T」の例外の材料にする（それ以外は食い違いの「まだ」）。X は anchor を問わず停止（崩れはどの block で見ても配備に掛かる）。
+    if (result.kind === "observed" && !atPin(result.anchor)) return Object.freeze({ class: "d", transaction, reason: "reads_disagree" });
+    if (result.kind === "not_yet" && result.reason === "receipt_absent" && !atPin(result.anchor)) return Object.freeze({ class: "d", transaction, reason: "reads_disagree" });
+    const classification = classifyObservation(transaction, result, expectation, "finalized");
+    // 取り消しだけの取引: 成功した receipt、確定の anchor、一致する取り消しの log がちょうど 1 つ、一致する use が無く、同じ anchor の状態が「使われた」。
+    // ほか（巻き戻った receipt・状態が「使われていない」と答える取り消しなど、互いに合わない観測）は、取り消しにしない（食い違いのまま: 格上げ）。
+    if (
+      classification.class === "a" &&
+      classification.conflict === "canceled" &&
+      result.kind === "observed" &&
+      result.status === "success" &&
+      result.anchor.kind === "finalized" &&
+      result.authorizationUsed === true &&
+      result.matched !== undefined &&
+      result.matched.uses.length === 0 &&
+      result.matched.cancels.length === 1
+    ) {
+      return Object.freeze({ class: "cancel_only", transaction, anchor: Object.freeze({ number: result.anchor.number, hash: result.anchor.hash }) });
+    }
+    return classification;
+  };
+  const finalizedOf = (accepted: AcceptedCandidate): WitnessOutcome => {
+    const evidence: FinalizedSettlement = Object.freeze({
+      kind: "finalized_settlement",
+      expectation,
+      transaction: accepted.transaction,
+      inclusion: Object.freeze({ number: accepted.inclusion.number, hash: accepted.inclusion.hash, transactionIndex: accepted.inclusion.transactionIndex, logIndex: accepted.use.logIndex }),
+      finalizedAnchor: Object.freeze({ number: accepted.anchor.number, hash: accepted.anchor.hash }),
+    });
+    FINALIZED.add(evidence);
+    return Object.freeze({ kind: "finalized", evidence });
+  };
+
+  // 2. 知っている取引と 3. 探索の手がかりを、全て観測してから決める（最初の b・取り消しで返さない: 後の観測の食い違い・不完全を見落とさない）。
+  // 手がかりは手がかり: `F` で観測し直したものだけが数える。
+  const seen: Seen[] = [];
+  for (const transaction of known) {
+    const one = await observeFinalized(transaction);
+    if (one.class === "X") return halt(transaction, one.break);
+    seen.push(one);
+  }
+  // 探索も `F` に固定する（範囲の終わり = `F`）。
+  const search = await reader.searchAuthorizationEvents({ binding: bindingOf(expectation), deadlineAt, pin });
+  const fresh = [...new Set(search.hints.map((hint) => hint.transaction).filter((hash) => typeof hash === "string" && HASH32.test(hash)))].filter((hash) => !known.includes(hash));
+  if (fresh.length > MAX_SEARCH_CANDIDATES) return pending("too_many_candidates");
+  if (known.length + fresh.length > MAX_WITNESS_TRANSACTIONS) return pending("too_many_transactions");
+  for (const transaction of fresh) {
+    const one = await observeFinalized(transaction);
+    if (one.class === "X") return halt(transaction, one.break);
+    seen.push(one);
+  }
+  // 探索の完全さは 1 度だけ計算する: 完全と答え、`F` に固定した範囲（終わりが `F` の番号・hash）で、範囲と手がかりの確かめが通ること。
+  const searchGap: Extract<WitnessOutcome, { kind: "pending" }>["reason"] | undefined = !search.complete ? search.reason : !atPin(search.anchor) ? "reads_disagree" : shortfallOfComplete(search, expectation);
+  // 判断の順（P-T5a の完全さの順）: X（上で返した）→ 探索の不完全・範囲の不足 → まだの候補（d）→ 食い違い（a）→ 使用・取り消しの数 → 決める。
+  if (searchGap !== undefined) return pending(searchGap);
+  // 観測の全体（知っている取引と探索の手がかり。取引の hash で重複なし）での、この nonce の成功した使用 U と成功した取り消し C。
+  const uses = seen.flatMap((one) => (one.class === "b" ? [one.accepted] : []));
+  const cancels = seen.flatMap((one) => (one.class === "cancel_only" ? [one] : []));
+  const consumers = uses.length + cancels.length;
+  const hinted = new Set(search.hints.map((hint) => hint.transaction));
+  // 載らなかった知っている取引（receipt が無い: d `receipt_absent`）を「まだ」に数えない唯一の決まり（見届け・回復の確かめ直し・運用者の解決は、
+  // 全てこの関数を通る）。同じ確定の anchor `F` で、次が全て成り立つ時だけ:
+  //   (1) `F` の `authorizationState(from, nonce)` が「使われた」（この点に来るのは、上で `state.used` が真の時だけ）、
+  //   (2) `F` に固定した authorization の窓の探索が完全（上の `searchGap` が無い）、
+  //   (3) 観測の全体で、この nonce を消費した成功の取引（注文に合う使用、または取り消し）がちょうど 1 つ、
+  //   かつ探索が T そのものを一致する event として挙げていない（挙げていれば、receipt の無さと食い違う: まだ）。
+  // 理由: EIP-3009 の nonce は 1 度しか使えない（使用でも取り消しでも消費される）。T′ が確定したなら、T が後で成功することは無い。T の receipt が
+  // 無いことは、それ以上の何も伝えない。決着は T′ から決める（使用なら (A) finalized・(B) paid_finalized、取り消しなら canceled）。
+  const receiptAbsentButSuperseded = (one: Seen): boolean => one.class === "d" && one.reason === "receipt_absent" && known.includes(one.transaction) && !hinted.has(one.transaction) && consumers === 1;
+  const undecided = seen.find((one) => one.class === "d" && !receiptAbsentButSuperseded(one));
+  if (undecided !== undefined && undecided.class === "d") return pending(undecided.reason);
+  const conflicted = seen.find((one) => one.class === "a");
+  if (conflicted !== undefined) return Object.freeze({ kind: "escalate", reason: "evidence_conflict" });
+  // 使用と取り消しの一意さ（全体で）: 2 つ以上は食い違い（閉じない・返金の事実を作らない・確定にしない）。
+  if (consumers > 1) return Object.freeze({ kind: "escalate", reason: "evidence_conflict" });
+  if (uses.length === 1) return finalizedOf(uses[0]!);
+  if (cancels.length === 1) return expired("canceled", cancels[0]!.anchor);
+  return Object.freeze({ kind: "escalate", reason: "search_not_found" });
+}
+
+function decimalOf(value: unknown): bigint | undefined {
+  return typeof value === "string" && /^(0|[1-9][0-9]*)$/.test(value) ? BigInt(value) : undefined;
+}
+
+/** `source_reconciled`（`unused_after_expiry`・`canceled`）の中身。`witnessReconciliation` の証拠からだけ作る。 */
+export function expiryReconciledPayloadOf(evidence: ExpiryReconciliation, order: OrderRef): Record<string, unknown> {
+  if (!EXPIRY_RECONCILED.has(evidence)) throw new RangeError("evidence has not been decided at a finalized anchor");
+  assertSameOrder(evidence.expectation, order);
+  return { outcome: evidence.outcome, finalizedAnchor: { number: evidence.finalizedAnchor.number.toString(), hash: evidence.finalizedAnchor.hash } };
 }
 
 // ───────────────────────── 行の中身（reducer がそのまま受ける正準の形）

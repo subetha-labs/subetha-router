@@ -591,10 +591,12 @@ describe("§8 証拠: receipt と読み取りの食い違い（d の材料）", 
   it("null receipt is not yet: receipt が null は「まだ」で「無い」ではない（古い履歴を持たない node を含む）", async () => {
     const setup = honest();
     setup.stub.override((call) => (call.method === "eth_getTransactionReceipt" ? { result: null } : undefined));
-    expect(await observe(setup)).toEqual({ kind: "not_yet", reason: "receipt_absent" });
+    // receipt の無さは、読んだ操作の anchor（番号で読み直して確かめたもの）を持つ（P-T5c の 3 回目のレビュー）。
+    const head = setup.chain.head();
+    expect(await observe(setup)).toEqual({ kind: "not_yet", reason: "receipt_absent", anchor: { kind: "latest", number: head.number, hash: head.hash, parentHash: head.parentHash, timestamp: head.timestamp } });
     const pruned = honest();
     pruned.chain.receiptsFrom = pruned.chain.head().number;
-    expect(await observe(pruned)).toEqual({ kind: "not_yet", reason: "receipt_absent" });
+    expect(await observe(pruned)).toMatchObject({ kind: "not_yet", reason: "receipt_absent" });
   });
 
   it("遅れて現れる receipt: 最初は「まだ」、後で観測できる", async () => {
@@ -603,7 +605,7 @@ describe("§8 証拠: receipt と読み取りの食い違い（d の材料）", 
     const stub = new ChainRpcStub(chain);
     const reader = readerFor(stub);
     const tx = authorizationTx({ label: "late", from: PAYER, to: PAY_TO, value: VALUE, nonce: NONCE });
-    expect(await reader.observeTransaction({ transaction: tx.hash, binding: BINDING, anchor: "latest", deadlineAt: far() })).toEqual({ kind: "not_yet", reason: "receipt_absent" });
+    expect(await reader.observeTransaction({ transaction: tx.hash, binding: BINDING, anchor: "latest", deadlineAt: far() })).toMatchObject({ kind: "not_yet", reason: "receipt_absent" });
     chain.mine({ txs: [tx] });
     chain.mineMany(20);
     expect(observed(await reader.observeTransaction({ transaction: tx.hash, binding: BINDING, anchor: "latest", deadlineAt: far() })).depthSufficient).toBe(true);
@@ -843,7 +845,7 @@ describe("§8 証拠: 書く直前の確かめ直しで変わるもの（1 回�
     const first = observed(await observe(setup));
     setup.chain.reorg(first.inclusion.number, () => ({}));
     setup.chain.mine();
-    expect(await observe(setup)).toEqual({ kind: "not_yet", reason: "receipt_absent" });
+    expect(await observe(setup)).toMatchObject({ kind: "not_yet", reason: "receipt_absent" });
   });
 
   it("2 回目の読み取りで log が変わる: 同じ取り込みで、読み取ったとおりの log を返す", async () => {
@@ -1008,6 +1010,47 @@ describe("§2.2 finalized の anchor と遠い祖先（見届け・返金の読�
     expect(result.depthSufficient).toBe(true);
     const stale = readerFor(setup.stub, {}, { wallOffsetSeconds: 100 });
     expect(await stale.observeTransaction({ transaction: setup.tx.hash, binding: BINDING, anchor: "finalized", deadlineAt: far() })).toEqual({ kind: "not_yet", reason: "stale_head" });
+  });
+
+  it("固定（pin）: 観測と探索の anchor は固定した確定の block（finalized の札が進んでも同じ）。latest の祖先でない固定は「まだ」・探索は不完全", async () => {
+    const setup = honest({ after: 80 });
+    const pinned = setup.chain.at(setup.chain.head().number - 50n)!;
+    const pin = { number: pinned.number, hash: pinned.hash };
+    setup.chain.tags.finalized = setup.chain.head().number - 10n;
+    const result = observed(await setup.reader.observeTransaction({ transaction: setup.tx.hash, binding: BINDING, anchor: "finalized", deadlineAt: far(), pin }));
+    expect(result.anchor).toMatchObject({ kind: "finalized", number: pinned.number, hash: pinned.hash });
+    const search = await setup.reader.searchAuthorizationEvents({ binding: BINDING, deadlineAt: far(), pin });
+    expect(search).toMatchObject({ complete: true, toBlock: pinned.number, anchor: { kind: "finalized", number: pinned.number, hash: pinned.hash } });
+    // 同じ高さの別の hash（正規の列に無い block）を固定にした: 読めない・祖先でない → 「まだ」。探索は不完全。
+    const forged = { number: pinned.number, hash: hashOf("not canonical") };
+    expect((await setup.reader.observeTransaction({ transaction: setup.tx.hash, binding: BINDING, anchor: "finalized", deadlineAt: far(), pin: forged })).kind).toBe("not_yet");
+    expect((await setup.reader.searchAuthorizationEvents({ binding: BINDING, deadlineAt: far(), pin: forged })).complete).toBe(false);
+    // 固定は finalized の anchor でだけ受ける。
+    await expect(setup.reader.observeTransaction({ transaction: setup.tx.hash, binding: BINDING, anchor: "latest", deadlineAt: far(), pin })).rejects.toThrow(RangeError);
+  });
+
+  it("固定した確定の block の下の、ある高さの正規の block（readCanonicalBlock）。番号の答えが祖先でない・固定より上・偽の固定は「まだ」。receipt の無さは固定の anchor を持つ", async () => {
+    const setup = honest({ after: 80 });
+    const pinned = setup.chain.at(setup.chain.head().number - 50n)!;
+    const pin = { number: pinned.number, hash: pinned.hash };
+    const target = setup.chain.at(pinned.number - 30n)!;
+    expect(await setup.reader.readCanonicalBlock({ number: target.number, pin, deadlineAt: far() })).toEqual({
+      kind: "observed",
+      anchor: { kind: "finalized", number: pinned.number, hash: pinned.hash, parentHash: pinned.parentHash, timestamp: pinned.timestamp },
+      block: { number: target.number, hash: target.hash },
+    });
+    // 番号で読んだ block が、固定した block の祖先でない（node が別の列を答える）→ 「まだ」。
+    setup.stub.override((call) => (call.method === "eth_getBlockByNumber" && (call.params as unknown[])[0] === `0x${target.number.toString(16)}` ? { result: { ...setup.chain.blockJson(target), hash: hashOf("other branch") } } : undefined));
+    expect((await setup.reader.readCanonicalBlock({ number: target.number, pin, deadlineAt: far() })).kind).toBe("not_yet");
+    setup.stub.override(() => undefined);
+    expect(await setup.reader.readCanonicalBlock({ number: pinned.number + 1n, pin, deadlineAt: far() })).toEqual({ kind: "not_yet", reason: "not_included_by_anchor" });
+    expect((await setup.reader.readCanonicalBlock({ number: target.number, pin: { number: pinned.number, hash: hashOf("forged pin") }, deadlineAt: far() })).kind).toBe("not_yet");
+    // 固定した観測の receipt の無さは、固定した block を anchor に持つ。
+    expect(await setup.reader.observeTransaction({ transaction: hashOf("tx:absent"), binding: BINDING, anchor: "finalized", deadlineAt: far(), pin })).toEqual({
+      kind: "not_yet",
+      reason: "receipt_absent",
+      anchor: { kind: "finalized", number: pinned.number, hash: pinned.hash, parentHash: pinned.parentHash, timestamp: pinned.timestamp },
+    });
   });
 
   it("finalized が latest より新しいと答える node は「まだ」（reads_disagree）", async () => {

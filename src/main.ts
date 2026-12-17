@@ -172,7 +172,7 @@ export interface RouterCapabilities {
    * **実際の RPC への transport は、P-T13 の承認まで、どの入口も作らない**（試験は合成の chain の読み手を渡す）。渡されなければ、mainnet の形は
    * 開くが、注文の作成と購入を受けない（`handover_unavailable`）。`monotonicNow` は読み手の期限と同じ時計。
    */
-  readonly mainnetEvidence?: { readonly reader: EvidenceReader; readonly monotonicNow: () => number; readonly sleep?: (ms: number) => Promise<void> };
+  readonly mainnetEvidence?: { readonly reader: EvidenceReader; readonly monotonicNow: () => number; readonly sleep?: (ms: number) => Promise<void>; readonly witness?: HandoverEvidenceDeps["witness"] };
   /**
    * Circle の facilitator（kind `circle`）を使う network ごとの売り手証明の能力（multirail 設計 §3）。起動側が
    * `tools/real-seller-proof-capability.ts` で作る。route／プロファイルの `source.payTo` と一致しなければ起動しない。
@@ -1263,6 +1263,8 @@ export function handoverCoreOptionsOf(wiring: HandoverWiring, deps: HandoverCore
         if (deps.evidence !== undefined) {
           const recovery = await core.recoverObservations();
           if (recovery.open > 0) deps.note?.(`handover observation recovery is not complete (open=${recovery.open}); new orders, settlement and issuance stay unavailable until it completes`);
+          // 見届けの繰り返し（タスク P-T5c）: 巡回のたびに、確かめ直しの済んでいない注文の確かめ直しも続ける。止めるのは core の `close`。
+          core.startWitness();
         }
       } catch (error) {
         await core?.close().catch(() => undefined);
@@ -2431,6 +2433,10 @@ export async function openMainnetRouter(
     if (identity.network !== profile.source.network || identity.asset !== profile.source.asset.toLowerCase()) {
       throw new ConfigError("mainnet shape: the evidence reader does not read the handover profile's inbound network and asset");
     }
+    // 読み手が照らす実装は、検査済みの設定の承認した実装と同じであること（停止の行・解除の行に書く値と、読み手が確かめる値を 1 つにする）。
+    if (identity.expectedImplementation !== config.inboundEvidence.expectedImplementation.toLowerCase()) {
+      throw new ConfigError("mainnet shape: the evidence reader verifies a different implementation than the checked config approves");
+    }
     const startup = await injected.reader.startupCheck(injected.monotonicNow() + config.inboundEvidence.budgetMs);
     if (!startup.ok) throw new ConfigError(`mainnet shape: the evidence reader failed its startup check (${/^[a-z_]{1,64}$/.test(String(startup.refusal)) ? String(startup.refusal) : "refused"})`);
     const e = config.inboundEvidence;
@@ -2440,6 +2446,7 @@ export async function openMainnetRouter(
       settings: { confirmations: e.confirmations, logWindowBlocks: e.logWindowBlocks, pollMs: e.pollMs, budgetMs: e.budgetMs, searchReserveMs: e.searchReserveMs, expectedImplementation: e.expectedImplementation },
       monotonicNow: injected.monotonicNow,
       ...(injected.sleep === undefined ? {} : { sleep: injected.sleep }),
+      ...(injected.witness === undefined ? {} : { witness: injected.witness }),
     };
   }
   let handoverCore: HandoverCore | undefined;
@@ -2480,7 +2487,13 @@ export async function openMainnetRouter(
   // 返金の運用者の口が先（常に 127.0.0.1 の専用の port）。立たなければ買い手の入口を開けない。
   let refundServer: RefundOperatorServer;
   try {
-    refundServer = await startRefundOperator({ refunds: core.refunds, token: env["ROUTER_REFUND_OPERATOR_TOKEN"] ?? "", port: config.http.refundOperatorPort });
+    refundServer = await startRefundOperator({
+      refunds: core.refunds,
+      token: env["ROUTER_REFUND_OPERATOR_TOKEN"] ?? "",
+      port: config.http.refundOperatorPort,
+      // 運用者が示した取引での見届け（タスク P-T5c）。core が持つ時だけ（証拠の道の無い core は `unavailable`）。
+      reconcile: (paymentId, txRef) => readyHandover.resolveWithTransaction?.(paymentId, txRef) ?? Promise.resolve({ ok: false, code: "unavailable" }),
+    });
   } catch (error) {
     await core.close().catch(() => undefined);
     throw error;

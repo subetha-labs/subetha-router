@@ -672,10 +672,17 @@ describe("ほかの書き手（testnet の journal の道）は印のある jour
     await expectRefused(config, "header_missing");
   });
 
-  test("返金の一覧の道具（読むだけ）は、印のある journal を行として読まずに失敗する", async () => {
+  test("返金の一覧の道具（読むだけ）は、印のある journal の見出しを行として読まない（P-T5c: 見出しを飛ばし、行は 2 行目から seq 1 で読む）", async () => {
     const config = await initialised();
     await appendRows(config, 1);
-    expect(() => recordsOf(readFileSync(config.journalPath, "utf8"))).toThrow(/journal line 1 is not a journal row/);
+    const text = readFileSync(config.journalPath, "utf8");
+    const records = recordsOf(text);
+    expect(records.length).toBeGreaterThan(0);
+    expect(records[0]!.seq).toBe(1);
+    expect(records.every((record) => !Object.hasOwn(record, "journal_feature"))).toBe(true);
+    // 見出しに似た 1 行目（印の名前を持つが正準の形でない）は、行としても見出しとしても読まない。
+    const [, ...rest] = text.split("\n");
+    expect(() => recordsOf([JSON.stringify({ journal_feature: { name: "x" } }), ...rest].join("\n"))).toThrow(/not the canonical header line/);
   });
 });
 

@@ -61,6 +61,18 @@ export interface EvidenceNotYet {
    * `ancestry_unreachable` で、`finalized` の anchor から辿った途中まで確かめた点（あれば）。次の呼び出しの `resumeFrom` に渡すと、そこから続ける。
    */
   readonly progress?: VerifiedAncestor;
+  /**
+   * `receipt_absent` の時だけ: receipt を読んだ操作の anchor（操作の最後に番号で読み直して確かめたもの）。使う側は、自分が固定した anchor と
+   * 同じ時だけ「その anchor で receipt が無かった」として扱う（読み手が固定を無視していないことの確かめ）。
+   */
+  readonly anchor?: AnchorBlock;
+}
+
+/** 確定の anchor に固定した、ある高さの正規の block（`readCanonicalBlock`）。block が anchor の祖先であることを確かめたもの。 */
+export interface CanonicalBlockObservation {
+  readonly kind: "observed";
+  readonly anchor: AnchorBlock;
+  readonly block: BlockRef;
 }
 
 /**
@@ -281,6 +293,11 @@ export interface EvidenceReaderIdentity {
   readonly network: string;
   /** 承認した USDC の proxy（小文字の hex のアドレス）。 */
   readonly asset: string;
+  /**
+   * この読み手が「承認した実装」として照らす値（小文字の hex のアドレス）。読み手の実装の確かめ（起動時の検査・`readImplementation`）は、この値と
+   * 等しいことだけを確かめる。使う側（組み立て・停止の解除の道具）は、読む前に、自分の検査済みの設定の値と等しいことを確かめる。
+   */
+  readonly expectedImplementation: string;
 }
 
 export interface EvidenceReader {
@@ -298,11 +315,21 @@ export interface EvidenceReader {
     readonly deadlineAt: number;
     /** 前の呼び出しが返した `progress`（`finalized` の anchor でだけ受ける）。 */
     readonly resumeFrom?: VerifiedAncestor;
+    /**
+     * 固定する確定の block（`finalized` の anchor でだけ受ける）。あれば anchor はその block（hash で読み、今の `latest` の祖先であることを確かめる）。
+     * 見届けの 1 回の決着が、全ての読み取りを同じ確定の block に揃えるために使う。
+     */
+    readonly pin?: BlockRef;
   }): Promise<TransactionObservationResult>;
   /** anchor での実装の確かめだけ（停止の解除の前に、確定した anchor で）。 */
   readImplementation(request: { readonly anchor: AnchorKind; readonly deadlineAt: number }): Promise<ImplementationResult>;
   /** 取引の無い `authorizationState` の観測（anchor の hash に固定）。 */
   readAuthorizationState(request: { readonly binding: AuthorizationBinding; readonly anchor: AnchorKind; readonly deadlineAt: number }): Promise<AuthorizationStateResult>;
   /** 載り直しの探索（探す検索。結果は手がかりだけ）。範囲は `[latest − logWindowBlocks, latest]` を `logChunkBlocks` ごとに番号の小さい順。 */
-  searchAuthorizationEvents(request: { readonly binding: AuthorizationBinding; readonly deadlineAt: number }): Promise<SearchResult>;
+  searchAuthorizationEvents(request: { readonly binding: AuthorizationBinding; readonly deadlineAt: number; readonly pin?: BlockRef }): Promise<SearchResult>;
+  /**
+   * 固定した確定の block（`pin`）の下で、高さ `number` の正規の block（番号と hash）を読む。block は `pin` の祖先であることを確かめる（近ければ
+   * 親を辿り、遠ければ履歴の contract）。記録した取り込みが正規でなくなったことの、積極的な証拠に使う（設計 §2.4 (A) の外れ）。
+   */
+  readCanonicalBlock(request: { readonly number: bigint; readonly pin: BlockRef; readonly deadlineAt: number }): Promise<CanonicalBlockObservation | EvidenceNotYet>;
 }

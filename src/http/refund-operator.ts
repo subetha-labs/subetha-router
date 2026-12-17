@@ -3,14 +3,18 @@
  *
  * - `127.0.0.1` の専用の port にだけ立てる。公開の listener には載せない（proxy やトンネルでこの port を外へ出さない）。
  * - 認証は `Authorization: Bearer <ROUTER_REFUND_OPERATOR_TOKEN>`（32 バイト以上。定数時間で比べる）。
- * - この口は鍵を持たず、送金もしない。書くのは返金の行だけ（判定と追記は store の同じ queue の中）。
+ * - この口は鍵を持たず、送金もしない。書くのは返金の行だけ（判定と追記は store の同じ queue の中）。印のある journal の配備では、運用者の示した取引での
+ *   見届け（`reconcile`）も受ける: 行を書くのは core の見届け（chain を読んで確かめた時だけ。示された値は手がかり）。
  * - 応答に credential・`ownerKey` は出さない（core の口が返す値だけ）。
  */
 import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { HandoverOperatorResolution } from "../core/handover-types.js";
 import type { RefundAccess } from "../core/orchestrator.js";
 
 export const REFUND_OPERATOR_HOST = "127.0.0.1";
+/** 運用者が示した取引での見届けの道（タスク P-T5c）。 */
+export const HANDOVER_RECONCILE_PATH = "/operator/handover/reconcile";
 export const REFUND_OPERATOR_TOKEN_MIN_BYTES = 32;
 export const REFUND_OPERATOR_BODY_MAX_BYTES = 16 * 1024;
 
@@ -19,6 +23,11 @@ export interface RefundOperatorOptions {
   readonly token: string;
   /** `0` は空いている port（試験用）。 */
   readonly port: number;
+  /**
+   * 印のある journal の配備だけ（タスク P-T5c）: 運用者が示した取引の hash での見届け（`POST /operator/handover/reconcile`、本文 `{paymentId, txRef}`）。
+   * Router が読んで確かめ、示された値は手がかりとしてだけ使う。無ければ、この道は 404。
+   */
+  readonly reconcile?: (paymentId: string, txRef: string) => Promise<HandoverOperatorResolution>;
 }
 
 export interface RefundOperatorServer {
@@ -82,6 +91,19 @@ export async function startRefundOperator(options: RefundOperatorOptions): Promi
     const path = (request.url ?? "").split("?")[0];
     if (request.method === "GET" && path === "/operator/refunds/candidates") {
       return send(response, 200, { candidates: refunds.candidates(), refunds: refunds.list() });
+    }
+    if (request.method === "POST" && path === HANDOVER_RECONCILE_PATH && options.reconcile !== undefined) {
+      const bytes = await readBody(request);
+      if (bytes === undefined) {
+        response.setHeader("connection", "close");
+        return send(response, 413, { error: "body_too_large" });
+      }
+      const body = objectOf(bytes);
+      // 欄は 2 つだけ。hash の形は core も確かめる（ここでは文字列であること）。
+      if (body === undefined || !onlyKeys(body, ["paymentId", "txRef"]) || typeof body["paymentId"] !== "string" || typeof body["txRef"] !== "string") return send(response, 400, { error: "malformed" });
+      const resolution = await options.reconcile(body["paymentId"], body["txRef"]);
+      // 結果は固定の語だけ（hash・値を返さない）。
+      return send(response, resolution.ok ? 200 : 409, resolution);
     }
     if (request.method !== "POST" || (path !== "/operator/refunds/plan" && path !== "/operator/refunds/signed" && path !== "/operator/refunds/sent" && path !== "/operator/refunds/cancel")) {
       return send(response, 404, { error: "not_found" });

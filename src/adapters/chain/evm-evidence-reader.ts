@@ -35,6 +35,7 @@ import type {
   AuthorizationStateResult,
   AuthorizationUse,
   BlockRef,
+  CanonicalBlockObservation,
   EvidenceAssumptionBroken,
   EvidenceNotYet,
   EvidenceNotYetReason,
@@ -821,8 +822,8 @@ export class EvmEvidenceReader implements EvidenceReader {
     this.#config = config;
     this.#chainId = shape.chainId;
     this.#proxy = shape.asset.toLowerCase();
-    this.#identity = Object.freeze({ network: config.network, asset: this.#proxy });
     this.#expectedImplementation = shape.expectedImplementation.toLowerCase();
+    this.#identity = Object.freeze({ network: config.network, asset: this.#proxy, expectedImplementation: this.#expectedImplementation });
     this.#expectedDomainSeparator = domainSeparator({
       domain: { name: shape.domainName, version: shape.domainVersion, chainId: shape.chainId, verifyingContract: shape.asset as `0x${string}` },
     }).toLowerCase();
@@ -968,14 +969,16 @@ export class EvmEvidenceReader implements EvidenceReader {
    * 時刻は `finalized` ≤ `latest`、辿る親は子より新しくない。どれかが合わなければ「まだ」（finalized の時刻を期限の判断に使うため）。
    * 残る信頼: RPC の「確定」の指定そのもの（L1 からの導出）は確かめられない。
    */
-  async #anchored(op: Operation, kind: AnchorKind): Promise<Step<Anchored>> {
+  async #anchored(op: Operation, kind: AnchorKind, pin?: BlockRef): Promise<Step<Anchored>> {
     if (kind === "latest") {
       const latest = await this.#latest(op);
       if (latest.ok) op.anchor = { header: latest.value, kind };
       return latest.ok ? ok({ anchor: latest.value, kind }) : latest;
     }
-    const finalized = await this.#header(op, "finalized");
-    if (!finalized.ok) return finalized;
+    // 固定（`pin`）: 前の操作が確定の anchor として読んだ block（番号と hash）を hash で読み、今の `latest` の祖先であることを同じ決まりで確かめる
+    // （見届けの 1 回の決着の全ての読み取りを、同じ確定の block に揃える。確定は戻らないので、前に確定だった block は今も確定の範囲）。
+    const finalized = pin === undefined ? await this.#header(op, "finalized") : await this.#blockByHash(op, pin.hash, pin.number);
+    if (!finalized.ok) return finalized.stop.kind === "not_yet" && finalized.stop.reason === "ancestry_mismatch" ? stopNotYet("reads_disagree") : finalized;
     const fresh = await this.#latest(op);
     if (!fresh.ok) return fresh;
     // 時刻の順（finalized ≤ latest）は表が確かめる。番号の順はここで。
@@ -1190,6 +1193,15 @@ export class EvmEvidenceReader implements EvidenceReader {
     return Object.freeze({ from, nonce });
   }
 
+  /** 固定の block（`finalized` の anchor でだけ受ける。正準の形の番号と hash の写し）。 */
+  #snapshotPin(pin: unknown, kind: AnchorKind): BlockRef | undefined {
+    if (pin === undefined) return undefined;
+    if (kind !== "finalized") throw new RangeError("pin is accepted only with the finalized anchor");
+    const candidate = pin as { readonly number?: unknown; readonly hash?: unknown };
+    if (typeof candidate.number !== "bigint" || candidate.number < 0n || typeof candidate.hash !== "string" || !/^0x[0-9a-f]{64}$/.test(candidate.hash)) throw new RangeError("pin must be a block number and a lowercase 32-byte hash");
+    return Object.freeze({ number: candidate.number, hash: candidate.hash });
+  }
+
   #snapshotAnchorKind(kind: unknown): AnchorKind {
     if (kind !== "latest" && kind !== "finalized") throw new RangeError("anchor must be latest or finalized");
     return kind;
@@ -1219,6 +1231,35 @@ export class EvmEvidenceReader implements EvidenceReader {
     );
   }
 
+  /**
+   * 固定した確定の block の下の、高さ `number` の正規の block。番号で読んだ block が、固定した block の祖先であること（`#verifyAncestry`）を確かめて返す。
+   * 番号で読んだ block が祖先でなければ（node の列が固定と合わない）「まだ」。
+   */
+  async readCanonicalBlock(request: { readonly number: bigint; readonly pin: BlockRef; readonly deadlineAt: number }): Promise<CanonicalBlockObservation | EvidenceNotYet> {
+    const pin = this.#snapshotPin(request.pin, "finalized");
+    const number = request.number;
+    if (pin === undefined || typeof number !== "bigint" || number < 0n) throw new RangeError("readCanonicalBlock needs a pin and a block number");
+    return this.#run<CanonicalBlockObservation | EvidenceNotYet>(
+      request.deadlineAt,
+      async (op) => {
+        const anchored = await this.#anchored(op, "finalized", pin);
+        if (!anchored.ok) return anchored.stop as EvidenceNotYet;
+        const anchor = anchored.value.anchor;
+        if (number > anchor.number) return notYet("not_included_by_anchor");
+        const response = await this.#request(op, "eth_getBlockByNumber", [quantityHex(number), false]);
+        if (!response.ok) return notYet(response.reason);
+        const header = headerOf(response.result);
+        if (header === undefined || header.number !== number) return notYet("malformed_response");
+        const entered = this.#accept(op, header);
+        if (!entered.ok) return entered.stop as EvidenceNotYet;
+        const ancestry = await this.#verifyAncestry(op, anchor, { number, hash: header.hash }, undefined, undefined);
+        if (!ancestry.ok) return ancestry.stop as EvidenceNotYet;
+        return Object.freeze({ kind: "observed" as const, anchor: publicAnchor("finalized", anchor), block: Object.freeze({ number, hash: header.hash }) });
+      },
+      { usable: (r) => r.kind !== "not_yet", late: notYet("budget_exhausted"), failed: notYet("malformed_response"), confirmAnchor: { when: (r) => r.kind !== "not_yet", stop: (s) => s as EvidenceNotYet } },
+    );
+  }
+
   // ── 候補の取引の観測（確かめる読み取り）
 
   async observeTransaction(request: {
@@ -1227,6 +1268,7 @@ export class EvmEvidenceReader implements EvidenceReader {
     readonly anchor: AnchorKind;
     readonly deadlineAt: number;
     readonly resumeFrom?: VerifiedAncestor;
+    readonly pin?: BlockRef;
   }): Promise<TransactionObservationResult> {
     const transaction = request.transaction;
     if (typeof transaction !== "string" || !/^0x[0-9a-f]{64}$/.test(transaction)) throw new RangeError("transaction must be a lowercase 32-byte hex");
@@ -1235,20 +1277,21 @@ export class EvmEvidenceReader implements EvidenceReader {
     const deadlineAt = request.deadlineAt;
     const resumeFrom = request.resumeFrom;
     if (resumeFrom !== undefined && kind !== "finalized") throw new RangeError("resumeFrom is accepted only with the finalized anchor");
-    return this.#run<TransactionObservationResult>(deadlineAt, (op) => this.#observe(op, transaction, binding, kind, resumeFrom), {
+    const pin = this.#snapshotPin(request.pin, kind);
+    return this.#run<TransactionObservationResult>(deadlineAt, (op) => this.#observe(op, transaction, binding, kind, resumeFrom, pin), {
       usable: (r) => r.kind !== "not_yet",
-      // 観測と X は、返す前に anchor を番号で読み直す（`#confirmAnchor`）。
-      confirmAnchor: { when: (r) => r.kind !== "not_yet", stop: (s) => s },
-      // 途中の点を持つ「まだ」も、期限の後なら点を捨てる。
-      checkLate: (r) => r.kind !== "not_yet" || r.progress !== undefined,
+      // 観測と X と、anchor を持つ receipt の無さは、返す前に anchor を番号で読み直す（`#confirmAnchor`）。
+      confirmAnchor: { when: (r) => r.kind !== "not_yet" || r.anchor !== undefined, stop: (s) => s },
+      // 途中の点・anchor を持つ「まだ」も、期限の後なら捨てる。
+      checkLate: (r) => r.kind !== "not_yet" || r.progress !== undefined || r.anchor !== undefined,
       late: notYet("budget_exhausted"),
       failed: notYet("malformed_response"),
     });
   }
 
-  async #observe(op: Operation, transaction: string, binding: AuthorizationBinding | undefined, kind: AnchorKind, resumeFrom: VerifiedAncestor | undefined): Promise<TransactionObservationResult> {
-    // 1. anchor を先に。
-    const anchored = await this.#anchored(op, kind);
+  async #observe(op: Operation, transaction: string, binding: AuthorizationBinding | undefined, kind: AnchorKind, resumeFrom: VerifiedAncestor | undefined, pin?: BlockRef): Promise<TransactionObservationResult> {
+    // 1. anchor を先に（固定があれば、その確定の block）。
+    const anchored = await this.#anchored(op, kind, pin);
     if (!anchored.ok) return anchored.stop;
     const anchor = anchored.value.anchor;
     // 実装（anchor）。
@@ -1257,7 +1300,8 @@ export class EvmEvidenceReader implements EvidenceReader {
     // 2. receipt。`null` は「まだ」（「無い」の証拠にしない）。
     const receiptResponse = await this.#request(op, "eth_getTransactionReceipt", [transaction]);
     if (!receiptResponse.ok) return notYet(receiptResponse.reason);
-    if (receiptResponse.result === null) return notYet("receipt_absent");
+    // receipt が無い答えにも、この操作の anchor を付ける（操作の最後に番号で読み直して確かめる。使う側が固定と比べる）。
+    if (receiptResponse.result === null) return Object.freeze({ kind: "not_yet" as const, reason: "receipt_absent" as const, anchor: publicAnchor(kind, anchor) });
     const raw = receiptResponse.result;
     if (!isRecord(raw)) return notYet("malformed_response");
     const transactionHash = hash32Of(raw["transactionHash"]);
@@ -1364,15 +1408,17 @@ export class EvmEvidenceReader implements EvidenceReader {
    * 残る信頼: 形の正しい答えが黙って一部の log を落としていても、読み手には見抜けない（anchor の読み直しは完全さの証明にならない）。
    * 見抜けるのは error・壊れた応答・範囲や filter の外の log・同じ位置で中身の違う重複・同じ高さの違う block の hash・anchor の移動だけ。
    */
-  async searchAuthorizationEvents(request: { readonly binding: AuthorizationBinding; readonly deadlineAt: number }): Promise<SearchResult> {
+  async searchAuthorizationEvents(request: { readonly binding: AuthorizationBinding; readonly deadlineAt: number; readonly pin?: BlockRef }): Promise<SearchResult> {
     const binding = this.#snapshotBinding(request.binding);
     const deadlineAt = request.deadlineAt;
+    // 固定（`pin`）があれば、範囲の終わりはその確定の block（`[pin − logWindowBlocks, pin]`）。答えの anchor もその block（`finalized`）。
+    const pin = this.#snapshotPin(request.pin, request.pin === undefined ? "latest" : "finalized");
     let hints: SearchHint[] = [];
     const incomplete = (reason: Extract<SearchResult, { complete: false }>["reason"]): SearchResult => Object.freeze({ kind: "search", complete: false, reason, hints: Object.freeze([...hints]) });
     return this.#run<SearchResult>(
       deadlineAt,
       async (op) => {
-        const anchor = await this.#latest(op);
+        const anchor = pin === undefined ? await this.#latest(op) : await this.#anchored(op, "finalized", pin).then((step) => (step.ok ? ok(step.value.anchor) : step));
         if (!anchor.ok) return incomplete(anchor.stop.kind === "not_yet" && anchor.stop.reason === "budget_exhausted" ? "budget_exhausted" : "anchor_unavailable");
         const head = anchor.value;
         const window = BigInt(this.#config.logWindowBlocks);
@@ -1446,7 +1492,7 @@ export class EvmEvidenceReader implements EvidenceReader {
         if (still.hash !== head.hash || still.number !== head.number) return incomplete("anchor_moved");
         if (op.facts.enter(still) === undefined) return incomplete("search_disagreement");
         hints = [...hints].sort((a, b) => (a.blockNumber === b.blockNumber ? a.logIndex - b.logIndex : a.blockNumber < b.blockNumber ? -1 : 1));
-        return Object.freeze({ kind: "search" as const, complete: true as const, anchor: publicAnchor("latest", head), fromBlock, toBlock: head.number, hints: Object.freeze([...hints]) });
+        return Object.freeze({ kind: "search" as const, complete: true as const, anchor: publicAnchor(pin === undefined ? "latest" : "finalized", head), fromBlock, toBlock: head.number, hints: Object.freeze([...hints]) });
       },
       // 期限の後の結果は、完全でも不完全でも捨てる（不完全の手がかりも返さない）。
       { usable: (r) => r.complete, checkLate: () => true, late: incomplete("budget_exhausted"), failed: incomplete("malformed_response") },

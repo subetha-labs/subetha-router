@@ -1424,7 +1424,9 @@ export function reduceMarkedRow(ledger: MarkedLedger, row: MarkedRow, context: M
       // （store が状態を `closed` にする。再起動の照合は 2 つ目の終わりの行を書かない）。
       if (context.status !== undefined && isTerminal(context.status)) return refuse("status_conflict");
       // 期限で閉じるのは決済の無い注文、決着で閉じるのは発行しない決着の出た注文。
-      if (reason === "expired_unsettled" ? order.rows.includes("source_settled") : order.reconciled === undefined || order.reconciled === "finalized") return refuse("status_conflict");
+      // 期限で閉じるのは、facilitator の成功の応答（`source_acknowledged`）の無い注文だけ（タスク P-T5c。厳しい側の読み）: 応答を受けた注文は、支払いが
+      // 載ったかもしれない。期限で閉じると「決済されていない」と見せてしまうので、決着（`paid_finalized`・`unused_after_expiry`・`canceled`）を待って閉じる。
+      if (reason === "expired_unsettled" ? order.rows.includes("source_settled") || order.rows.includes(SOURCE_ACKNOWLEDGED_EVENT) : order.reconciled === undefined || order.reconciled === "finalized") return refuse("status_conflict");
       return step({ ...order, closed: reason });
     }
     case SOURCE_RECONCILED_EVENT:
@@ -1494,15 +1496,18 @@ function reconciledStep(ledger: MarkedLedger, paymentId: string, order: MarkedOr
   const refs = inclusion === undefined ? [anchor] : [blockRefOfInclusion(inclusion), anchor];
   if (!viewConsistent(order.view, refs)) return refuse("evidence_inconsistent");
   const settled = order.rows.includes("source_settled");
-  // `finalized` は、外れていない今の取り込みの確定だけ（今の取り込みは `source_settled` で初めて決まるので、`source_settled` の無い注文も断る）。
+  // `finalized` は `source_settled` のある注文だけ（今の取り込みは `source_settled` で初めて決まる）。外れていない注文は、今の取り込みの確定だけ。
+  // **外れた注文**（タスク P-T5c の決め。`src/core/mainnet-evidence.ts` の冒頭の 5「古すぎる取り込み」）: 確定の anchor で確かめた取り込みなら、今の別名と
+  // 違ってもよい（`latest` の祖先の確かめが届かない古い取り込みは、載り直しの行 `source_realiased` を書けない）。その取り込みに別名を付け替えるが、
+  // **外れたまま**にする（外れを解くのは `source_realiased` だけ。記録 §4）: 発行は `displaced` で止まり続け、決済済みとも言わない（厳しい側）。
   // `paid_finalized` は `source_settled` の無い注文だけ。
-  if (outcome === "finalized" && (order.displaced || !sameInclusion(order.alias, inclusion!))) return refuse("reconcile_condition");
+  if (outcome === "finalized" && (!settled || (!order.displaced && !sameInclusion(order.alias, inclusion!)))) return refuse("reconcile_condition");
   if (outcome === "paid_finalized" && settled) return refuse("reconcile_condition");
-  // 取り込みの持ち主: `finalized` の取り込みは今の別名（この注文のもの）。`paid_finalized` は `realias` が確かめる。
+  // 取り込みの持ち主: 外れていない注文の `finalized` の取り込みは今の別名（この注文のもの）。外れた注文の `finalized` と `paid_finalized` は `realias` が確かめる。
   // 決着の後に block の組を持つ行は来ない（決着は 1 度、決着の後の外れ・載り直し・決済は拒む）ので、見え方には足さない。
   const next: MarkedOrder = identified({ ...order, reconciled: outcome as ReconcileOutcome }, inclusion === undefined ? [] : [inclusion.txRef]);
-  // 運用者が示した取引（`paid_finalized`）も、別名の索引を同じ行の中で一度に更新する。
-  return outcome === "paid_finalized" ? realias(ledger, paymentId, next, inclusion!, refuse, step) : step(next);
+  // 運用者が示した取引（`paid_finalized`）と、外れた注文の確定した取り込みも、別名の索引を同じ行の中で一度に更新する。
+  return outcome === "paid_finalized" || (outcome === "finalized" && order.displaced) ? realias(ledger, paymentId, next, inclusion!, refuse, step) : step(next);
 }
 
 /** 取り込みの位置（block の中の log の位置）が、今、別の注文のもの。 */

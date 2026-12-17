@@ -36,6 +36,10 @@ import type {
   HandoverInclusionWitness,
   HandoverIssuedResult,
   HandoverObservationRecovery,
+  HandoverOperatorResolution,
+  HandoverWitnessPass,
+  HandoverWitnessScheduler,
+  HandoverWitnessSettings,
   HandoverNotAcceptedReason,
   HandoverOpenInput,
   HandoverOpenResult,
@@ -54,14 +58,43 @@ import type {
   MarkedSigningBoundary,
 } from "./handover-types.js";
 import { HANDOVER_MAX_HEADER_VALUE_BYTES } from "./handover-vault.js";
-import { fingerprintOf, handoverEntryOf, handoverProjectionOf, stableJson, toPublicStatus, type Intent, type IntentHandover } from "./intent.js";
+import { fingerprintOf, handoverEntryOf, handoverProjectionOf, isTerminal, stableJson, toPublicStatus, type Intent, type IntentHandover, type PublicStatus } from "./intent.js";
 import { standardCredentialDigest } from "./orchestrator.js";
 import { LedgerDuplicateError, LedgerLifetimeError, LedgerRecordTooLargeError, MAX_QUOTE_LIFETIME_MS, type LedgerQuote } from "./quote-ledger.js";
 import { MarkedRowRefusedError, OutboundSignerChangedError, handoverBindingOf, handoverCreatedPatch, handoverFieldsOf, markedUnpaidHandoverFieldsOf, type IntentStore } from "./store.js";
 import { issuedCredentialProblemOf } from "../shared/eip3009.js";
 import { refundSettlePatch } from "./inbound-key.js";
-import { confirmSettlement, haltPayloadOf, realiasedPayloadOf, settledPayloadOf, settlementExpectationOf, unknownPayloadOf, type AssumptionHalt, type EvidenceUnknownReason, type OrderRef, type SettlementOutcome } from "./mainnet-evidence.js";
-import { OBSERVATION_CONFIRMED_AFTER_RESTART_REASON, SOURCE_ACKNOWLEDGED_EVENT, SOURCE_DISPLACED_EVENT, SOURCE_REALIASED_EVENT, boundAuthorizationOf, type MarkedInclusion } from "./mainnet-records.js";
+import {
+  confirmDisplacement,
+  confirmSettlement,
+  escalationPayloadOf,
+  expiryReconciledPayloadOf,
+  haltPayloadOf,
+  realiasedPayloadOf,
+  reconciledPayloadOf,
+  settledPayloadOf,
+  settlementExpectationOf,
+  unknownPayloadOf,
+  verifyFinalized,
+  witnessReconciliation,
+  type AssumptionHalt,
+  type EvidenceUnknownReason,
+  type OrderRef,
+  type SettlementOutcome,
+} from "./mainnet-evidence.js";
+import {
+  HANDOVER_CLOSED_EVENT,
+  OBSERVATION_CONFIRMED_AFTER_RESTART_REASON,
+  SOURCE_ACKNOWLEDGED_EVENT,
+  SOURCE_DISPLACED_EVENT,
+  SOURCE_REALIASED_EVENT,
+  SOURCE_RECONCILED_EVENT,
+  SOURCE_RECONCILE_ESCALATED_EVENT,
+  boundAuthorizationOf,
+  maySaySettled,
+  type MarkedInclusion,
+  type SourceDisclosure,
+} from "./mainnet-records.js";
 
 export type * from "./handover-types.js";
 
@@ -297,26 +330,58 @@ function retryAfterOf(reason: GateRejection, nowMs: number): number {
   return reason.startsWith("rate_") ? GATE_WINDOW_MS - (((nowMs % GATE_WINDOW_MS) + GATE_WINDOW_MS) % GATE_WINDOW_MS) : CONCURRENCY_RETRY_MS;
 }
 
+/** 印のある journal の注文の写しの材料（store の `markedViewFactsFor`。行だけから）。 */
+export interface MarkedViewFacts {
+  readonly disclosure: SourceDisclosure;
+  /** 今の取り込みの取引（別名）。無ければ `undefined`。 */
+  readonly currentTxRef?: string;
+}
+
+/** 公開の状態のうち「払った」と読める語（決済済みと言ってよくない注文には使わない）。 */
+const PAID_FAMILY: ReadonlySet<PublicStatus> = new Set<PublicStatus>(["paid", "paid_data_unavailable"]);
+
+/**
+ * 公開の状態。印のある注文で、記録 §6 が決済済みと言ってよいとしない時（外れ・格上げ・失われた決着・確定した支払いだけ）は、「払った」の語の代わりに
+ * `unknown`（決まっていない・言えない）。ほかは今までの表のまま。
+ */
+function publicStatusOf(intent: Intent, disclosure: SourceDisclosure | undefined): PublicStatus {
+  const status = toPublicStatus(intent.status);
+  if (disclosure !== undefined && !maySaySettled(disclosure) && PAID_FAMILY.has(status)) return "unknown";
+  return status;
+}
+
 /** 購入の非秘密の写し（設計 §7 の「射影」）。 */
-export function handoverViewOf(intent: Intent, nowMs: number): HandoverPaymentView {
+export function handoverViewOf(intent: Intent, nowMs: number, marked?: MarkedViewFacts): HandoverPaymentView {
   const projection = handoverProjectionOf(intent, nowMs);
-  const txRef = intent.source.txRef;
-  const settled = typeof txRef === "string" && txRef !== "";
+  const disclosure = marked?.disclosure;
+  // 印のある journal の注文（`marked` あり）: 領収の取引は今の取り込み（別名。付け替えの後は新しい取引）。決済の行の `txRef` は使わない。
+  const txRef = marked === undefined ? intent.source.txRef : marked.currentTxRef;
+  // 決済済みと言うか・受信の領収（`PAYMENT-RESPONSE` の材料）を載せるか・公開の状態に「払った」の語を使うかは、記録 §6 の表の 1 つの関数
+  // （`sourceDisclosureOf` → `maySaySettled`）だけが決める（`txRef` があるだけでは言わない: 外れ・格上げ・失われた決着）。
+  const settled = disclosure === undefined ? typeof txRef === "string" && txRef !== "" : maySaySettled(disclosure) && typeof txRef === "string" && txRef !== "";
   const bound = intent.boundCredential;
-  const sourceLeg: HandoverPaymentView["legs"]["source"] = settled
-    ? "settled"
-    : intent.status === "source_failed" || (intent.status === "created" && bound === undefined)
-      ? "not_settled"
-      : "unresolved";
+  const sourceLeg: HandoverPaymentView["legs"]["source"] =
+    disclosure !== undefined
+      ? settled
+        ? "settled"
+        : disclosure === "not_settled"
+          ? "not_settled"
+          : "unresolved"
+      : settled
+        ? "settled"
+        : intent.status === "source_failed" || (intent.status === "created" && bound === undefined)
+          ? "not_settled"
+          : "unresolved";
   const issuance: HandoverPaymentView["legs"]["issuance"] = projection === undefined ? "none" : projection.artifact !== "none" ? "issued" : projection.issuanceReserved ? "reserved" : "none";
   const until = intent.source.mayStillSettleUntil ?? bound?.validBefore ?? intent.source.settleWindow;
   return {
     paymentId: intent.paymentId,
-    status: toPublicStatus(intent.status),
+    status: publicStatusOf(intent, disclosure),
     ...(intent.terminalReason === undefined ? {} : { terminalReason: intent.terminalReason }),
     ...(projection === undefined ? {} : { handover: projection }),
     legs: { source: sourceLeg, issuance },
-    ...(settled ? { source: { network: intent.source.network, txRef, ...(typeof bound?.payer === "string" ? { payer: bound.payer } : {}) } } : {}),
+    ...(disclosure === undefined ? {} : { sourceDisclosure: disclosure }),
+    ...(settled ? { source: { network: intent.source.network, txRef: txRef as string, ...(typeof bound?.payer === "string" ? { payer: bound.payer } : {}) } } : {}),
     ...(typeof until === "number" && Number.isSafeInteger(until) && until > 0 ? { mayStillSettleUntil: until } : {}),
   };
 }
@@ -354,6 +419,23 @@ export function markedSigningBoundaryOf(store: IntentStore, paymentId: string): 
     },
   } satisfies MarkedSigningBoundary);
 }
+
+/** 発行の予約の行（閉じる行は、予約の後には書かない）。 */
+const HANDOVER_RESERVED_ROW = "handover_issuance_reserved";
+
+/** 2 つの取り込みが同じ（取引・block・log の位置）。 */
+function sameInclusion(a: MarkedInclusion, b: MarkedInclusion): boolean {
+  return a.txRef === b.txRef && a.blockNumber === b.blockNumber && a.blockHash === b.blockHash && a.logIndex === b.logIndex;
+}
+
+/** 見届けの繰り返しの既定の時計（`setTimeout`。プロセスの終わりを引き止めない）。 */
+const DEFAULT_WITNESS_SCHEDULER: HandoverWitnessScheduler = Object.freeze({
+  after(ms: number, run: () => void): () => void {
+    const timer = setTimeout(run, ms);
+    timer.unref?.();
+    return () => clearTimeout(timer);
+  },
+});
 
 /** facilitator の成功の応答の取引の hash として受ける形（小文字の 32 バイトの hex だけ。ほかの形は成功として扱わない）。 */
 const ACK_TX_HASH = /^0x[0-9a-f]{64}$/;
@@ -486,7 +568,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
       upstream: { url: intent.handover?.url ?? "", method: "GET" },
       header: { name: headerName, value: headerValue },
       expiresAt: expiresAtMs,
-      view: handoverViewOf(intent, now()),
+      view: viewOf(intent),
       disclosures: disclosuresOf(intent.handover),
     };
   }
@@ -502,10 +584,28 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
   /**
    * 昇格した注文の状態（設計 §7 の表。`open`・`retrieve`・購入の再送が同じ関数を通る）。
    */
+  /** 購入の写し。印のある journal の注文は、受信レグの見せ方を記録 §6 の表（`store.sourceDisclosureFor`）で決める。 */
+  function viewOf(intent: Intent, nowMs: number = now()): HandoverPaymentView {
+    return handoverViewOf(intent, nowMs, store.markedViewFactsFor(intent.paymentId));
+  }
+
   function stateOfPromoted(intent: Intent): HandoverStateResult {
     const nowMs = now();
-    const view = handoverViewOf(intent, nowMs);
+    const view = viewOf(intent, nowMs);
     const disclosures = disclosuresOf(intent.handover);
+    const disclosure = view.sourceDisclosure;
+    // 印のある journal の注文（買い手に見せる状態の表。タスク P-T5c）: 発行済みの署名の取り直しは今の決まりのまま（記録 §4「停止の間も…取り直し…は動く」）。
+    // それ以外は、受信レグの見せる状態を先に当てる: 確定した支払いがあるが発行しない → `paid_no_credential`、失われた決着・閉じた注文 → `payment_not_completed`、
+    // まだ言えない（外れ・格上げ・受け付けただけ）→ `payment_unresolved`（状態が `source_settled`・`paid_undelivered` でも「払われた」とは言わない）。
+    if (disclosure !== undefined && intent.status !== "credential_issued") {
+      if (disclosure === "paid_not_issued") return { kind: "paid_no_credential", view, disclosures };
+      if (disclosure === "settlement_lost") return { kind: "payment_not_completed", view, reason: "settlement_lost", disclosures };
+      if (intent.status === "closed") {
+        const closedReason = store.markedOrderOf(intent.paymentId)?.closed;
+        return { kind: "payment_not_completed", view, ...(closedReason === undefined ? {} : { reason: closedReason }), disclosures };
+      }
+      if (disclosure === "unresolved" && intent.status !== "created") return { kind: "payment_unresolved", view, disclosures };
+    }
     switch (intent.status) {
       case "credential_issued":
         if (view.handover === undefined || view.handover.artifact !== "stored") return { kind: "handover_credential_expired", view };
@@ -1216,7 +1316,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
   function unrecordedUnknown(paymentId: string, reason: string, issuance: "none" | "reserved"): HandoverPurchaseResult {
     const intent = store.byPaymentId(paymentId);
     if (intent === undefined) return { kind: "handover_unavailable", reason: "journal_unavailable" };
-    const view = handoverViewOf(intent, now());
+    const view = viewOf(intent);
     return {
       kind: "paid_no_credential",
       view: { ...view, status: "unknown", terminalReason: reason, legs: { source: view.legs.source, issuance: view.legs.issuance === "none" ? issuance : view.legs.issuance } },
@@ -1437,12 +1537,36 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
    *   列に並んでいる間に、別の注文の書きかけの行が書き終わって鍵へ進めるので、柵が先。
    * 返すのは、`pending` でない結果（確かめた・停止・進めない）。読み手が投げた時（配線の誤り）は `undefined`。
    */
-  async function confirmWithinBudget(ref: OrderRef, transaction: string, firstSearch: "if_unrelated" | "now"): Promise<Exclude<SettlementOutcome, { kind: "pending" }> | { readonly kind: "gave_up" } | undefined> {
+  /**
+   * 記録した取り込みが正規でなくなったことの積極的な証拠を、1 回の読み手の操作の列で探す（`confirmDisplacement`。**注文の鍵の中で呼ぶこと**）。
+   * 停止（X）を見たら柵を立てて停止を記録する。読み手が投げた時・形の違う記録は「まだ」。
+   */
+  async function displacementWithin(ref: OrderRef, recorded: MarkedInclusion, until?: number): Promise<"displaced" | "pending" | "halted"> {
+    if (evidence === undefined) return "pending";
+    const { reader, settings, monotonicNow } = evidence;
+    const deadlineAt = Math.min(monotonicNow() + settings.budgetMs, until ?? Number.POSITIVE_INFINITY);
+    let outcome: Awaited<ReturnType<typeof confirmDisplacement>>;
+    try {
+      outcome = await confirmDisplacement(reader, settlementExpectationOf(ref, { confirmations: settings.confirmations, logWindowBlocks: settings.logWindowBlocks }), { transaction: recorded.txRef, blockNumber: BigInt(recorded.blockNumber), blockHash: recorded.blockHash }, deadlineAt);
+    } catch {
+      return "pending";
+    }
+    if (outcome.kind === "halt") {
+      store.raiseHaltBarrier();
+      await recordHalt(ref.paymentId, outcome.halt);
+      return "halted";
+    }
+    return outcome.kind;
+  }
+
+  async function confirmWithinBudget(ref: OrderRef, transaction: string, firstSearch: "if_unrelated" | "now", until?: number): Promise<Exclude<SettlementOutcome, { kind: "pending" }> | { readonly kind: "gave_up" } | undefined> {
     if (evidence === undefined) return undefined;
     const { reader, settings, monotonicNow } = evidence;
     const startedAt = monotonicNow();
-    const observeUntil = startedAt + settings.budgetMs - settings.searchReserveMs;
-    const deadlineAt = startedAt + settings.budgetMs;
+    // `until`（見届けの注文ごとの期限。タスク P-T5c）があれば、その時刻で頭打ち（探索の取り置きも同じ幅だけ前へ）。
+    const deadlineAt = Math.min(startedAt + settings.budgetMs, until ?? Number.POSITIVE_INFINITY);
+    const observeUntil = deadlineAt - settings.searchReserveMs;
+    if (deadlineAt <= startedAt) return { kind: "gave_up" };
     const maxAttempts = Math.ceil(settings.budgetMs / settings.pollMs) + 2;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       const search = firstSearch === "now" || monotonicNow() >= observeUntil ? "now" : "if_unrelated";
@@ -1549,7 +1673,11 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
    * 走って崩れを見ず、**書こうとした行が全て書けた**時だけ真（変わらない・付け替えた・外れを記録して付け替えの確かめがまだ）。行を書けなかった時
    * （外れの行でも付け替えの行でも）と、「外れたまま」で 1 回も走り切っていない時は偽。
    */
-  async function recheckWithinOrder(paymentId: string, write: RowWriter = (event, patch) => store.append(paymentId, event, patch)): Promise<{ readonly result: HandoverInclusionRecheck; readonly complete: boolean }> {
+  async function recheckWithinOrder(
+    paymentId: string,
+    write: RowWriter = (event, patch) => store.append(paymentId, event, patch),
+    until?: number,
+  ): Promise<{ readonly result: HandoverInclusionRecheck; readonly complete: boolean; readonly journalFailed?: true }> {
     let observed = false;
     const answer = (result: HandoverInclusionRecheck, complete = false): { readonly result: HandoverInclusionRecheck; readonly complete: boolean } => ({ result, complete });
     if (closed) return answer("unavailable");
@@ -1558,8 +1686,19 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
     const previous: MarkedInclusion | undefined = before?.alias;
     if (before === undefined || ref === undefined || previous === undefined || before.reconciled !== undefined) return answer("unavailable");
     /** 確かめた直後の、付け替えの行の中身（確かめた証拠からだけ作る。`previous` は今の取り込み）。 */
-    const confirmOnce = async (): Promise<{ readonly inclusion: MarkedInclusion; readonly previous: MarkedInclusion } | "halted" | "pending"> => {
-      const outcome = await confirmWithinBudget(ref, previous.txRef, "now");
+    const confirmOnce = async (): Promise<{ readonly inclusion: MarkedInclusion; readonly previous: MarkedInclusion } | "halted" | "pending" | "absent"> => {
+      const outcome = await confirmWithinBudget(ref, previous.txRef, "now", until);
+      // 設計 §2.4 (A)「receipt が消えた → `source_displaced`」: 確かめが通らなかった時だけ、記録した取り込みが正規でなくなったことの積極的な証拠
+      // （`confirmDisplacement`: 1 つの確定の anchor に固定した、高さの block の hash の違い・receipt の無さ・取り込みの高さを含む完全な探索）を探す。
+      // 揃えば外れとして記録してよい観測（`observed`）。揃わなければ（遅れた頭・窓の外・読めない・食い違い）、行を書かない（「まだ」）。
+      if (outcome !== undefined && outcome.kind === "unresolved") {
+        const lost = await displacementWithin(ref, previous, until);
+        if (lost === "halted") return "halted";
+        if (lost === "displaced") {
+          observed = true;
+          return "absent";
+        }
+      }
       if (outcome === undefined || outcome.kind === "gave_up" || outcome.kind === "unresolved") return "pending";
       if (outcome.kind === "halt") {
         await recordHalt(paymentId, outcome.halt);
@@ -1573,20 +1712,26 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
       if (!before.displaced) {
         const seen = await confirmOnce();
         if (seen === "halted" || seen === "pending") return answer(seen);
+        if (seen === "absent") {
+          // receipt が消え、代わりの取り込みも無い: 外れを記録する（決済済みと言わなくなる）。付け替えの確かめは次の呼び出しから（同じ答えになる）。
+          await write(SOURCE_DISPLACED_EVENT, { lost: { ...previous } });
+          return answer("displaced", true);
+        }
         if (same(seen.inclusion, previous)) return answer("unchanged", true);
         await write(SOURCE_DISPLACED_EVENT, { lost: { ...seen.previous } });
       }
       // 外れの行を書いた後は、前の確かめを使わない: 新しく確かめ、その直後に付け替えの行を書く。
       const fresh = await confirmOnce();
       if (fresh === "halted") return answer("halted");
-      // 付け替えの確かめがまだ: この呼び出しで外れを確かめて記録していれば済み（`observed`）。外れたままで来て 1 回も走り切っていなければ、済みでない。
-      if (fresh === "pending") return answer("displaced", observed);
+      // 付け替えの確かめがまだ・代わりが無い: この呼び出しで外れを確かめて記録したか、代わりの無さを完全な読み取りで見ていれば済み（`observed`）。
+      // 外れたままで来て 1 回も走り切っていなければ、済みでない。
+      if (fresh === "pending" || fresh === "absent") return answer("displaced", observed);
       await write(SOURCE_REALIASED_EVENT, fresh);
       return answer("realiased", true);
     } catch {
       // 行を書けなかった（拒まれた・追記の失敗）。今の行の状態で答える（済みにはしない: `complete` は偽）。
       note?.(`handover inclusion recheck could not journal a row (paymentId=${paymentId})`);
-      return answer(store.markedOrderOf(paymentId)?.displaced === true ? "displaced" : "pending");
+      return { ...answer(store.markedOrderOf(paymentId)?.displaced === true ? "displaced" : "pending"), journalFailed: true };
     }
   }
 
@@ -1594,7 +1739,8 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
    * 確かめの済んでいない注文の確かめ直し（タスク P-T5b。**この 1 つの操作だけ**が行う）。対象は `store.openObservations`（起動で読み込んだ行の終わりの
    * `store.recoveryCandidates`）の 2 種類:
    * - **取り込みの見直しの対象だった注文**（`source_settled` があり、決着が無い。発行済み・未発行で終わった注文も含む）: 見直し（`recheckInclusion` の中身）を
-   *   最後まで走らせる。変わらない・付け替えた・外れを記録した → 済み（プロセスの記憶。行は見直しが書くものだけ）。読めない・対象でない → 残る。
+   *   最後まで走らせる。変わらない・付け替えた・外れを記録した → 済み（プロセスの記憶。行は見直しが書くものだけ）。走り切らなければ（行が書けなかった時を
+   *   除く）、同じ操作の中で共通の決着（`witnessReconciliation`）を走らせ、決着の行か格上げを書けたら済み。どちらも決まらない → 残る。
    *   停止（X）→ 柵 → 停止の印 → `deployment_halted`。その注文の発行は懸かっていないが、見直しが見たかもしれない崩れは配備の全体に掛かる。
    * - **購入の確かめの途中だった注文**（下）: 前のプロセスが
    * `source_acknowledged` の後・結果の行の前に落ちた注文。落ちた確かめが前提の崩れ（X）を見ていたかもしれないので、済むまで回復の柵
@@ -1607,22 +1753,54 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
    * 起動時に、受付を開く前に 1 度呼ぶ（`openMainnetRouter`）。残った注文は、見届け（P-T5c）が続けて呼んで進める。
    */
   function recoverObservations(): Promise<HandoverObservationRecovery> {
+    return recoverSome(undefined).then((done) => done.report);
+  }
+
+  /** 確かめ直しの順の始まり（巡回ごとに 1 つずらす: 前の方の注文が毎回の上限を使い切って、後ろの注文が読まれないことを防ぐ）。 */
+  let recoveryCursor = 0;
+
+  /**
+   * 確かめ直しの本体。`limit` が無ければ（起動の 1 度）全ての残りを見る。`limit` があれば（巡回）、その数までを、後回しを守り、始まりをずらして見る。
+   * 返す `examined` は、実際に確かめた注文の数（巡回の上限に数える）。
+   */
+  function recoverSome(limit: number | undefined): Promise<{ readonly report: HandoverObservationRecovery; readonly examined: number }> {
     const report = (): HandoverObservationRecovery => ({ open: store.openObservations.length, halted: store.markedHalted });
     // 確かめ直しは 1 つずつ（同時に呼ばれた 2 つ目は、1 つ目の後に、残りだけを見る）。
-    return withKey("handover-observation-recovery", async (): Promise<HandoverObservationRecovery> => {
-      if (closed || evidence === undefined) return report();
-      for (const paymentId of store.openObservations) {
+    return withKey("handover-observation-recovery", async () => {
+      let examined = 0;
+      if (closed || evidence === undefined) return { report: report(), examined };
+      const open = store.openObservations;
+      const start = limit === undefined || open.length === 0 ? 0 : recoveryCursor % open.length;
+      if (limit !== undefined) recoveryCursor += 1;
+      for (const paymentId of [...open.slice(start), ...open.slice(0, start)]) {
         // 止まっている配備では確かめない（停止が既に全てを止めている。柵は残る: 停止を解いた後の起動が、確かめ直しから始める）。
         if (store.markedHalted) break;
+        if (limit !== undefined) {
+          if (examined >= limit) break;
+          const waiting = witnessBackoff.get(paymentId);
+          if (waiting !== undefined && waiting.nextAt > evidence.monotonicNow()) continue;
+        }
         const orderDigest = store.byPaymentId(paymentId)?.handover?.orderDigest;
         if (orderDigest === undefined) continue;
+        examined += 1;
+        let witnessed: WitnessStep | undefined;
         // 注文の鍵の中で、store の持ち主の印の下で走らせる（その間だけ、この注文の行を書ける。済んだ注文は `run` が呼ばれない）。
         await withOrder(orderDigest, () =>
           store.runObservationRecovery(paymentId, async (kind, write): Promise<boolean> => {
             if (closed) return false;
             // この注文の行は、store から受けた `write`（この 1 回の確かめ直しだけの追記の口）で書く。ほかの所の追記は、行の門が拒む。
             // 取り込みの見直し: 済みにするのは、確かめが走り切って崩れを見ず、書こうとした行が全て書けた時だけ（`complete`）。
-            if (kind === "inclusion") return (await recheckWithinOrder(paymentId, write)).complete;
+            if (kind === "inclusion") {
+              // 見直し（`recheckWithinOrder`）を走らせ、走り切らなければ（行が書けなかった時を除く）、同じ操作・同じ注文の期限の中で、ふつうの共通の決着
+              // （`witnessReconciliation`）を走らせる（P-T5c の 3 回目のレビュー）。決着（取り消し・別の使用 T′ の確定・期限切れ）か格上げを書けたら済み。
+              witnessed = await witnessWithinOrder(paymentId, write, undefined, true, true);
+              return recoveryDone(paymentId, witnessed);
+            }
+            // 見届けの観測（(c)）: 期限の前でも 1 度だけ確定の anchor の状態を読む。崩れも「まだ」も無く終われば済み。
+            if (kind === "witness") {
+              witnessed = await witnessWithinOrder(paymentId, write, undefined, true);
+              return !witnessed.halted && witnessed.observed;
+            }
             const ackTxRef = store.markedOrderOf(paymentId)?.ackTxRef;
             if (ackTxRef === undefined) return false;
             try {
@@ -1635,9 +1813,363 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
             return false;
           }),
         );
+        // 巡回の中: 済まなかった注文は、見届けと同じ後回しに入れる（済んだ注文は後回しから外す）。
+        if (limit !== undefined) {
+          if (store.openObservations.includes(paymentId)) noteWitness(paymentId, witnessed?.progressed === true ? witnessed : { progressed: false, halted: false, escalated: witnessed?.escalated === true, recheckComplete: false, observed: false, journalFailed: false }, evidence.monotonicNow());
+          else witnessBackoff.delete(paymentId);
+        }
       }
-      return report();
+      return { report: report(), examined };
     });
+  }
+
+  /* ──────────────────────────────────────────────────────────────────────────────
+   * 見届け（印のある journal の配備だけ。設計 §2.4、タスク P-T5c）
+   * ────────────────────────────────────────────────────────────────────────────── */
+
+  const witnessSettings: HandoverWitnessSettings = {
+    intervalMs: positiveOr(evidence?.witness?.intervalMs, 60_000),
+    maxOrdersPerPass: positiveOr(evidence?.witness?.maxOrdersPerPass, 16),
+    maxBackoffMs: positiveOr(evidence?.witness?.maxBackoffMs, 900_000),
+    escalatedIntervalMs: positiveOr(evidence?.witness?.escalatedIntervalMs, 1_800_000),
+    scheduler: evidence?.witness?.scheduler ?? DEFAULT_WITNESS_SCHEDULER,
+  };
+  /**
+   * 注文ごとの後回し（次に見る単調な時計の ms と、続けた「進まない」の数）。プロセスの記憶（行からは作らない。再起動で空から）。証拠は持たない
+   * （読んだ値は、その場の 1 回の行の書き込みにだけ使う）。
+   */
+  const witnessBackoff = new Map<string, { readonly failures: number; readonly nextAt: number }>();
+
+  interface WitnessStep {
+    /** 行を 1 つ以上書いた。 */
+    readonly progressed: boolean;
+    /** 前提の崩れを見た（停止を記録した）。 */
+    readonly halted: boolean;
+    /** 格上げの条件を見た（書いた・既にあった）。低い頻度で読み続ける。 */
+    readonly escalated: boolean;
+    /** 取り込みの見直しが最後まで走った（`recheckWithinOrder` の `complete`）。 */
+    readonly recheckComplete: boolean;
+    /**
+     * 共通の決着の観測（`witnessReconciliation`）が、確定の anchor の状態を読み終えて、崩れでも「まだ」でもない答え（`not_due`・`finalized`・
+     * `expired`・`escalate`）を返し、書く行があれば書けた。回復の柵の (c) は、これで済む。
+     */
+    readonly observed: boolean;
+    /** 書こうとした行が書けなかった（拒まれた・書けたか分からない）。この回はそこで止めた（続く決着を書かない）。 */
+    readonly journalFailed: boolean;
+  }
+
+  /** 束縛の `validBefore` を、壁の時計が過ぎたか（共通の決着の前に chain を読みに行かないための前の絞り込み。決めるのは確定の anchor の時刻）。 */
+  function validBeforePassed(paymentId: string): boolean {
+    const validBefore = store.markedOrderOf(paymentId)?.bound?.validBefore;
+    return validBefore !== undefined && BigInt(Math.floor(now() / 1000)) >= BigInt(validBefore);
+  }
+
+  /** 期限で閉じてよい時刻か（`acceptBy` と受信の offer の期限の両方を過ぎた。読めなければ偽 = 閉じない）。 */
+  function acceptExpired(intent: Intent): boolean {
+    const acceptBy = intent.handover?.acceptBy;
+    const offerExpiresAt = intent.source.offer?.extra?.["expiresAt"];
+    if (typeof acceptBy !== "number" || !(acceptBy > 0) || typeof offerExpiresAt !== "number" || !Number.isSafeInteger(offerExpiresAt)) return false;
+    const at = now();
+    return at >= acceptBy && at >= offerExpiresAt * 1000;
+  }
+
+  /** 閉じる行の理由（閉じる時でなければ `undefined`）。行だけと壁の時計から。 */
+  function closingReasonOf(paymentId: string): "reconciled_without_settlement" | "expired_unsettled" | undefined {
+    const order = store.markedOrderOf(paymentId);
+    const intent = store.byPaymentId(paymentId);
+    if (order === undefined || intent === undefined || order.bound === undefined || order.closed !== undefined || isTerminal(intent.status) || order.rows.includes(HANDOVER_RESERVED_ROW)) return undefined;
+    if (order.reconciled !== undefined && order.reconciled !== "finalized") return "reconciled_without_settlement";
+    // 期限で閉じるのは、束縛だけの注文（状態 `created`。決済の試みの途中・受け付けた注文は閉じない）。
+    return intent.status === "created" && acceptExpired(intent) ? "expired_unsettled" : undefined;
+  }
+
+  /** 鍵を取って見る値がある注文か（壁の時計での前の絞り込み。何も決まらない注文の鍵を取らない: 購入の道を待たせない）。 */
+  function witnessDue(paymentId: string): boolean {
+    const order = store.markedOrderOf(paymentId);
+    if (order === undefined || order.bound === undefined) return false;
+    if (order.reconciled === undefined && (order.rows.includes("source_settled") || validBeforePassed(paymentId))) return true;
+    return closingReasonOf(paymentId) !== undefined;
+  }
+
+  /**
+   * 1 つの注文の見届け（**注文の鍵の中で呼ぶこと**。確かめと、その直後の行の書き込みを、注文ごとに直列にする）。行は `write` で書く（確かめ直しの済んでいない
+   * 注文は、store から受けた持ち主の口）。順:
+   * 1. 支払いの決着（決着の行が無い時）:
+   *    (A) `source_settled` のある注文: 外れていない今の取り込みを確定の anchor で確かめ、同じ取り込みなら `source_reconciled: finalized`。
+   *        決まらなければ取り込みの見直し（`recheckWithinOrder`: 外れ・付け替え）。
+   *    (A)(B) 共通（壁の時計が `validBefore` を過ぎた後。決めるのは確定の anchor の時刻）: `witnessReconciliation` → `finalized`（(A)）／`paid_finalized`（(B)）／
+   *        `unused_after_expiry`／`canceled`／格上げ（1 度だけ書く）。読めない・まだ → 何も書かない。X → 停止（柵 → 印 → 行）。
+   * 2. 閉じる（決着とは独立）: 発行しない決着 → `reconciled_without_settlement`。束縛だけで `acceptBy` と offer の期限を過ぎた → `expired_unsettled`。
+   * `hint` は運用者の示した取引の hash（手がかりとしてだけ使う）。
+   */
+  async function witnessWithinOrder(paymentId: string, write: RowWriter, hint?: string, force = false, inclusionRecovery = false): Promise<WitnessStep> {
+    let progressed = false;
+    let recheckComplete = false;
+    let escalated = false;
+    let observed = false;
+    let journalFailed = false;
+    const step = (halted = false): WitnessStep => ({ progressed, halted, escalated, recheckComplete, observed, journalFailed });
+    const ref = orderRefOf(paymentId);
+    if (closed || evidence === undefined || ref === undefined) return step();
+    const { reader, settings, monotonicNow } = evidence;
+    const expectation = settlementExpectationOf(ref, { confirmations: settings.confirmations, logWindowBlocks: settings.logWindowBlocks });
+    // 注文ごとの全体の期限（1 つの注文の見届けは、確定の確かめ・取り込みの見直し・共通の決着を合わせて `budgetMs` まで）。過ぎたら chain を読まない
+    // （「まだ」: 何も書かない。行だけで決まる閉じる行は書く）。
+    const orderDeadline = monotonicNow() + settings.budgetMs;
+    const timeLeft = (): boolean => monotonicNow() < orderDeadline;
+    const halt = async (seen: AssumptionHalt): Promise<WitnessStep> => {
+      // 柵が先（何も待たずに）。止める行は store の 1 つの操作（柵 → 印 → 行）。
+      store.raiseHaltBarrier();
+      await recordHalt(paymentId, seen);
+      return step(true);
+    };
+    const writeRow = async (event: string, patch: Readonly<Record<string, unknown>>): Promise<boolean> => {
+      try {
+        await write(event, patch);
+      } catch {
+        // 拒まれた（1 バイトも書いていない）か、書けたか分からない。次の行へ進まない（呼ぶ側は今の行の状態で続きを決める）。
+        note?.(`handover witness could not journal a row (paymentId=${paymentId})`);
+        journalFailed = true;
+        return false;
+      }
+      progressed = true;
+      return true;
+    };
+
+    // 1. 支払いの決着
+    let order = store.markedOrderOf(paymentId);
+    // `inclusionRecovery`: 回復の (b) の確かめ直し（確定の確かめはせず、見直しから。見直しが走り切れば決着は読まない。走り切らなければ、同じ期限の中で
+    // 共通の決着を読む: P-T5c の 3・4 回目のレビュー）。
+    if (order !== undefined && order.reconciled === undefined && order.rows.includes("source_settled")) {
+      const alias = order.alias;
+      if (!inclusionRecovery && !order.displaced && alias !== undefined) {
+        let seen: Awaited<ReturnType<typeof verifyFinalized>>;
+        try {
+          seen = await verifyFinalized(reader, expectation, { transaction: alias.txRef, deadlineAt: orderDeadline });
+        } catch {
+          return step();
+        }
+        if (seen.kind === "halt") return halt(seen.halt);
+        if (seen.kind === "finalized") {
+          const payload = reconciledPayloadOf(seen.evidence, ref, "finalized");
+          // 今の取り込みと同じ時だけ（違う取り込みの確定は、外れの見直しが先: 外れていない注文の別の取り込みの `finalized` は reducer も断る）。
+          if (sameInclusion(payload["inclusion"] as MarkedInclusion, alias) && !(await writeRow(SOURCE_RECONCILED_EVENT, payload))) return step();
+        }
+      }
+      if (store.markedOrderOf(paymentId)?.reconciled === undefined && timeLeft()) {
+        const recheck = await recheckWithinOrder(paymentId, write, orderDeadline);
+        if (recheck.result === "halted") return step(true);
+        recheckComplete = recheck.complete;
+        if (recheck.result === "realiased" || (recheck.result === "displaced" && recheck.complete)) progressed = true;
+        // 見直しの行（外れ・付け替え）が書けなかった: ここで止める（自動の巡回・回復・運用者の操作の全てが、この 1 か所を通る）。続く決着で柵を下ろさない。
+        if (recheck.journalFailed === true) {
+          journalFailed = true;
+          return step();
+        }
+        if (inclusionRecovery && recheck.complete) return step();
+      }
+    }
+    order = store.markedOrderOf(paymentId);
+    // `force`: 回復の柵の (c) の確かめ直し。壁の時計が `validBefore` の前でも 1 度だけ読む（確定の anchor の状態の読み取りが、実装の確かめを含む。
+    // 前のプロセスの観測が見たかもしれない崩れを、ここで見直す。期限の前なら `not_due` で何も書かない）。
+    if (order !== undefined && order.reconciled === undefined && (validBeforePassed(paymentId) || hint !== undefined || force || inclusionRecovery) && timeLeft()) {
+      const known = [...new Set([...(hint === undefined ? [] : [hint]), ...(order.alias === undefined ? [] : [order.alias.txRef]), ...order.aliases, ...order.identities])];
+      let seen: Awaited<ReturnType<typeof witnessReconciliation>>;
+      try {
+        seen = await witnessReconciliation(reader, expectation, ref, { knownTransactions: known, deadlineAt: orderDeadline });
+      } catch {
+        return step();
+      }
+      switch (seen.kind) {
+        case "halt":
+          return halt(seen.halt);
+        case "finalized": {
+          // (A) は `finalized`（外れていない注文は今の取り込みと同じ時だけ reducer が受ける）、(B) は `paid_finalized`（発行の道には入らない）。
+          const settled = order.rows.includes("source_settled");
+          const payload = reconciledPayloadOf(seen.evidence, ref, settled ? "finalized" : "paid_finalized");
+          // 外れていない (A) の注文で、確定した 1 つの使用が今の取り込みと違う（別の取引 T′）: nonce は 1 度しか使えないので、記録した取り込みは
+          // 使用ではない（正規なら使用が 2 つになり、格上げになっている）。外れの積極的な証拠として、先に `source_displaced` を書く（reducer は、外れて
+          // いない注文の別の取り込みの `finalized` を断る）。続く `finalized` が別名を付け替える（外れたまま。記録 §4）。
+          if (settled && !order.displaced && order.alias !== undefined && !sameInclusion(payload["inclusion"] as MarkedInclusion, order.alias)) {
+            if (!(await writeRow(SOURCE_DISPLACED_EVENT, { lost: { ...order.alias } }))) return step();
+          }
+          if (!(await writeRow(SOURCE_RECONCILED_EVENT, payload))) return step();
+          observed = true;
+          break;
+        }
+        case "expired":
+          if (!(await writeRow(SOURCE_RECONCILED_EVENT, expiryReconciledPayloadOf(seen.evidence, ref)))) return step();
+          observed = true;
+          break;
+        case "escalate":
+          escalated = true;
+          // 格上げは 1 度だけ（2 度目は書かない。読み続けるのは低い頻度）。
+          if (!order.escalated && !(await writeRow(SOURCE_RECONCILE_ESCALATED_EVENT, escalationPayloadOf(seen.reason)))) return step();
+          observed = true;
+          break;
+        case "not_due":
+          // 確定の anchor の状態を読んだ（実装の確かめを含む）。書く行は無い。
+          observed = true;
+          break;
+        default:
+          // `not_due`・`pending`: 何も書かない（読めないことは格上げにも閉じる理由にもしない）。
+          break;
+      }
+    }
+
+    // 2. 閉じる（決着とは独立の仕事。進行中の購入は、同じ注文の鍵の外では走らない）。
+    const reason = closingReasonOf(paymentId);
+    if (reason !== undefined) await writeRow(HANDOVER_CLOSED_EVENT, { reason });
+    return step();
+  }
+
+  /** 1 つの注文を、注文の鍵の中で見る（確かめ直しの済んでいない注文は、store の持ち主の口の下で）。 */
+  function witnessOrder(paymentId: string, hint?: string): Promise<WitnessStep | undefined> {
+    const orderDigest = store.byPaymentId(paymentId)?.handover?.orderDigest;
+    if (orderDigest === undefined) return Promise.resolve(undefined);
+    const run = (): Promise<WitnessStep | undefined> => withOrder(orderDigest, async (): Promise<WitnessStep | undefined> => {
+      if (closed) return undefined;
+      if (!store.openObservations.includes(paymentId)) return witnessWithinOrder(paymentId, (event, patch) => store.append(paymentId, event, patch), hint);
+      // 確かめ直しの済んでいない注文: 止まっている配備では確かめない（`recoverObservations` と同じ）。行は持ち主の口だけで書く（確かめずに柵を下ろさない）。
+      if (store.markedHalted) return undefined;
+      let seen: WitnessStep | undefined;
+      await store.runObservationRecovery(paymentId, async (kind, write): Promise<boolean> => {
+        if (closed) return false;
+        seen = await witnessWithinOrder(paymentId, write, hint);
+        // 取り込みの見直しの対象だった注文は、見直しが最後まで走った時か、確定の anchor で確かめた決着を書けた時に済み。購入の確かめの途中だった注文は、
+        // 結果の行（閉じる行で状態が変わる）で済む（ここでは済みにしない）。
+        if (kind === "witness") return !seen.halted && seen.observed;
+        return kind === "inclusion" && recoveryDone(paymentId, seen);
+      });
+      return seen;
+    });
+    // 確かめ直しの済んでいない注文は、確かめ直しの操作と同じ鍵の順（確かめ直しの鍵 → 注文の鍵）で 1 つずつ（store の持ち主の口は同時に 1 つだけ）。
+    // 柵のもとの注文は起動の時に決まり、増えない: ここで柵のもとでなければ、後で柵のもとになることは無い。
+    return store.openObservations.includes(paymentId) ? withKey("handover-observation-recovery", run) : run();
+  }
+
+  /**
+   * 回復の (b) の注文が済んだか: 見直しが走り切った、または共通の決着の行がある・格上げを書けた（確定の anchor で見た）。停止を見た時・行が書けなかった時は
+   * 済まない。
+   */
+  function recoveryDone(paymentId: string, seen: WitnessStep): boolean {
+    if (seen.halted || seen.journalFailed) return false;
+    return seen.recheckComplete || store.markedOrderOf(paymentId)?.reconciled !== undefined || (seen.escalated && seen.observed);
+  }
+
+  function positiveOr(value: number | undefined, fallback: number): number {
+    return value !== undefined && Number.isSafeInteger(value) && value > 0 ? value : fallback;
+  }
+
+  /** 後回しを更新する（進んだ注文は次の巡回で、格上げは低い頻度で、ほかは倍々に頭打ちまで）。 */
+  function noteWitness(paymentId: string, seen: WitnessStep | undefined, at: number): void {
+    if (seen?.progressed === true) {
+      witnessBackoff.delete(paymentId);
+      return;
+    }
+    const failures = (witnessBackoff.get(paymentId)?.failures ?? 0) + 1;
+    const wait = seen?.escalated === true ? witnessSettings.escalatedIntervalMs : Math.min(witnessSettings.maxBackoffMs, witnessSettings.intervalMs * 2 ** Math.min(failures, 30));
+    witnessBackoff.set(paymentId, { failures, nextAt: at + wait });
+  }
+
+  /** 見届けの順の始まり（巡回ごとに 1 つずらす。確かめ直しの `recoveryCursor` と同じ理由）。 */
+  let witnessCursor = 0;
+  /** 巡回の数（上限が 1 の時の、確かめ直しとふつうの列の交互に使う）。 */
+  let witnessPassCount = 0;
+
+  function witnessPass(): Promise<HandoverWitnessPass> {
+    const report = (examined: number, progressed: number): HandoverWitnessPass => ({ examined, progressed, open: store.openObservations.length, halted: store.markedHalted });
+    return withKey("handover-witness-pass", async (): Promise<HandoverWitnessPass> => {
+      if (closed || evidence === undefined) return report(0, 0);
+      const limit = witnessSettings.maxOrdersPerPass;
+      const queue = store.markedWitnessQueue();
+      const ordered = queue === undefined ? [] : [...new Set([...queue.settlement, ...queue.closing])];
+      // ふつうの列で今見てよい注文（確かめ直しの済んでいない注文は、下の確かめ直しだけが見る。同じ巡回で 2 度読まない）。
+      const ordinaryDue = (paymentId: string): boolean => {
+        if (store.openObservations.includes(paymentId)) return false;
+        const waiting = witnessBackoff.get(paymentId);
+        return !(waiting !== undefined && waiting.nextAt > evidence.monotonicNow()) && witnessDue(paymentId);
+      };
+      // 公平さ: ふつうの列に見てよい注文があれば、巡回の上限の半分（切り上げ）をふつうの列に取っておく。上限が 1 の時は、確かめ直しとふつうの列を
+      // 巡回ごとに交互にする（どちらも飢えない）。ふつうの列が空なら、確かめ直しが上限まで使う。
+      const pass = witnessPassCount;
+      witnessPassCount += 1;
+      const ordinaryWaiting = ordered.some(ordinaryDue);
+      const recoveryLimit = !ordinaryWaiting ? limit : limit > 1 ? limit - Math.ceil(limit / 2) : pass % 2 === 0 ? 1 : 0;
+      // 確かめ直しの済んでいない注文（回復の柵）は、巡回のたびに確かめ直す（起動の 1 度だけにしない）。巡回の上限と後回しを同じに数え、始まりをずらす。
+      const recovered = recoveryLimit > 0 ? await recoverSome(recoveryLimit) : { examined: 0 };
+      if (queue === undefined) return report(recovered.examined, 0);
+      let examined = recovered.examined;
+      let progressed = 0;
+      const start = ordered.length === 0 ? 0 : witnessCursor % ordered.length;
+      witnessCursor += 1;
+      for (const paymentId of [...ordered.slice(start), ...ordered.slice(0, start)]) {
+        // 配備の停止の間も、ふつうの見届け（読むだけの決着と閉じる行）は続ける（記録 §4。決済と発行は止まったまま）。確かめ直しは停止の間は走らない。
+        if (closed || examined >= limit) break;
+        if (!ordinaryDue(paymentId)) continue;
+        examined += 1;
+        const seen = await witnessOrder(paymentId);
+        noteWitness(paymentId, seen, evidence.monotonicNow());
+        if (seen?.progressed === true) progressed += 1;
+        // 前提の崩れを見たら、この巡回はここまで（同じ崩れを注文ごとに読み直さない）。
+        if (seen?.halted === true) break;
+      }
+      return report(examined, progressed);
+    });
+  }
+
+  let witnessStarted = false;
+  let witnessCancel: (() => void) | undefined;
+  let witnessRunning: Promise<void> | undefined;
+  function scheduleWitness(): void {
+    if (!witnessStarted || closed) return;
+    witnessCancel = witnessSettings.scheduler!.after(witnessSettings.intervalMs, () => {
+      witnessCancel = undefined;
+      if (!witnessStarted || closed) return;
+      witnessRunning = witnessPass().then(
+        () => undefined,
+        () => undefined,
+      ).then(() => {
+        witnessRunning = undefined;
+        scheduleWitness();
+      });
+    });
+  }
+  function startWitness(): void {
+    if (witnessStarted || closed || evidence === undefined) return;
+    witnessStarted = true;
+    scheduleWitness();
+  }
+  async function stopWitness(): Promise<void> {
+    witnessStarted = false;
+    witnessCancel?.();
+    witnessCancel = undefined;
+    await witnessRunning;
+  }
+
+  async function resolveWithTransaction(paymentId: string, txRef: string): Promise<HandoverOperatorResolution> {
+    if (typeof txRef !== "string" || !/^0x[0-9a-f]{64}$/.test(txRef)) return { ok: false, code: "invalid" };
+    if (closed || evidence === undefined) return { ok: false, code: "unavailable" };
+    if (typeof paymentId !== "string" || store.markedOrderOf(paymentId)?.bound === undefined) return { ok: false, code: "not_found" };
+    const seen = await witnessOrder(paymentId, txRef);
+    // 監査の跡: 運用者の操作であることと結果の語だけ（hash・値は出さない。行は見届けと同じ）。
+    const order = store.markedOrderOf(paymentId);
+    const answer: HandoverOperatorResolution =
+      seen === undefined
+        ? { ok: false, code: store.markedHalted ? "halted" : "unavailable" }
+        : seen.halted
+          ? { ok: false, code: "halted" }
+          : seen.journalFailed
+            ? // 書こうとした行が書けなかった（決着・格上げを伝えない）。
+              { ok: false, code: "journal_failed" }
+            : order?.reconciled !== undefined
+              ? { ok: true, outcome: "reconciled" }
+              : // 格上げは、その行が行の状態にある時だけ伝える。
+                seen.escalated && order?.escalated === true
+                ? { ok: true, outcome: "escalated" }
+                : { ok: true, outcome: validBeforePassed(paymentId) ? "pending" : "not_due" };
+    note?.(`handover operator resolution (paymentId=${paymentId}): ${answer.ok ? answer.outcome : answer.code}`);
+    return answer;
   }
 
   /**
@@ -1891,7 +2423,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
     const bound = promoted?.boundCredential;
     if (promoted !== undefined && bound !== undefined) {
       // 違う credential は外へ送らない。
-      if (digest === undefined || bound.digest === undefined || bound.digest !== digest) return { kind: "credential_conflict", view: handoverViewOf(promoted, now()) };
+      if (digest === undefined || bound.digest === undefined || bound.digest !== digest) return { kind: "credential_conflict", view: viewOf(promoted) };
       // §5.5: `created` 以外は今の状態を返す（verify・settle・発行を起こさない）。
       if (promoted.status !== "created") return stateOfPromoted(promoted);
     } else if (promoted !== undefined && promoted.status !== "created") {
@@ -1918,7 +2450,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
          * 同じ credential かは、store の束縛の行と全ての欄を比べて決める（`bindMarkedCredential` の `continuation`）。1 つでも違えば衝突。
          */
         const again = await store.bindMarkedCredential(paymentId, boundRow);
-        if (again !== "continuation") return { kind: "credential_conflict", view: handoverViewOf(promoted, now()) };
+        if (again !== "continuation") return { kind: "credential_conflict", view: viewOf(promoted) };
         return stateOfPromoted(promoted);
       }
       if (promoted !== undefined && bound !== undefined) {
@@ -2003,7 +2535,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
           if (owner === "credential_conflict") {
             // 持ち主が別の注文（同じ authorization を別の注文に出した）。何も書いていない・外へ送らない。
             const current = store.byPaymentId(paymentId);
-            return current === undefined ? { kind: "handover_unavailable", reason: "journal_unavailable" } : { kind: "credential_conflict", view: handoverViewOf(current, now()) };
+            return current === undefined ? { kind: "handover_unavailable", reason: "journal_unavailable" } : { kind: "credential_conflict", view: viewOf(current) };
           }
           if (owner === "unavailable") {
             if (store.markedHalted) return { kind: "handover_unavailable", reason: "halted" };
@@ -2101,10 +2633,19 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
     purchase,
     recheckInclusion,
     recoverObservations,
+    witnessPass,
+    startWitness,
+    stopWitness,
+    resolveWithTransaction,
     // 再起動の照合（設計 §8）。済んだ印は保管の数え直し（`vault.recount`）で、`createOrder`・`purchase` はそれを見て受付を開く。
     reconcile,
     async close(): Promise<void> {
+      // 見届けの繰り返しを先に止める（走っている巡回は、各段の `closed` の確かめで早く終わる）。
+      witnessStarted = false;
+      witnessCancel?.();
+      witnessCancel = undefined;
       closed = true;
+      await witnessRunning;
       for (const timer of timers.values()) clearTimeout(timer);
       timers.clear();
       // 進行中の要求・期限の削除・掃き出しが終わるのを待つ（新しい要求は `closed` で断る）。

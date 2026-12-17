@@ -22,6 +22,7 @@ import type {
   HandoverPurchaseResult,
 } from "../core/handover-types.js";
 import { sourceTagOf } from "../core/orchestrator.js";
+import { maySaySettled } from "../core/mainnet-records.js";
 import { decodePaymentSignature, standardRequirementsOf, X402_ENTRY_PREFIX } from "./x402-entry.js";
 
 /** この口のパスの 3 つ目の部分（`/x402/v1/handover`）。 */
@@ -147,6 +148,7 @@ function viewBody(view: HandoverPaymentView): Record<string, unknown> {
     ...(view.terminalReason === undefined ? {} : { terminalReason: view.terminalReason }),
     ...(view.handover === undefined ? {} : { handover: view.handover }),
     legs: view.legs,
+    ...(view.sourceDisclosure === undefined ? {} : { sourceDisclosure: view.sourceDisclosure }),
     ...(view.source === undefined ? {} : { source: view.source }),
     ...(view.mayStillSettleUntil === undefined ? {} : { mayStillSettleUntil: view.mayStillSettleUntil }),
   };
@@ -155,9 +157,11 @@ function viewBody(view: HandoverPaymentView): Record<string, unknown> {
 /** 射影のある応答のヘッダ: 購入の識別子と、受信が成立していれば `PAYMENT-RESPONSE`（標準入口と同じ符号化）。 */
 function viewHeaders(view: HandoverPaymentView): Record<string, string> {
   const source = view.source;
+  // 印のある journal の注文: 成功の `PAYMENT-RESPONSE` は、記録 §6 の表が「決済済みと言ってよい」とする時だけ（core の写しと同じ 1 つの関数で、ここでも確かめる）。
+  const maySay = view.sourceDisclosure === undefined || maySaySettled(view.sourceDisclosure);
   return {
     "x-router-payment-id": view.paymentId,
-    ...(source === undefined || source.txRef === ""
+    ...(source === undefined || source.txRef === "" || !maySay
       ? {}
       : { "payment-response": encodeHeader({ success: true, transaction: source.txRef, network: source.network, ...(source.payer === undefined ? {} : { payer: source.payer }) }) }),
   };

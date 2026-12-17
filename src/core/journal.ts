@@ -23,6 +23,16 @@ import {
   haltMarkerPathOf,
   haltMarkerTextOf,
   type HaltMarkerCause,
+  type HaltMarker,
+  applyDeploymentRow,
+  deploymentHaltOf,
+  deploymentHaltReleaseOf,
+  markedUnrecordedHaltOf,
+  DEPLOYMENT_HALT_RELEASED_EVENT,
+  DEPLOYMENT_HALTED_EVENT,
+  DEPLOYMENT_NOT_HALTED,
+  DEPLOYMENT_ROW_ID,
+  type DeploymentHaltState,
   isIsoInstant,
   journalCheckpointOf,
   journalHeaderLine,
@@ -1009,6 +1019,14 @@ function headerRefusalOf(firstLine: string): MainnetJournalRefusal {
  * 拒否では lock と fd を返し（fd を閉じるのに失敗しても lock は返す）、journal と控えに 1 バイトも書かない。
  */
 export async function openMainnetJournal(options: OpenMainnetJournalOptions): Promise<MainnetJournal> {
+  return (await openMarkedJournal(options, false)).journal;
+}
+
+/**
+ * `openMainnetJournal` の本体。`releasing` は停止の解除の道具（`releaseMainnetDeploymentHalt`）だけが真で渡す（この module の外からは呼べない）:
+ * この配備の正準の停止の印が在っても開き、印の中身を返す。読めない印・別の配備の印は、どちらでも拒む。
+ */
+async function openMarkedJournal(options: OpenMainnetJournalOptions, releasing: boolean): Promise<{ readonly journal: FileMainnetJournal; readonly marker: HaltMarker | undefined; readonly markerPath: string }> {
   const fs = options.fsForTest ?? nodeDurableFs;
   const expected = identitySnapshotOf(options.expect);
   if (expected === undefined) throw new MainnetJournalRefusedError("identity_invalid", "the expected deployment identity is malformed");
@@ -1053,7 +1071,15 @@ export async function openMainnetJournal(options: OpenMainnetJournalOptions): Pr
     // 停止の印が在れば起動しない（lock の中で読む: 動いている Router が印を書くのは lock を持っている間だけ。journal を開く前・回復の書き込みの前）。
     // 前提の崩れを見たのに止める行を書けなかった配備は、起動時の検査が通っても、崩れが無かったことにはならない（解くのは運用者だけ。記録 §4）。
     const haltMarker = await haltMarkerRefusalOf(fs, resolved.haltMarker, expected.deploymentId);
-    if (haltMarker !== undefined) throw new MainnetJournalRefusedError(haltMarker, HALT_MARKER_DETAIL[haltMarker]);
+    if (haltMarker !== undefined && !(releasing && haltMarker === "halt_marker_present")) throw new MainnetJournalRefusedError(haltMarker, HALT_MARKER_DETAIL[haltMarker]);
+    // 解除の道具だけ: 正準の印の中身（書いた時刻）を読む（同じ読み方。読めなければ拒む）。
+    let marker: HaltMarker | undefined;
+    if (haltMarker === "halt_marker_present") {
+      const markerStat = await fs.lstat(resolved.haltMarker);
+      const markerBytes = markerStat === undefined ? "missing" : await readRegularFile(fs, resolved.haltMarker, markerStat);
+      marker = typeof markerBytes === "string" ? undefined : haltMarkerOfText(markerBytes.toString("utf8"));
+      if (marker === undefined || marker.deploymentId !== expected.deploymentId) throw new MainnetJournalRefusedError("halt_marker_unreadable", HALT_MARKER_DETAIL.halt_marker_unreadable);
+    }
     try {
       // 作らずに開く（`O_CREAT` なし、symlink は辿らない）。lstat の後に消えていたら同じ拒否。
       handle = await fs.open(journalPath, "append");
@@ -1132,7 +1158,7 @@ export async function openMainnetJournal(options: OpenMainnetJournalOptions): Pr
       },
       close: () => fs.close(journalHandle),
     };
-    return new FileMainnetJournal(sink, lock, records, writer, header, outcome, (cause) => writeHaltMarkerDurably(fs, resolved.haltMarker, header.deploymentId, cause));
+    return { journal: new FileMainnetJournal(sink, lock, records, writer, header, outcome, (cause) => writeHaltMarkerDurably(fs, resolved.haltMarker, header.deploymentId, cause)), marker, markerPath: resolved.haltMarker };
   } catch (error) {
     try {
       if (handle !== undefined) await fs.close(handle);
@@ -1143,6 +1169,144 @@ export async function openMainnetJournal(options: OpenMainnetJournalOptions): Pr
       await lock.close();
     }
     throw error;
+  }
+}
+
+/** 停止の解除の道具の拒否（固定の語。値・パスを含めない）。 */
+export type HaltReleaseRefusal =
+  /** 解除の行の前に要る、停止の行の中身（崩れ方と、崩れを見た block）が無い・形が違う。 */
+  | "halt_details_required"
+  /** 行の中身の検査（store の 1 行の遷移）が、書こうとした行を受けない。 */
+  | "row_refused"
+  /** 確定した anchor で、実装を確かめられなかった（読めない・違う）。 */
+  | "implementation_unverified"
+  /** 理由の文が空・長すぎる・改行を含む。 */
+  | "reason_invalid";
+
+export class HaltReleaseRefusedError extends Error {
+  readonly code = "halt_release_refused";
+  readonly reason: HaltReleaseRefusal;
+  constructor(reason: HaltReleaseRefusal, detail: string) {
+    super(`halt release refused (${reason}): ${detail}`);
+    this.name = "HaltReleaseRefusedError";
+    this.reason = reason;
+  }
+}
+
+export interface ReleaseDeploymentHaltOptions extends Omit<OpenMainnetJournalOptions, "beforeRecovery"> {
+  /** 行の中身の検査（store の 1 行の遷移の再生: `IntentStore.replayMarked`）。開いた時の行と、書こうとする行を足した列の両方に掛ける。投げたら書かない。 */
+  readonly checkRows: (records: readonly JournalRecord[]) => void;
+  /**
+   * 確定した anchor での実装の確かめ（読み手の `readImplementation({anchor: "finalized"})`）。確かめた anchor を返す。確かめられなければ `undefined`。
+   * 実行ごとに 1 回、lock の中で、行を書く前・印を消す前に呼ぶ（前の実行の結果を使わない。消し損ねた印だけを消す実行でも呼ぶ）。
+   */
+  readonly verifyImplementation: () => Promise<{ readonly number: bigint; readonly hash: string } | undefined>;
+  /** 今の設定の、承認した実装（小文字の hex）。 */
+  readonly expectedImplementation: string;
+  /** 運用者の理由（1 行、1〜200 文字）。 */
+  readonly reason: string;
+  /**
+   * 停止の行が効いていない時（印だけ・`halt_unrecorded`）に書く停止の行の中身。運用者が調べた崩れ方と、崩れを見た block（道具は作らない: 行の
+   * `block` は「崩れを見た block」。分からない値を道具が埋めない）。停止の行が効いている時は使わない。
+   */
+  readonly recordedHalt?: { readonly cause: string; readonly block: { readonly number: string; readonly hash: string }; readonly observedImplementation?: string };
+}
+
+export type ReleaseDeploymentHaltResult =
+  /** 解除した（`haltedRowWritten`: この実行が停止の行も書いた）。印が在れば消した。 */
+  | { readonly kind: "released"; readonly haltSeq: number; readonly releaseSeq: number; readonly haltedRowWritten: boolean; readonly markerRemoved: boolean; readonly verifiedAt: { readonly number: string; readonly hash: string } }
+  /** 解くものが無い（印が無く、停止の行も、記録の欠けた停止も無い）。何も書かない。 */
+  | { readonly kind: "nothing_to_release" };
+
+/**
+ * 配備の停止を解く（運用者の道具だけが呼ぶ。記録 §4・タスク P-T5c）。開いた journal は返さない（Router の組み立てが、印のある時に開く口として
+ * 使えない: 結果の値だけを返し、journal と lock は返る前に閉じる）。順:
+ * 1. Router と同じ検査で開く（パス・lock・見出し・行の再生・控えの照合。`ahead` なら控えを進める）。lock が取れなければ（Router が動いている）投げる。
+ *    停止の印は、この配備の正準の印だけを受ける（読めない・別の配備の印は拒む）。行の中身は `checkRows` で確かめる。
+ * 2. 行から停止の状態を決める: 効いている停止の行（`haltSeq`）、記録の欠けた停止（`markedUnrecordedHaltOf`）、印が在るか。
+ * 3. 何も無ければ `nothing_to_release`（何も書かない）。
+ * 4. 確定した anchor で実装を確かめる（`verifyImplementation`）。通らなければ何も書かずに拒む。
+ * 5. 停止の行が効いておらず、解く停止がある（印が在る・記録が欠けた）時: `recordedHalt` から停止の行を作り、`checkRows` を通し、追記する
+ *    （行の fsync → 控えの同期まで）。無ければ拒む。停止の行の崩れ方と block は、運用者が示した値だけ（印の原因は行の崩れ方の値ではなく、
+ *    確かめた anchor は崩れを見た block ではない: 道具は埋めない）。
+ * 6. 解除の行 `{haltSeq, reason, expectedImplementation, verifiedAt}` を、`checkRows` を通して追記する（行の fsync → 控えの同期まで）。
+ * 7. その後でだけ、印を消し（在れば）、ディレクトリを fsync する。印が消えた時には、解除の行と控えが durable。
+ * 8. journal と lock を閉じる。
+ * 途中で落ちた後のもう 1 度の実行（同じ引数）: 停止の行だけが残った → 6 から。解除の行まで残り印が残った（控えが遅れていても、開く時に進める）→
+ * 印は自分の組を持つので、停止の行と解除の行をもう 1 組書いてから消す（余分な組が 1 つ残る。害は無い）。どの時点でも、印が消えていれば
+ * 解除の行は durable。もう 1 度の実行は、解けて印の無い状態で終わる。
+ */
+export async function releaseMainnetDeploymentHalt(options: ReleaseDeploymentHaltOptions): Promise<ReleaseDeploymentHaltResult> {
+  if (typeof options.reason !== "string" || options.reason.trim() === "" || options.reason.length > 200 || /[\r\n]/.test(options.reason)) {
+    throw new HaltReleaseRefusedError("reason_invalid", "the reason must be one line of 1 to 200 characters");
+  }
+  const fs = options.fsForTest ?? nodeDurableFs;
+  const { journal, marker, markerPath } = await openMarkedJournal({ ...options, beforeRecovery: (records) => options.checkRows(records) }, true);
+  try {
+    const records = journal.records;
+    let halt: DeploymentHaltState = DEPLOYMENT_NOT_HALTED;
+    for (const record of records) {
+      if (record.paymentId !== DEPLOYMENT_ROW_ID) continue;
+      const next = applyDeploymentRow(halt, record);
+      // 再生（`checkRows`）が受けた列なので起きないはず: 起きたら書かない。
+      if (next === "invalid") throw new HaltReleaseRefusedError("row_refused", "the journal's deployment rows do not replay");
+      halt = next;
+    }
+    const unrecorded = markedUnrecordedHaltOf(records);
+    // 始めた時に在る印は、必ず自分の停止と解除の組を持つ（印の時刻では見分けない: 時計が戻る・同じ時刻の印を「前の実行の消し損ね」と読み、新しい
+    // 崩れを行に残さずに消してしまう）。停止の行が効いていれば、その行が印の停止。効いていなければ（解除の後の新しい崩れ・前の実行が解除の行の後、
+    // 印を消す前に落ちた、のどちらでも）新しい停止の行を書く。後者の代価は、余分な停止と解除の組が 1 つ残るだけ（害は無い）。
+    const needsHaltRow = halt.halted === undefined && (unrecorded || marker !== undefined);
+    if (marker === undefined && halt.halted === undefined && !unrecorded) return { kind: "nothing_to_release" };
+
+    const verified = await options.verifyImplementation();
+    if (verified === undefined) throw new HaltReleaseRefusedError("implementation_unverified", "the implementation could not be verified at a finalized anchor");
+    const verifiedAt = { number: verified.number.toString(), hash: verified.hash };
+
+    const appendChecked = async (event: string, patch: Record<string, unknown>): Promise<number> => {
+      const prepared = journal.prepareRow({ paymentId: DEPLOYMENT_ROW_ID, event, patch });
+      try {
+        options.checkRows([...journal.records, prepared.record]);
+      } catch {
+        throw new HaltReleaseRefusedError("row_refused", `the ${event} row does not pass the row check`);
+      }
+      await journal.appendPrepared(prepared);
+      return prepared.record.seq;
+    };
+
+    let haltSeq = halt.halted;
+    let haltedRowWritten = false;
+    if (needsHaltRow) {
+      const given = options.recordedHalt;
+      const patch: Record<string, unknown> | undefined =
+        given === undefined
+          ? undefined
+          : {
+              reason: "source_evidence_assumption",
+              cause: given.cause,
+              block: { number: given.block.number, hash: given.block.hash },
+              expectedImplementation: options.expectedImplementation,
+              ...(given.observedImplementation === undefined ? {} : { observedImplementation: given.observedImplementation }),
+            };
+      if (patch === undefined || deploymentHaltOf(patch) === undefined) throw new HaltReleaseRefusedError("halt_details_required", "no halt row is in effect: give the cause and the block where the assumption broke");
+      haltSeq = await appendChecked(DEPLOYMENT_HALTED_EVENT, patch);
+      haltedRowWritten = true;
+    }
+    // ここに来た時は、停止の行が効いている（元から、またはこの実行が書いた）。
+    if (haltSeq === undefined) throw new HaltReleaseRefusedError("row_refused", "no halt row is in effect");
+    const releasePatch = { haltSeq, reason: options.reason, expectedImplementation: options.expectedImplementation, verifiedAt };
+    if (deploymentHaltReleaseOf(releasePatch) === undefined) throw new HaltReleaseRefusedError("row_refused", "the release row is malformed");
+    const releaseSeq = await appendChecked(DEPLOYMENT_HALT_RELEASED_EVENT, releasePatch);
+    // ここまでで、解除の行は行の fsync と控えの同期まで済んでいる（`appendPrepared` が返った）。その後でだけ、印を消す。
+    let markerRemoved = false;
+    if (marker !== undefined) {
+      await fs.unlink(markerPath);
+      await fs.fsyncDir(path.dirname(markerPath));
+      markerRemoved = true;
+    }
+    return { kind: "released", haltSeq, releaseSeq, haltedRowWritten, markerRemoved, verifiedAt };
+  } finally {
+    await journal.close();
   }
 }
 

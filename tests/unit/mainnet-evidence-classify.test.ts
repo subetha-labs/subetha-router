@@ -152,6 +152,9 @@ class HookedReader implements EvidenceReader {
   searchAuthorizationEvents(request: Parameters<EvidenceReader["searchAuthorizationEvents"]>[0]): ReturnType<EvidenceReader["searchAuthorizationEvents"]> {
     return this.inner.searchAuthorizationEvents(request);
   }
+  readCanonicalBlock(request: Parameters<EvidenceReader["readCanonicalBlock"]>[0]): ReturnType<EvidenceReader["readCanonicalBlock"]> {
+    return this.inner.readCanonicalBlock(request);
+  }
   observeTransaction(request: Parameters<EvidenceReader["observeTransaction"]>[0]): ReturnType<EvidenceReader["observeTransaction"]> {
     this.observeCount += 1;
     this.beforeObserve(this.observeCount);
@@ -172,7 +175,7 @@ interface ReaderCall {
 
 class ScriptedReader implements EvidenceReader {
   readonly calls: ReaderCall[] = [];
-  identity: EvidenceReader["identity"] = Object.freeze({ network: BOUND.network, asset: BOUND.asset });
+  identity: EvidenceReader["identity"] = Object.freeze({ network: BOUND.network, asset: BOUND.asset, expectedImplementation: STUB_IMPLEMENTATION });
   constructor(
     readonly observations: Map<string, TransactionObservationResult[]>,
     readonly search: SearchResult = completeSearch([]),
@@ -187,6 +190,9 @@ class ScriptedReader implements EvidenceReader {
     throw new Error("not scripted");
   }
   async readAuthorizationState(): Promise<never> {
+    throw new Error("not scripted");
+  }
+  async readCanonicalBlock(): Promise<never> {
     throw new Error("not scripted");
   }
   async observeTransaction(request: { readonly transaction: string; readonly binding?: AuthorizationBinding; readonly anchor: AnchorKind; readonly deadlineAt: number; readonly resumeFrom?: VerifiedAncestor }): Promise<TransactionObservationResult> {
@@ -294,8 +300,13 @@ describe("公開の面: 目的ごとの操作だけ（途中の分類・判断�
         "EVIDENCE_UNKNOWN_REASONS",
         "EVIDENCE_UNRESOLVED_CODES",
         "MAX_SEARCH_CANDIDATES",
+        // P-T5c（3 回目のレビュー）: 外れの積極的な証拠（目的ごとの 1 つの操作）。
+        "confirmDisplacement",
         "confirmSettlement",
         "escalationPayloadOf",
+        // P-T5c: 見届けの共通の決着（目的ごとの 1 つの操作）と、その証拠からだけ作る行の中身。
+        "expiryReconciledPayloadOf",
+        "witnessReconciliation",
         "haltPayloadOf",
         "pureEvidenceClassification",
         "realiasedPayloadOf",
@@ -768,7 +779,7 @@ describe("読み手の network と資産は、照らす値と同じでなけれ�
     const tx = payTx("pay");
     const w = world([[tx]]);
     w.chain.tags.finalized = w.chain.head().number;
-    expect(w.reader.identity).toEqual({ network: BOUND.network, asset: BOUND.asset });
+    expect(w.reader.identity).toEqual({ network: BOUND.network, asset: BOUND.asset, expectedImplementation: STUB_IMPLEMENTATION });
     expect(Object.isFrozen(w.reader.identity)).toBe(true);
     for (const [expectation, message] of [
       [wrongNetwork, "another network"],
@@ -1025,5 +1036,167 @@ describe("作れる行の中身は、印のある journal がそのまま受け�
     expect(() => haltPayloadOf({ transaction: T, reported: consistent[0]! }, { ...context, expectedImplementation: STUB_IMPLEMENTATION.toUpperCase().replace("0X", "0x") })).toThrow(RangeError);
     expect(() => haltPayloadOf({ transaction: T, reported: consistent[0]! }, { ...context, paymentId: "" })).toThrow(RangeError);
     expect(() => haltPayloadOf({ transaction: T, reported: consistent[0]! }, { ...context, paymentId: DEPLOYMENT_ROW_ID })).toThrow(RangeError);
+  });
+});
+
+// ═════════════════════════ 見届けの共通の決着（witnessReconciliation。P-T5c のレビューの 4）
+
+describe("見届けの共通の決着: 確定の anchor だけ・取り消しの食い違い・全ての候補を見てから決める", () => {
+  /** `validBefore` の後まで掘り、確定の anchor を頭に置いた chain（本物の読み手）。`patch` で読み手の答えを差し替える。 */
+  function witnessWorld(groups: readonly (readonly StubTx[])[]): World {
+    const w = world(groups, { after: 120 });
+    w.chain.tags.finalized = w.chain.head().number;
+    return w;
+  }
+  type Patch = {
+    state?: (real: Awaited<ReturnType<EvidenceReader["readAuthorizationState"]>>) => Awaited<ReturnType<EvidenceReader["readAuthorizationState"]>>;
+    observe?: (transaction: string, real: TransactionObservationResult) => TransactionObservationResult;
+    search?: (real: SearchResult) => SearchResult;
+  };
+  function patched(inner: EvidenceReader, patch: Patch): EvidenceReader {
+    return {
+      identity: inner.identity,
+      startupCheck: (deadlineAt) => inner.startupCheck(deadlineAt),
+      readAnchor: (kind, deadlineAt) => inner.readAnchor(kind, deadlineAt),
+      readCanonicalBlock: (request) => inner.readCanonicalBlock(request),
+      readImplementation: (request) => inner.readImplementation(request),
+      readAuthorizationState: async (request) => (patch.state ?? ((real) => real))(await inner.readAuthorizationState(request)),
+      observeTransaction: async (request) => (patch.observe ?? ((_t, real) => real))(request.transaction, await inner.observeTransaction(request)),
+      searchAuthorizationEvents: async (request) => (patch.search ?? ((real) => real))(await inner.searchAuthorizationEvents(request)),
+    };
+  }
+  const witness = (reader: EvidenceReader, known: readonly string[]) => evidenceModule.witnessReconciliation(reader, EXPECT, ORDER, { knownTransactions: known, deadlineAt: far() });
+
+  test("基準: 確定した取り込みは finalized、取り消しだけの取引は canceled", async () => {
+    const pay = payTx("w-pay");
+    expect((await witness(witnessWorld([[pay]]).reader, [pay.hash])).kind).toBe("finalized");
+    const cancel = txWith("w-cancel", [canceledLog(FROM, NONCE)]);
+    expect(await witness(witnessWorld([[cancel]]).reader, [cancel.hash])).toMatchObject({ kind: "expired", evidence: { outcome: "canceled" } });
+  });
+
+  test("(i) 状態の答えの anchor が確定のものでない → まだ（使われていない、と答えても決着しない）", async () => {
+    const w = witnessWorld([]);
+    expect(await witness(w.reader, [])).toMatchObject({ kind: "expired", evidence: { outcome: "unused_after_expiry" } });
+    const latest = patched(w.reader, { state: (real) => (real.kind === "observed" ? { ...real, anchor: { ...real.anchor, kind: "latest" } } : real) });
+    expect(await witness(latest, [])).toEqual({ kind: "pending", reason: "state_malformed" });
+  });
+
+  test("(ii) 巻き戻った receipt・同じ anchor の状態が「使われていない」と答える取り消しは、canceled にしない", async () => {
+    const cancel = txWith("w-cancel-2", [canceledLog(FROM, NONCE)]);
+    const w = witnessWorld([[cancel]]);
+    const reverted = patched(w.reader, { observe: (_t, real) => (real.kind === "observed" ? { ...real, status: "reverted" } : real) });
+    expect(await witness(reverted, [cancel.hash])).not.toMatchObject({ kind: "expired" });
+    const unused = patched(w.reader, { observe: (_t, real) => (real.kind === "observed" ? { ...real, authorizationUsed: false } : real) });
+    expect(await witness(unused, [cancel.hash])).not.toMatchObject({ kind: "expired" });
+  });
+
+  test("(iii) 知っている候補は全て観測してから決める: 先の b の後の食い違い → 格上げ、後のまだ → まだ", async () => {
+    const pay = payTx("w-pay-3");
+    const wrongValue = payTx("w-wrong", { value: VALUE - 1n, nonce: NONCE });
+    const w = witnessWorld([[pay], [wrongValue]]);
+    expect(await witness(w.reader, [pay.hash, wrongValue.hash])).toEqual({ kind: "escalate", reason: "evidence_conflict" });
+    const observed: string[] = [];
+    const later = patched(w.reader, {
+      observe: (transaction, real) => {
+        observed.push(transaction);
+        return transaction === wrongValue.hash ? { kind: "not_yet", reason: "rpc_timeout" } : real;
+      },
+    });
+    expect(await witness(later, [pay.hash, wrongValue.hash])).toEqual({ kind: "pending", reason: "rpc_timeout" });
+    expect(observed).toEqual([pay.hash, wrongValue.hash]);
+  });
+
+  test("観測する取引は合計 32 まで（知っている 20 + 新しい手がかり 13 → 手がかりは観測せずに、まだ）", async () => {
+    const w = witnessWorld([]);
+    const known = Array.from({ length: 20 }, (_, index) => hashOf(`known-${index}`));
+    const fresh = Array.from({ length: 13 }, (_, index) => hashOf(`fresh-${index}`));
+    const observed: string[] = [];
+    const reader = patched(w.reader, {
+      state: (real) => (real.kind === "observed" ? { ...real, used: true } : real),
+      observe: (transaction, real) => {
+        observed.push(transaction);
+        return real;
+      },
+      search: (real) => (real.complete ? { ...real, hints: fresh.map((transaction, index) => ({ kind: "hint" as const, event: "used" as const, transaction, blockNumber: real.toBlock, blockHash: hashOf(`hint-block-${index}`), logIndex: index })) } : real),
+    });
+    expect(await witness(reader, known)).toEqual({ kind: "pending", reason: "too_many_transactions" });
+    expect(observed).toEqual(known);
+  });
+
+  test("不完全は食い違いより先: 探索が不完全なら、食い違う候補があっても格上げしない（まだ）", async () => {
+    const pay = payTx("w-pay-4");
+    const wrongValue = payTx("w-wrong-4", { value: VALUE - 1n, nonce: NONCE });
+    const w = witnessWorld([[pay], [wrongValue]]);
+    const incomplete = patched(w.reader, { search: () => ({ kind: "search", complete: false, reason: "range_refused", hints: [] }) });
+    expect(await witness(incomplete, [pay.hash, wrongValue.hash])).toEqual({ kind: "pending", reason: "range_refused" });
+  });
+
+  // ── 2 回目のレビュー: 1 つの確定の block への固定と、使用・取り消しの全体での一意さ
+
+  test("全ての読み取りは状態を読んだ確定の block に固定される（観測・探索に `pin` を渡す）", async () => {
+    const pay = payTx("w-pin");
+    const w = witnessWorld([[pay]]);
+    const pins: unknown[] = [];
+    const spy: EvidenceReader = {
+      ...patched(w.reader, {}),
+      observeTransaction: (request) => {
+        pins.push(request.pin);
+        return w.reader.observeTransaction(request);
+      },
+      searchAuthorizationEvents: (request) => {
+        pins.push(request.pin);
+        return w.reader.searchAuthorizationEvents(request);
+      },
+    };
+    expect((await witness(spy, [pay.hash])).kind).toBe("finalized");
+    const head = w.chain.head();
+    expect(pins).toEqual([{ number: head.number, hash: head.hash }, { number: head.number, hash: head.hash }]);
+  });
+
+  test("同じ高さの別の block の答え（観測・探索の anchor の hash が状態の anchor と違う）→ まだ（使用を受け入れない）", async () => {
+    const pay = payTx("w-fork");
+    const w = witnessWorld([[pay]]);
+    const other = hashOf("same-height-other-block");
+    const forkedObservation = patched(w.reader, { observe: (_t, real) => (real.kind === "observed" ? { ...real, anchor: { ...real.anchor, hash: other } } : real) });
+    expect(await witness(forkedObservation, [pay.hash])).toEqual({ kind: "pending", reason: "reads_disagree" });
+    const forkedSearch = patched(w.reader, { search: (real) => (real.complete ? { ...real, anchor: { ...real.anchor, hash: other } } : real) });
+    expect(await witness(forkedSearch, [pay.hash])).toEqual({ kind: "pending", reason: "reads_disagree" });
+  });
+
+  test("載らなかった T と、T′ の 1 つの使用 → T′ で決まる。ただし探索が T そのものを一致する event として挙げれば、まだ", async () => {
+    const absent = hashOf("tx:never-landed");
+    const pay = payTx("w-replacement");
+    const w = witnessWorld([[pay]]);
+    expect(await witness(w.reader, [absent, pay.hash])).toMatchObject({ kind: "finalized", evidence: { transaction: pay.hash } });
+    const listsT = patched(w.reader, { search: (real) => (real.complete ? { ...real, hints: [...real.hints, { ...real.hints[0]!, transaction: absent, logIndex: real.hints[0]!.logIndex + 50 }] } : real) });
+    expect(await witness(listsT, [absent, pay.hash])).toEqual({ kind: "pending", reason: "receipt_absent" });
+  });
+
+  test("使用と取り消しの一意さは全体で: 使用 1 + 取り消し 1 → 格上げ、別々の取り消し 2 → 格上げ。T が載らず取り消し 1 だけ → canceled", async () => {
+    const pay = payTx("w-u");
+    const cancel = txWith("w-c", [canceledLog(FROM, NONCE)]);
+    const both = witnessWorld([[pay], [cancel]]);
+    expect(await witness(both.reader, [pay.hash, cancel.hash])).toEqual({ kind: "escalate", reason: "evidence_conflict" });
+    // 探索だけが取り消しを見つけた場合も同じ（全体で数える）。
+    expect(await witness(both.reader, [pay.hash])).toEqual({ kind: "escalate", reason: "evidence_conflict" });
+    const second = txWith("w-c2", [canceledLog(FROM, NONCE)]);
+    const twoCancels = witnessWorld([[cancel], [second]]);
+    expect(await witness(twoCancels.reader, [cancel.hash, second.hash])).toEqual({ kind: "escalate", reason: "evidence_conflict" });
+    const onlyCancel = witnessWorld([[cancel]]);
+    expect(await witness(onlyCancel.reader, [hashOf("tx:never-landed-2"), cancel.hash])).toMatchObject({ kind: "expired", evidence: { outcome: "canceled" } });
+  });
+
+  test("3 回目のレビュー: receipt の無さは、答えの anchor が固定した確定の block の時だけ例外の材料（固定を無視する読み手・anchor の無い答え → まだ）", async () => {
+    const absent = hashOf("tx:never-landed-3");
+    const pay = payTx("w-replacement-3");
+    const w = witnessWorld([[pay]]);
+    const head = w.chain.head();
+    const latestAnchor = { kind: "latest" as const, number: head.number, hash: head.hash, parentHash: head.parentHash, timestamp: head.timestamp };
+    const ignoresPin = patched(w.reader, { observe: (t, real) => (t === absent && real.kind === "not_yet" ? { kind: "not_yet", reason: "receipt_absent", anchor: latestAnchor } : real) });
+    expect(await witness(ignoresPin, [absent, pay.hash])).toEqual({ kind: "pending", reason: "reads_disagree" });
+    const noAnchor = patched(w.reader, { observe: (t, real) => (t === absent && real.kind === "not_yet" ? { kind: "not_yet", reason: "receipt_absent" } : real) });
+    expect(await witness(noAnchor, [absent, pay.hash])).toEqual({ kind: "pending", reason: "reads_disagree" });
+    // 対照: 本物の読み手（答えの anchor が固定した block）なら T′ で決まる。
+    expect(await witness(w.reader, [absent, pay.hash])).toMatchObject({ kind: "finalized", evidence: { transaction: pay.hash } });
   });
 });
