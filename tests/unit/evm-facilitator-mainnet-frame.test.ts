@@ -31,9 +31,12 @@ import {
   type Hex,
   type HttpGuard,
   type JournalRecord,
+  type MainnetFeeForm,
+  type MainnetGasReads,
   type ReceiptView,
   type VerifyResult,
 } from "../../tools/evm-facilitator.js";
+import { gasOracleOverride, gasOracleState } from "../fixtures/mainnet-gas-oracle.js";
 import {
   createMainnetFacilitatorForTest,
   mainnetFacilitatorMaxAmountOf,
@@ -134,7 +137,8 @@ function reads(): Reads {
       waitForReceipt: async (hash) => log("waitForReceipt", r.receipts.get(hash)),
       feesPerGas: async () => log("feesPerGas", { maxFeePerGas: 10_000_000n, maxPriorityFeePerGas: 1n }),
       estimateTransferGas: async () => log("estimateGas", 88_000n),
-      nativeBalance: async () => log("balance", 10n ** 18n),
+      // 入れた額の通算の枠（0.002 ETH。P-T9b）の内の残高。
+      nativeBalance: async () => log("balance", 10n ** 15n),
     },
     verify: async () => {
       r.calls.push("sdkVerify");
@@ -213,12 +217,18 @@ function mainnetEnv(s: Signer, patch: Record<string, string | undefined> = {}): 
   return Object.fromEntries(Object.entries(base).filter((entry): entry is [string, string] => entry[1] !== undefined));
 }
 
-/** head が今（`NOW_S`）の、正しい Base の USDC を見せる合成の chain。 */
+/** head が今（`NOW_S`）の、正しい Base の USDC と、Jovian の手数料の口（P-T9b）を見せる合成の chain。 */
 function preflightStub(): ChainRpcStub {
   const chain = new StubChain({ firstNumber: LATEST - 20n, firstTimestamp: BigInt(NOW_S - 20) });
   chain.mineMany(20);
-  return new ChainRpcStub(chain);
+  const stub = new ChainRpcStub(chain);
+  stub.override(gasOracleOverride(gasOracleState()));
+  return stub;
 }
+
+/** 核へ直接渡す手数料の口（P-T9b。Jovian・運用者の手数料 0・L1 の上限 1e9 wei）。 */
+const JOVIAN_FORM: MainnetFeeForm = { ecotone: true, fjord: true, isthmus: true, jovian: true, operatorFeeScalar: 0n, operatorFeeConstant: 0n };
+const fixedGasReads = (): MainnetGasReads => ({ startForm: JOVIAN_FORM, snapshot: async () => ({ form: JOVIAN_FORM, l1UpperBoundWei: 1_000_000_000n, headTimestampSeconds: BigInt(NOW_S) }), firstStartBalance: async () => 1_000_000_000_000_000n });
 
 interface Frame {
   readonly s: Signer;
@@ -246,6 +256,10 @@ function entryOptions(o: { s?: Signer; r?: Reads; stub?: ChainRpcStub; journal?:
     stub,
     journal,
     constants: o.constants ?? TEST_MAINNET_SHAPE_CONSTANTS,
+    // journal の lock（P-T9b R1 #4）。この試験は lock の競合を見ない（gas の試験が実の lock で見る）。
+    lock: () => ({ release: () => {} }),
+    // 最初の起動の申告した入れた額（P-T9b R2 should-fix (a)）= 合成の chain の確かめた頭の残高（`gasOracleState` の既定）。
+    initialFundedWei: 1_000_000_000_000_000n,
     env: mainnetEnv(s, o.envPatch),
     transportOf: (url) => {
       transports.push(url);
@@ -430,6 +444,7 @@ function coreOf(o: { networks?: string[]; payTo?: string[]; frameExtra?: Record<
     maxFeePerGas: 1n,
     gasCap: TEST_MAINNET_SHAPE_CONSTANTS.mainnetShape!.gas.maxCumulativeSpendWei,
     maxSettleGas: 1n,
+    mainnetGas: fixedGasReads(),
     writer: { address: TESTNET_SIGNER as Hex, transferWithAuthorization: async () => hashOf(1) },
   };
   const frameValue = { kind: "mainnet", ready: () => o.ready ?? true, ...(o.frameExtra ?? {}) } as never;
@@ -505,14 +520,17 @@ describe("核の API: 枠の network・上限・bind・token は核が決める"
     const nonce = nonceOf(43);
     const key = [NETWORK, MAINNET_USDC.toLowerCase(), FROM.toLowerCase(), nonce].join("|");
     const journal = fakeJournal([
-      { type: "gas_cap_init", network: NETWORK, capWei: TEST_MAINNET_SHAPE_CONSTANTS.mainnetShape!.gas.maxCumulativeSpendWei.toString(), at: NOW_MS },
-      { type: "submit_intent", key, fingerprint: "sha256:x", network: NETWORK, asset: MAINNET_USDC, from: FROM, to: ROUTER_PAYTO, value: "100000", nonce, validAfter: "0", validBefore: String(NOW_S + 3000), gasReservedWei: "1", at: NOW_MS },
+      // 入れた額（P-T9b R1 #1）= 合成の chain の残高（未解決の予約は勘定の範囲の内）。
+      // 署名者（P-T9b R3 #3）= 直接組んだ核の writer。
+      { type: "gas_cap_init", network: NETWORK, capWei: TEST_MAINNET_SHAPE_CONSTANTS.mainnetShape!.gas.maxCumulativeSpendWei.toString(), fundedWei: "1000000000000000", signer: TESTNET_SIGNER, at: NOW_MS },
+      { type: "submit_intent", key, fingerprint: "sha256:x", network: NETWORK, asset: MAINNET_USDC, from: FROM, to: ROUTER_PAYTO, value: "100000", nonce, validAfter: "0", validBefore: String(NOW_S + 3000), gasReservedWei: "2", executionReservedWei: "1", l1ReservedWei: "1", at: NOW_MS },
       { type: "submitted", key, hash: hashOf(43), at: NOW_MS },
     ]);
     const r = reads();
     const core = coreOf({ r, journal });
     await core.start();
-    expect(r.calls).toEqual([]);
+    // 起動時に読むのは残高だけ（勘定の範囲の検査。P-T9b R1 #1）。旧い照合（receipt・nonce の使用）は読まない。
+    expect(r.calls).toEqual(["balance"]);
     expect(core.heldNetworks()).toEqual([NETWORK]);
     expect(await core.handle(request("POST", "/verify", body({ nonce: nonceOf(44) }), OP_TOKEN), coreGuard())).toEqual({ status: 503, body: { isValid: false, invalidReason: "facilitator_not_ready" } });
     expect(await core.handle(request("POST", "/settle", body({ nonce: nonceOf(45) }), OP_TOKEN), coreGuard())).toEqual({ status: 503, body: { success: false, errorReason: "network_held", network: NETWORK } });
@@ -623,7 +641,8 @@ describe("listen before preflight（起動の確かめが全て通るまで、�
       order.push(`journal:${listenSpy.mock.calls.length}`);
       return await load();
     };
-    options.stub.override((call) => {
+    // 記録は最初の override に置く（手数料の口の答え（P-T9b）より前に、全ての呼び出しを見る）。
+    options.stub.overrides.unshift((call) => {
       order.push(`${call.method}:${listenSpy.mock.calls.length}`);
       return undefined;
     });
@@ -631,7 +650,23 @@ describe("listen before preflight（起動の確かめが全て通るまで、�
     try {
       // journal の後、listen の直前に、確かめた頭がまだ正規（同じ高さの hash が同じ）で、最新の頭が新しいことを確かめ直す。
       // さらに listen の中で、bind の直前にもう一度確かめ直す（最後の 2 つ。どちらも listen の前）。
-      expect(order).toEqual(["eth_chainId:0", "eth_getBlockByNumber:0", "eth_getStorageAt:0", "eth_getStorageAt:0", "eth_call:0", "journal:0", "eth_getBlockByNumber:0", "eth_getBlockByNumber:0", "eth_getBlockByNumber:0", "eth_getBlockByNumber:0"]);
+      // P-T9b: domain の後に、手数料の形（版の旗 4 つと運用者の手数料 2 つ）を同じ頭に固定して読む（6 回の `eth_call`）。
+      // P-T9b R2: 最初の起動は journal の後に、入れた額の基準（署名者の残高と nonce）を確かめた頭に固定して読む。
+      expect(order).toEqual([
+        "eth_chainId:0",
+        "eth_getBlockByNumber:0",
+        "eth_getStorageAt:0",
+        "eth_getStorageAt:0",
+        "eth_call:0",
+        ...Array<string>(6).fill("eth_call:0"),
+        "journal:0",
+        "eth_getBalance:0",
+        "eth_getTransactionCount:0",
+        "eth_getBlockByNumber:0",
+        "eth_getBlockByNumber:0",
+        "eth_getBlockByNumber:0",
+        "eth_getBlockByNumber:0",
+      ]);
       expect(options.stub.calls.slice(-2).map((c) => c.params)).toEqual([[`0x${options.stub.node().head().number.toString(16)}`, false], ["latest", false]]);
       expect(listenSpy.mock.calls.length).toBe(1);
       // 状態の読み取りは、読んだ頭の block の hash に固定する。
@@ -1023,15 +1058,16 @@ describe("準備ができていない時の verify は 503（Router は「決済
 });
 
 describe("送る口（P-T9c）は閉じたまま: 未使用の authorization の settle は送らずに 503 `network_unavailable`", () => {
-  test("送信 0 回、意図の行 0 行、送る前の読み取り（見積もり・手数料・SDK の verify）0 回。Router は「この呼び出しは送らなかった」と読む", async () => {
+  test("送信 0 回、意図の行 0 行。送る前の検査（P-T9b: SDK の verify・見積もり・手数料・残高）は全て送る口の前で走り、閉じた口に 1 回着くだけ。Router は「この呼び出しは送らなかった」と読む", async () => {
     const f = await frame({ ready: true });
     const reply = await f.settle(body());
     expect(reply).toEqual({ status: 503, body: { success: false, errorReason: "network_unavailable", network: NETWORK } });
     // records §5.2 の 3 行目（503 の「送る前に断った」の一覧）。
     expect(readSettleReply(reply, expectation)).toEqual({ kind: "refused", basis: "before_send", reason: "network_unavailable" });
     expect(f.created.sendSeamAttempts()).toBe(0);
+    expect(f.created.sendSeamArrivals().length).toBe(1);
     expect(f.journal.records.filter((r) => r.type !== "gas_cap_init")).toEqual([]);
-    for (const name of ["estimateGas", "feesPerGas", "sdkVerify", "balance"]) expect(f.r.calls).not.toContain(name);
+    for (const name of ["estimateGas", "feesPerGas", "sdkVerify", "balance"]) expect(f.r.calls).toContain(name);
   });
 });
 
@@ -1114,12 +1150,14 @@ describe("応答の決まり（版 1。records §5）: facilitator の答えを 
   test("settle: 記録の指紋の衝突（同じ鍵、違う要求）→ 500 `fingerprint_conflict` → unknown", async () => {
     const nonce = nonceOf(13);
     const key = [NETWORK, MAINNET_USDC.toLowerCase(), FROM.toLowerCase(), nonce].join("|");
+    const s = signer();
     const journal = fakeJournal([
-      { type: "gas_cap_init", network: NETWORK, capWei: TEST_MAINNET_SHAPE_CONSTANTS.mainnetShape!.gas.maxCumulativeSpendWei.toString(), at: NOW_MS },
-      { type: "submit_intent", key, fingerprint: "sha256:other", network: NETWORK, asset: MAINNET_USDC, from: FROM, to: ROUTER_PAYTO, value: "100000", nonce, validAfter: "0", validBefore: String(NOW_S + 3000), gasReservedWei: "1", at: NOW_MS },
-      { type: "settled", key, hash: hashOf(13), blockNumber: "1", via: "receipt", gasUsedWei: "1", at: NOW_MS },
+      // 入れた額（P-T9b R1 #1）= 合成の chain の残高 + 確定した実費 1 wei。署名者（P-T9b R3 #3）= この起動の鍵のアドレス。
+      { type: "gas_cap_init", network: NETWORK, capWei: TEST_MAINNET_SHAPE_CONSTANTS.mainnetShape!.gas.maxCumulativeSpendWei.toString(), fundedWei: "1000000000000001", signer: s.address.toLowerCase(), at: NOW_MS },
+      { type: "submit_intent", key, fingerprint: "sha256:other", network: NETWORK, asset: MAINNET_USDC, from: FROM, to: ROUTER_PAYTO, value: "100000", nonce, validAfter: "0", validBefore: String(NOW_S + 3000), gasReservedWei: "2", executionReservedWei: "1", l1ReservedWei: "1", at: NOW_MS },
+      { type: "settled", key, hash: hashOf(13), blockNumber: "1", via: "receipt", gasUsedWei: "1", executionWei: "1", l1FeeWei: "0", at: NOW_MS },
     ]);
-    const f = await frame({ ready: true, journal });
+    const f = await frame({ ready: true, journal, s });
     const reply = await f.settle(body({ nonce }));
     expect(reply).toEqual({ status: 500, body: { success: false, errorReason: "fingerprint_conflict", network: NETWORK } });
     expect(readSettleReply(reply, expectation).kind).toBe("unknown");
