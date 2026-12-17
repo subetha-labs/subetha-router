@@ -362,7 +362,8 @@ describe("Router の口（設計 §1.5）", () => {
     // 空文字は「無い」と同じ（この module のほかの与えてはいけない env と同じ扱い）: canonical では止まらず、最後の仮の拒否まで進む。
     const raw = validMainnetRaw();
     const empty = caught(() => mainnetRuntimeConfigOfDocument(raw.document, { ...raw.env, ROUTER_CANONICAL_BASE_URL: "" }, { constants: BUNDLE }));
-    expect(empty.message).toMatch(/mainnet shape is not yet supported: upstream allowlist/);
+    // 最後の仮の拒否は上限（上流の一覧の仮の拒否は P-T7 が外した）。
+    expect(empty.message).toMatch(/mainnet shape is not yet supported: limits/);
   });
 
   test("認証はどの口よりも前: 認証の無い要求は、health・一覧・入口・無い口・知らないパスのどれも同じ 401（testnet の口と同じ応答）", async () => {
@@ -461,11 +462,11 @@ describe("本番の拒否（設計 §6。互いに独立）", () => {
     expect(made.listenOrder).toEqual([]);
   });
 
-  test("試験の束を差し込んでも、生の mainnet の設定は仮の拒否（P-T7・P-T8）で止まり、何も作らない", async () => {
+  test("試験の束を差し込んでも、生の mainnet の設定は仮の拒否（P-T8 の上限）で止まり、何も作らない", async () => {
     vi.stubEnv("ROUTER_CONFIG_PATH", mainnetConfigFile());
     for (const [name, value] of Object.entries(validMainnetRaw().env)) vi.stubEnv(name, value);
     const error = await rejected(() => startRouter(capabilities({ deploymentConstantsForTest: BUNDLE })));
-    expect(error.message).toMatch(/mainnet shape is not yet supported: upstream allowlist/);
+    expect(error.message).toMatch(/mainnet shape is not yet supported: limits/);
     expect(made.counts.get("createX402Inbound") ?? 0).toBe(0);
     expect(made.listenOrder).toEqual([]);
   });

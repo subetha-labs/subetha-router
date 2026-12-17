@@ -11,7 +11,7 @@
 import type { DeploymentConstants } from "../../src/deployment-constants.js";
 import { STAGE_A_APPROVED } from "../../src/deployment-constants.js";
 import type { MainnetRouterConfig, MainnetRuntimeConfig } from "../../src/config-mainnet.js";
-import { DEFAULT_DYNAMIC_LIMITS, type HandoverX402Profile } from "../../src/config.js";
+import { DEFAULT_DYNAMIC_LIMITS, parseHandoverUpstreams, type HandoverX402Profile } from "../../src/config.js";
 
 export const MAINNET_NETWORK = "eip155:8453";
 /** Base mainnet の USDC（表と同じ綴り）。 */
@@ -68,8 +68,8 @@ export function validMainnetRouterRaw(): Json {
       vaultDir: "runtime/handover-vault",
       maxStoredCredentials: 64,
       maxStoredBytes: 1_048_576,
-      // 形の検査は P-T7。ここでは「ある」ことだけが要る。
-      upstreams: [{ profile: "usdc-base", origin: "https://upstream.example", payTo: ["0x2222222222222222222222222222222222222222"] }],
+      // 承認した上流の一覧（設計 §4、P-T7）。合成の構成（`syntheticMainnetRouterConfig`）は、この値を同じ関数で読んだもの。
+      upstreams: testUpstreamsRaw(),
     },
   };
 }
@@ -118,6 +118,11 @@ export function validMainnetRaw(): { document: Json; env: Record<string, string>
 }
 
 /** 検査済みの合成の `MainnetRouterConfig`（仮の拒否を通さずに組む。後の合成の試験用）。 */
+/** 試験の上流の一覧（生の形）。合成の上流（`https://upstream.example`、受取先 `0x2222…`）だけを承認する。 */
+function testUpstreamsRaw(): Json[] {
+  return [{ profile: "usdc-base", origin: "https://upstream.example", payTo: ["0x2222222222222222222222222222222222222222"] }];
+}
+
 export function syntheticMainnetRouterConfig(): MainnetRouterConfig {
   const profile: HandoverX402Profile = {
     profileId: "usdc-base",
@@ -144,6 +149,7 @@ export function syntheticMainnetRouterConfig(): MainnetRouterConfig {
       vaultDir: "runtime/handover-vault",
       maxStoredCredentials: 64,
       maxStoredBytes: 1_048_576,
+      upstreams: parseHandoverUpstreams(testUpstreamsRaw(), [profile], [TEST_HANDOVER_RECIPIENT]),
     },
     profile,
     refunds: { policy: "manual", contact: TEST_REFUND_CONTACT },

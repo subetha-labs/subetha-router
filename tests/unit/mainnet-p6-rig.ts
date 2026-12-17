@@ -190,6 +190,8 @@ export interface RigOptions {
   readonly settings?: Partial<{ budgetMs: number; searchReserveMs: number; pollMs: number }>;
   /** anchor の読み取りの差し替え（`undefined` を返せば本物）。 */
   readonly anchorInstead?: () => AnchorResult | undefined | Promise<AnchorResult | undefined>;
+  /** 組み立てる設定の差し替え（上流の一覧を替えた再起動の試験。タスク P-T7）。journal・控え・保管の場所は変えないこと。 */
+  readonly configOf?: (config: MainnetRuntimeConfig) => MainnetRuntimeConfig;
 }
 
 export interface Rig {
@@ -228,7 +230,8 @@ async function openJournal(config: MainnetRuntimeConfig, fs?: DurableFs): Promis
   return journal;
 }
 
-async function build(world: World, config: MainnetRuntimeConfig, journal: MainnetJournal, options: RigOptions): Promise<Rig> {
+async function build(world: World, baseConfig: MainnetRuntimeConfig, journal: MainnetJournal, options: RigOptions): Promise<Rig> {
+  const config = options.configOf === undefined ? baseConfig : options.configOf(baseConfig);
   const handover = config.router.handover;
   const profile = handover.profiles[0]!;
   const store = await IntentStore.load(journal);

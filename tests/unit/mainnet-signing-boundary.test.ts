@@ -792,7 +792,9 @@ describe("発行の手順の配線（core の `issue()`）", () => {
     const { h, paymentId } = await buyWith({ identity: IDENTITY, record }, header);
     expect(h.journal.records.find((row) => row.event === "handover_issuance_reserved")!.patch["inboundIdentity"]).toBe(IDENTITY);
     const args = h.outbound.issueArgs[0]!;
-    expect(args.lastGuard).toBe(SENTINEL_GUARD);
+    // store の列が先、core が足す検査（承認した上流の一覧。タスク P-T7）が後。
+    expect(args.lastGuard![0]).toBe(SENTINEL_GUARD[0]);
+    expect(args.lastGuard!.map((check) => check.name)).toEqual(["sentinel", "upstream_approved"]);
     // 記録の口は、文をそのまま store に渡す。
     const spy = vi.spyOn(h.store, "recordHandoverAuthorization").mockResolvedValue("recorded");
     const sent = { network: NET, asset: USDC, from: record.statement.message.from, nonce: record.statement.message.nonce, validBefore: record.statement.message.validBefore };

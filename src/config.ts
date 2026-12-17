@@ -7,8 +7,10 @@
  * 下の検証でも使う。既存の import 先（`src/config.ts`）は変わらない。
  * ────────────────────────────────────────────────────────────────────────────── */
 export * from "./shared/networks.js";
+import { createHash } from "node:crypto";
 import path from "node:path";
 
+import { parseUpstreamUrl } from "./net/upstream-url.js";
 import { PROXY_RELAY_LIMITS } from "./private/proxy.js";
 
 import {
@@ -495,6 +497,150 @@ export interface HandoverConfig {
   readonly maxStoredBytes: number;
   /** MPP（Tempo）の上流の署名の条件。`rail: "mpp"` のプロファイルがあるときだけある。 */
   readonly tempo?: HandoverTempoConfig;
+  /**
+   * 承認した上流の一覧（`docs/mainnet-public-i1-design.md` §4、タスク P-T7）。mainnet の形では必須、testnet の設定には無い（欄そのものが無い:
+   * 解析結果・指紋の bytes は今と同じ）。`parseHandoverUpstreams` が作った封の済んだ値だけ（深く凍っている。core は封の無い値を受けない）。
+   */
+  readonly upstreams?: HandoverUpstreams;
+}
+
+/* ──────────────────────────────────────────────────────────────────────────────
+ * 承認した上流の一覧（設計 §4、タスク P-T7）。正規化は 1 つの関数（`upstreamResourceOf`）、照合は 1 つの関数（`upstreamApproved`）。
+ * 設定の読み取り・注文の作成・決済の前の読み直し・発行の前の読み直し・鍵を呼ぶ直前の最後の守りが、同じこの 2 つを使う。
+ * ────────────────────────────────────────────────────────────────────────────── */
+
+/** 一覧の 1 行（正規化の後の形）。`path` は `/` で始まり、`/` だけの時を除いて `/` で終わらない。`payTo` は小文字・重複なし・並べた順。 */
+export interface HandoverUpstreamEntry {
+  readonly profile: string;
+  readonly origin: string;
+  readonly path: string;
+  readonly payTo: readonly string[];
+}
+
+/** 封の済んだ一覧。`digest` は正準の直列化の sha256（`sha256:<hex>`）で、注文の指紋（`termsFingerprint`）に入る。 */
+export interface HandoverUpstreams {
+  readonly entries: readonly HandoverUpstreamEntry[];
+  readonly digest: string;
+}
+
+/** 正規化の結果（照合はこの形だけで行う）。 */
+export interface UpstreamResource {
+  readonly origin: string;
+  readonly path: string;
+}
+
+const UPSTREAM_ENTRY_KEYS: readonly string[] = Object.freeze(["profile", "origin", "path", "payTo"]);
+const UPSTREAM_PAY_TO_PATTERN = /^0x[0-9a-fA-F]{40}$/;
+const UPSTREAM_ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
+/** 符号化された区切り（`/`・`\`）・点・`%` そのもの（二重の符号化）。path にあれば拒む（大文字小文字を問わない）。 */
+const UPSTREAM_ENCODED_SEPARATOR = /%(2f|5c|2e|25)/i;
+/** `parseHandoverUpstreams` が作った一覧だけを受けるための封（core は、ここに無い値を一覧として使わない）。 */
+const SEALED_UPSTREAMS = new WeakSet<object>();
+
+/**
+ * 正規化（**唯一の関数**）: 実際に送る URL の文字列を、照合の形（origin と path）にする。canonical にできない入力は全て `undefined`（拒む）。
+ * - 標準の解析（`parseUpstreamUrl`）を通る: https、userinfo なし、fragment なし（空の `#` も）、port の明示なし（既定の port も）、IP の表記なし
+ *   （IPv4・IPv6・10 進・16 進）、末尾の点なし、**解析した結果が入力と 1 字も違わない**（host の大文字、点の区切り、`\`、Unicode の host、空白は拒む）。
+ * - path: 符号化された `/`・`\`・`.` と `%25`（二重の符号化）を拒む。空の区切り（`//`）を拒む。query は照合に使わない（設計 §4）。
+ */
+export function upstreamResourceOf(url: unknown): UpstreamResource | undefined {
+  const parsed = parseUpstreamUrl(url, { denyHosts: [] });
+  if (!parsed.ok) return undefined;
+  const resolved = new URL(parsed.url);
+  const pathname = resolved.pathname;
+  // https の URL の pathname は必ず `/` で始まる（標準の解析）。
+  if (UPSTREAM_ENCODED_SEPARATOR.test(pathname) || pathname.includes("//")) return undefined;
+  return { origin: resolved.origin, path: pathname };
+}
+
+/** 区切り（`/`）の単位の前方一致。`/` は全て、`/v1` は `/v1` と `/v1/…`（`/v1x` は外）。 */
+function upstreamPathCovers(prefix: string, path: string): boolean {
+  return prefix === "/" || path === prefix || path.startsWith(`${prefix}/`);
+}
+
+/**
+ * 照合（**唯一の関数**）: `url`（実際に送る文字列）が、プロファイル `profileId` の一覧の行の origin と path に入るか。欄 `payTo` があれば（値が
+ * `undefined` でも）、その行の受取先にも入ること（大文字小文字を問わない。文字列でない・形の違う値は入らない）。比べるのは正規化の後の形だけ。
+ * 正規化できない URL は入らない（fail closed）。
+ */
+export function upstreamApproved(upstreams: HandoverUpstreams, request: { readonly profileId: string; readonly url: unknown; readonly payTo?: unknown }): boolean {
+  const resource = upstreamResourceOf(request.url);
+  if (resource === undefined) return false;
+  const checksPayTo = Object.hasOwn(request, "payTo");
+  const payTo = request.payTo;
+  // 一覧の受取先は正規の形（小文字の 0x の 40 桁）だけなので、小文字にした値の完全一致で形の違う値も外れる。
+  if (checksPayTo && typeof payTo !== "string") return false;
+  return upstreams.entries.some(
+    (entry) =>
+      entry.profile === request.profileId &&
+      entry.origin === resource.origin &&
+      upstreamPathCovers(entry.path, resource.path) &&
+      (!checksPayTo || entry.payTo.includes((payTo as string).toLowerCase())),
+  );
+}
+
+/** 封の済んだ一覧か（`parseHandoverUpstreams` が作ったものそのもの）。 */
+export function isSealedHandoverUpstreams(value: unknown): value is HandoverUpstreams {
+  return typeof value === "object" && value !== null && SEALED_UPSTREAMS.has(value);
+}
+
+/**
+ * `handover.upstreams`（設計 §4）を読む: `[{ profile, origin, path?, payTo: [...] }]`。空の一覧は拒む。各行の origin と path は、つないだ URL を
+ * 照合と同じ正規化（`upstreamResourceOf`）に通し、書かれた綴りがその結果と 1 字も違わないこと（origin に path・末尾の `/`・port を持たない。path は
+ * `/` で始まり、`/` だけの時を除いて `/` で終わらず、`%` を含まない）。受取先は 0x の 40 桁、0 でない、行の中で重複なし（大文字小文字を問わない）、
+ * `reservedPayTo`（この口の受取先など）と違う。同じ（profile・origin・path）の行は 1 つまで。
+ * 結果は深く凍らせ、正準の直列化の digest を 1 度だけ計算し、封をする（起動の後に変わらない）。誤りの文に値は出さない。
+ */
+export function parseHandoverUpstreams(raw: unknown, profiles: readonly Pick<HandoverProfile, "profileId">[], reservedPayTo: readonly string[] = []): HandoverUpstreams {
+  const at = "handover.upstreams";
+  if (!Array.isArray(raw) || raw.length === 0) throw new ConfigError(`${at} must be a non-empty array`);
+  const reserved = new Set(reservedPayTo.map((address) => address.toLowerCase()));
+  const entries: HandoverUpstreamEntry[] = raw.map((value: unknown, index: number): HandoverUpstreamEntry => {
+    const here = `${at}[${index}]`;
+    if (!isRecord(value)) throw new ConfigError(`${here} must be an object`);
+    for (const key of Object.keys(value)) {
+      if (!UPSTREAM_ENTRY_KEYS.includes(key)) throw new ConfigError(`${here}.${key} is not a known field`);
+    }
+    const profile = value["profile"];
+    if (typeof profile !== "string" || !profiles.some((candidate) => candidate.profileId === profile)) {
+      throw new ConfigError(`${here}.profile must name a handover profile`);
+    }
+    const origin = value["origin"];
+    const rawPath = value["path"] === undefined ? "/" : value["path"];
+    if (typeof origin !== "string" || typeof rawPath !== "string") throw new ConfigError(`${here}.origin and path must be strings`);
+    if (rawPath.includes("%") || (rawPath !== "/" && rawPath.endsWith("/"))) {
+      throw new ConfigError(`${here}.path must be a canonical path without percent-encoding or a trailing slash`);
+    }
+    // つないだ文字列が標準の解析で 1 字も変わらず（`parseUpstreamUrl`）、正規化の origin と path が、それぞれ書かれたとおりであること。
+    // origin の一致は省けない: origin に query を書くと、つないだ path が query に吸われ（`https://h/?q=1` + `/`）、path だけは一致してしまう。
+    const resource = upstreamResourceOf(`${origin}${rawPath}`);
+    if (resource === undefined || resource.origin !== origin || resource.path !== rawPath) {
+      throw new ConfigError(`${here}: origin must be a canonical https origin (lowercase host, no port, path, userinfo, IP literal or trailing dot) and path a canonical path`);
+    }
+    const payToRaw = value["payTo"];
+    if (!Array.isArray(payToRaw) || payToRaw.length === 0) throw new ConfigError(`${here}.payTo must be a non-empty array of addresses`);
+    const payTo = payToRaw.map((address: unknown) => {
+      if (typeof address !== "string" || !UPSTREAM_PAY_TO_PATTERN.test(address) || address.toLowerCase() === UPSTREAM_ZERO_ADDRESS) {
+        throw new ConfigError(`${here}.payTo must hold 0x-prefixed 20-byte addresses other than zero`);
+      }
+      const lower = address.toLowerCase();
+      if (reserved.has(lower)) throw new ConfigError(`${here}.payTo must not be a recipient or signer of this Router`);
+      return lower;
+    });
+    if (new Set(payTo).size !== payTo.length) throw new ConfigError(`${here}.payTo repeats an address`);
+    return { profile, origin: resource.origin, path: resource.path, payTo: payTo.sort() };
+  });
+  const keyOf = (entry: HandoverUpstreamEntry): string => `${entry.profile}\u0000${entry.origin}\u0000${entry.path}`;
+  entries.sort((a, b) => (keyOf(a) < keyOf(b) ? -1 : keyOf(a) > keyOf(b) ? 1 : 0));
+  entries.forEach((entry, index) => {
+    if (index > 0 && keyOf(entries[index - 1]!) === keyOf(entry)) throw new ConfigError(`${at} repeats a profile, origin and path`);
+  });
+  // 正準の直列化: 版・行（並べた順）・各行の欄は決まった順。`JSON.stringify` は作った object の欄の順のまま出す。
+  const canonical = JSON.stringify({ v: 1, entries: entries.map((entry) => ({ profile: entry.profile, origin: entry.origin, path: entry.path, payTo: entry.payTo })) });
+  const digest = `sha256:${createHash("sha256").update(canonical, "utf8").digest("hex")}`;
+  const sealed: HandoverUpstreams = Object.freeze({ entries: Object.freeze(entries.map((entry) => Object.freeze({ ...entry, payTo: Object.freeze([...entry.payTo]) }))), digest });
+  SEALED_UPSTREAMS.add(sealed);
+  return sealed;
 }
 
 /** `handover.acceptSeconds` の上限（受信 offer の有効期間の env と同じ 3600）。 */
@@ -649,6 +795,7 @@ export function handoverAuthoritativeTermsOf(profile: HandoverProfile, handover:
         validityMarginSeconds: tempo.validityMarginSeconds,
         maxCredentialBytes: tempo.maxCredentialBytes,
       },
+      ...upstreamsTermsOf(handover),
     };
   }
   return {
@@ -671,7 +818,16 @@ export function handoverAuthoritativeTermsOf(profile: HandoverProfile, handover:
     acceptSeconds: handover.acceptSeconds,
     issueGraceMs: handover.issueGraceMs,
     minCredentialLifetimeMs: handover.minCredentialLifetimeMs,
+    ...upstreamsTermsOf(handover),
   };
+}
+
+/**
+ * 承認した上流の一覧の digest（設計 §4、タスク P-T7）。**一覧がある時だけ**欄を足す（一覧の無い testnet の設定では欄が無く、指紋の bytes は今と同じ）。
+ * 一覧が変われば指紋が変わり、古い未払いの注文は購入の照合（`quote_changed`）で断られる。
+ */
+function upstreamsTermsOf(handover: HandoverConfig): { readonly upstreams?: string } {
+  return handover.upstreams === undefined ? {} : { upstreams: handover.upstreams.digest };
 }
 
 /**
@@ -1634,6 +1790,10 @@ function configuredRecipientsOf(routes: Readonly<Record<string, RouteConfig>>, d
   return recipients;
 }
 
+/**
+ * testnet の設定は `handover.upstreams` を知らない欄として拒む。設計 §4 は testnet で省略可（任意）とするが、この増分（P-T7）では testnet の
+ * 動きを変えない、と範囲を絞った（意図した制限。決定はタスクの文書に記録する）。一覧を読むのは mainnet の形の解析（`src/config-mainnet.ts`）だけ。
+ */
 const HANDOVER_KEYS: readonly string[] = ["profiles", "budget", "limits", "acceptSeconds", "issueGraceMs", "minCredentialLifetimeMs", "vaultDir", "maxStoredCredentials", "maxStoredBytes", "tempo"];
 
 /** 入口の名前（設計 §2: 小文字の英数字と `-`、32 字まで）。 */

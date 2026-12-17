@@ -6,8 +6,8 @@
  *   通っても testnet の型にはしない（拒む）。mainnet の形を読むのは `loadMainnetRuntimeConfig` か、種別で分かれた結果を返す `loadDeploymentRuntimeConfig`。
  * - **本番の拒否**: 束に mainnet の形が無ければ（本番の束）、設定の中身も env も読む前に `mainnet is not enabled` で拒む（P-T13 まで）。
  * - 設計 §1.1 の表の各行は、それぞれ別の検査で、別の文言の `ConfigError`（`mainnet shape ...`）。値（URL・token・アドレス）はメッセージに出さない。
- * - **仮の拒否**: 上流の一覧（P-T7）と上限の検査（P-T8）はまだ無いので、ほかの検査が全て通った後に `mainnet shape is not yet supported: ...` で拒む。
- *   P-T2a の間は、どの束でも mainnet の形の設定は読み込みに成功しない（意図どおり）。
+ * - **仮の拒否**: 上限の検査（P-T8）はまだ無いので、ほかの検査が全て通った後に `mainnet shape is not yet supported: limits ...` で拒む
+ *   （上流の一覧の仮の拒否は P-T7 が外した）。P-T8 までは、どの束でも mainnet の形の設定は読み込みに成功しない（意図どおり）。
  */
 import path from "node:path";
 
@@ -22,6 +22,7 @@ import {
   type MainnetTimingInputs,
   assertAbsoluteHttpUrl,
   parseHandover,
+  parseHandoverUpstreams,
   parsePort,
   parsePrincipals,
   parseRefunds,
@@ -33,6 +34,7 @@ import {
   type HandoverConfig,
   type HandoverProfile,
   type HandoverSourceRule,
+  type HandoverUpstreams,
   type HandoverX402Profile,
   type HttpConfig,
   type RefundsConfig,
@@ -62,8 +64,8 @@ export interface MainnetRouterConfig {
   readonly environment: "mainnet";
   /** 検査に使った束の名前。 */
   readonly constantsId: string;
-  /** この口の設定。プロファイルはちょうど 1 つ（`profile`）。上流の一覧（`handover.upstreams`）は P-T7 が足す。 */
-  readonly handover: HandoverConfig;
+  /** この口の設定。プロファイルはちょうど 1 つ（`profile`）。上流の一覧（`handover.upstreams`）は必ずある（封の済んだ値。P-T7）。 */
+  readonly handover: HandoverConfig & { readonly upstreams: HandoverUpstreams };
   readonly profile: HandoverX402Profile;
   readonly refunds: RefundsConfig & { readonly policy: "manual"; readonly contact: string };
   /** journal の配備の id（設計 §2.4。16 バイトの小文字の hex）。 */
@@ -147,11 +149,10 @@ export const MAINNET_FORBIDDEN_PROCESS_ENV: readonly string[] = Object.freeze(["
 export const RAILS_ACTIVATION_ENV_NAME = "SUBETHA_RAILS_ACTIVATION";
 
 /**
- * 仮の拒否（タスク P-T2a）の順の一覧。それぞれ別に外す: 上流の一覧の検査ができたら P-T7 が `upstream allowlist` を、上限の検査ができたら P-T8 が
- * `limits` を一覧から外す。試験が各々を直接呼べるように export する（本番の拒否を飛ばす道は export しない）。
+ * 仮の拒否（タスク P-T2a）の順の一覧。それぞれ別に外す: 上流の一覧（`upstream allowlist`）は P-T7 が外した（一覧の検査は `parseHandoverUpstreams`）。
+ * 上限の検査ができたら P-T8 が `limits` を一覧から外す。試験が各々を直接呼べるように export する（本番の拒否を飛ばす道は export しない）。
  */
-export const MAINNET_SHAPE_PENDING_REFUSALS: readonly { readonly name: "upstream allowlist" | "limits"; readonly refuse: () => void }[] = Object.freeze([
-  Object.freeze({ name: "upstream allowlist" as const, refuse: refuseUpstreamAllowlistUntilSupported }),
+export const MAINNET_SHAPE_PENDING_REFUSALS: readonly { readonly name: "limits"; readonly refuse: () => void }[] = Object.freeze([
   Object.freeze({ name: "limits" as const, refuse: refuseLimitsUntilSupported }),
 ]);
 
@@ -254,23 +255,19 @@ export function parseMainnetRouterConfig(raw: unknown, constants: DeploymentCons
 }
 
 /**
- * 仮の拒否（タスク P-T2a）。それぞれ別に外す: 上流の一覧の検査ができたら P-T7 が 1 つ目を、上限の検査ができたら P-T8 が 2 つ目を外す。
+ * 仮の拒否（タスク P-T2a）。上流の一覧の拒否は P-T7 が外した。残るのは上限（P-T8 が外す）。
  */
 /**
  * 拒否の順（どれが秘密の env を読む前か）:
  * - **秘密の env を読む前**: 本番の束の拒否（`refuseMainnetWithoutShape`。`mainnetRuntimeConfigOfDocument` の最初、env を 1 つも読まない）と、
  *   Router を直接起動した時の拒否（`src/main.ts` の `startRouterDirect`。読む env は `ROUTER_CONFIG_PATH` だけ）。
- * - **秘密の env を読んだ後**: この仮の拒否（P-T7・P-T8）。env の行の検査（返金の運用者の token・受信の facilitator の token・証拠の RPC の URL・
+ * - **秘密の env を読んだ後**: この仮の拒否（P-T8）。env の行の検査（返金の運用者の token・受信の facilitator の token・証拠の RPC の URL・
  *   principal の token、与えてはいけない env の有無）を先に通してから止まる。行ごとの試験が各行の文言を見るための順で、意図したもの。
  *   読んだ値は検査するだけで、結果にも文言にも写さない（principal の token は結果に入るが、この拒否で結果は返らない）。
  *   順を前に出すと、行ごとの試験が全て仮の拒否で止まるので入れ替えない。
  */
 function refuseNotYetSupported(): void {
   for (const pending of MAINNET_SHAPE_PENDING_REFUSALS) pending.refuse();
-}
-
-function refuseUpstreamAllowlistUntilSupported(): void {
-  throw new ConfigError("mainnet shape is not yet supported: upstream allowlist (handover.upstreams is checked from task P-T7)");
 }
 
 function refuseLimitsUntilSupported(): void {
@@ -366,7 +363,7 @@ function mainnetRouterConfigOf(raw: unknown, shape: MainnetShapeConstants, const
   if (isRecord(rawDomain) && (rawDomain["name"] !== inboundDomain.name || rawDomain["version"] !== inboundDomain.version)) {
     throw new ConfigError("mainnet shape: handover.profiles[0].destination.tokenDomain domain mismatch with the network table");
   }
-  // 6. 上流の一覧は必須（中身の検査は P-T7）。
+  // 6. 上流の一覧は必須（中身の検査は下の `parseHandoverUpstreams`。タスク P-T7）。
   if (handover["upstreams"] === undefined) {
     throw new ConfigError("mainnet shape requires handover.upstreams (the approved upstream allowlist)");
   }
@@ -377,12 +374,16 @@ function mainnetRouterConfigOf(raw: unknown, shape: MainnetShapeConstants, const
     label: "approved mainnet",
     assetOf: (pay) => (pay === shape.handoverProfile.pay && tableEntry !== undefined ? knownAssetOf(tableEntry, shape.usdc.asset) : undefined),
   };
-  const { upstreams: _upstreams, ...handoverRest } = handover;
-  const parsedHandover = parseHandover(handoverRest, {}, undefined, sourceRule);
-  const profile = parsedHandover.profiles[0];
+  // testnet の解析（`parseHandover`）は `upstreams` を知らない欄として拒む（testnet の動きは変えない）。一覧は外して解析し、下で読んで足す。
+  const { upstreams: rawUpstreams, ...handoverRest } = handover;
+  const parsedRest = parseHandover(handoverRest, {}, undefined, sourceRule);
+  const profile = parsedRest.profiles[0];
   if (profile === undefined || profile.rail !== "x402" || profile.entry !== shape.handoverProfile.entry || profile.sourceRail !== "x402") {
     throw new ConfigError("mainnet shape requires exactly one handover profile");
   }
+  // 承認した上流の一覧（設計 §4）。受取先にこの口の受取先は置けない（自分への支払いを上流への支払いに見せない）。
+  const upstreams = parseHandoverUpstreams(rawUpstreams, parsedRest.profiles, profile.source.payTo === undefined ? [] : [profile.source.payTo]);
+  const parsedHandover: HandoverConfig & { readonly upstreams: HandoverUpstreams } = { ...parsedRest, upstreams };
   validateTermsAgainstTable("handover.profiles[0].source", { direction: "inbound", rail: profile.sourceRail, network: profile.source.network, asset: profile.source.asset, decimals: profile.source.decimals, ...(profile.source.payTo === undefined ? {} : { payTo: profile.source.payTo }) }, networks);
   validateTermsAgainstTable("handover.profiles[0].destination", { direction: "outbound", rail: profile.rail, network: profile.destination.network, asset: profile.destination.asset, decimals: profile.destination.decimals, tokenDomain: profile.destination.tokenDomain }, networks);
   if (profile.destination.scheme !== shape.scheme) {

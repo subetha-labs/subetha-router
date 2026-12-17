@@ -17,7 +17,7 @@
 
 import { createHash, randomBytes as cryptoRandomBytes, timingSafeEqual } from "node:crypto";
 
-import { handoverAuthoritativeTermsOf, handoverProfileByEntryOf, handoverProfileOf, issueReserveMsOf, MAINNET_STAGE_TIMING, preSettleWorkMsOf, type BudgetLimits, type DynamicProfile, type HandoverProfile } from "../config.js";
+import { handoverAuthoritativeTermsOf, handoverProfileByEntryOf, handoverProfileOf, isSealedHandoverUpstreams, issueReserveMsOf, MAINNET_STAGE_TIMING, preSettleWorkMsOf, upstreamApproved, type BudgetLimits, type DynamicProfile, type HandoverProfile } from "../config.js";
 import { readSettleReply, readVerifyReply } from "../shared/facilitator-profile.js";
 import { parseUpstreamUrl } from "../net/upstream-url.js";
 import { COMPLETE_TRANSIENT_REASONS, COMPLETE_UNREPORTED_REASONS, InboundOfferError, OFFER_REFUSAL_DETAILS, type InboundOffer, type InboundVerifyResult, type OfferRefusalDetail, type PaymentCredential } from "../ports/inbound.js";
@@ -474,6 +474,15 @@ export function markedSigningBoundaryOf(store: IntentStore, paymentId: string, e
   } satisfies MarkedSigningBoundary);
 }
 
+/** 値を深く凍らせて返す（注文の条件の写し。object と配列の全ての段）。 */
+function deepFrozen<T>(value: T): T {
+  if (typeof value === "object" && value !== null && !Object.isFrozen(value)) {
+    for (const child of Object.values(value)) deepFrozen(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+
 /** 発行の予約の行（閉じる行は、予約の後には書かない）。 */
 const HANDOVER_RESERVED_ROW = "handover_issuance_reserved";
 
@@ -528,6 +537,41 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
       throw new Error("the handover evidence path needs the stage timing");
     }
   }
+  /**
+   * 承認した上流の一覧（`docs/mainnet-public-i1-design.md` §4、タスク P-T7）。組み立ての時に 1 度だけ取る（深く凍った封の済んだ値。起動の後に変わらない）。
+   * 印のある journal の core は一覧が要る。一覧の無い core（testnet）は今までどおり（どの境も照合しない）。
+   * 照合は `upstreamAllowed` の 1 か所（中身は `src/config.ts` の `upstreamApproved`）。使う所: 注文の作成の読み取りの前と後、決済の前の読み直しの前と後、
+   * settle を呼ぶ直前、発行の前の読み直しの前と後、予約の後の確かめ、鍵を呼ぶ直前の最後の守り（`upstream_approved`）、既存の注文を返す道。
+   */
+  const upstreams = handover.upstreams;
+  if (upstreams !== undefined && !isSealedHandoverUpstreams(upstreams)) throw new Error("the approved upstream allowlist must be the sealed value read from the config");
+  if (store.marked && upstreams === undefined) throw new Error("a marked journal needs the approved upstream allowlist (handover.upstreams)");
+  /**
+   * 指紋（`termsFingerprintOf`）が読む設定。一覧の欄だけは、照合と**同じ 1 つの写し**（上の `upstreams`。digest は封の値の中）に置き換える: 組み立ての後に
+   * 設定の欄（`handover.upstreams`）が差し替えられても、照合と指紋が別々の一覧を見ることは無い。一覧が無ければ欄も無い（testnet の指紋は今のまま）。
+   * ほかの欄は今までどおり呼ぶ時に読む（設定の指紋の変化を見る既存の決まりは変えない）。
+   */
+  const termsHandoverOf = (): typeof handover => {
+    const { upstreams: _configUpstreams, ...rest } = handover;
+    return upstreams === undefined ? rest : { ...rest, upstreams };
+  };
+  /**
+   * 注文 1 件の条件の写し（`open` の最初の待ちの前に 1 度だけ作り、深く凍らせる）。注文の作成は、注文の値（期限・価格・上限の検査）と
+   * 指紋（`termsFingerprint`）を、どちらもこの同じ写しだけから作る: 作成の途中（上流の読み取り・受信の offer を待つ間）に設定が変わっても、
+   * 記録した注文と指紋が食い違わない。写すのは設定の全ての欄（プロファイルの全体〈価格・手数料・上限・受信と送信の条件〉、`acceptSeconds`・
+   * `issueGraceMs`・`minCredentialLifetimeMs`、`tempo`、`budget` など）で、一覧だけは照合と同じ封の値（上の `upstreams`）。
+   * 後の段の照合（`currentProfileOf`）は今までどおり今の設定と比べる（作成の後に変わった注文は断る）。
+   */
+  const orderTermsOf = (): typeof handover => {
+    const { upstreams: _configUpstreams, ...rest } = handover;
+    const copy = structuredClone(rest);
+    return deepFrozen(upstreams === undefined ? copy : { ...copy, upstreams });
+  };
+  // 受取先を渡す呼び方（3 つ目の引数がある）は、値が `undefined` でも受取先を照らす（URL だけの照合に落とさない）。
+  const upstreamAllowed = (profileId: string, url: unknown, ...recipient: [] | [payTo: unknown]): boolean =>
+    upstreams === undefined || upstreamApproved(upstreams, recipient.length === 0 ? { profileId, url } : { profileId, url, payTo: recipient[0] });
+  /** 一覧の外の注文を断る固定の語（URL・受取先を写さない）。 */
+  const UPSTREAM_NOT_APPROVED = "upstream_not_approved";
   /**
    * 段の期限を過ぎたか（単調な時計。**遅れて戻った結果を捨てる決まりの 1 か所**: 証拠の読み手の全ての操作・応答の待ち・上流の読み直しが、結果を使う前に
    * ここで確かめる）。単調な時計の後戻り（前に読んだ値より小さい）を見たら、時計の差として固定する（以後、全ての段が過ぎた扱い = 再起動まで）。
@@ -634,7 +678,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
     return undefined;
   };
   /** 注文の時点の設定の指紋（印のある journal の配備でも同じ作り。印と署名者は、控えの行を読む所 `unpaidFieldsOf` が 1 か所で求める）。 */
-  const termsFingerprintOf = (profile: HandoverProfile): string => fingerprintOf(handoverAuthoritativeTermsOf(profile, handover));
+  const termsFingerprintOf = (profile: HandoverProfile): string => fingerprintOf(handoverAuthoritativeTermsOf(profile, termsHandoverOf()));
   /** 未払いの注文の控えの行を読む（印のある journal の配備は、印と署名者のある行だけ: 印の無い core が作った控えの注文は読めない注文）。 */
   const unpaidFieldsOf = (record: Readonly<Record<string, unknown>>): ReturnType<typeof handoverFieldsOf> => (evidence === undefined ? handoverFieldsOf(record) : markedUnpaidHandoverFieldsOf(record));
   /** 開示の文。返金の方針が `manual` の配備では、USDC の注文の `no_refund` を差し替える（`docs/refund-requirements.md` FR-R9）。 */
@@ -808,6 +852,21 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
     return quote === undefined ? { kind: "none" } : { kind: "unpaid", quote };
   }
 
+  /**
+   * 既存の注文を返す道（`open`・`retrieve`）の引き方（設計 §4 の一覧の変更）: 未払いの注文の資源が今の一覧に無ければ、期限の切れた注文と同じ `none`
+   * （作り直しは注文の作成が一覧で断る）。記録の読めない行は今までどおり（期限で消えるまで開いたまま）。昇格した注文（発行済みを含む）は照らさない。
+   */
+  function lookupExisting(principalId: string, orderDigest: string): Lookup {
+    const found = lookup(principalId, orderDigest);
+    return found.kind === "unpaid" && unpaidOutsideAllowlist(found.quote) ? { kind: "none" } : found;
+  }
+
+  /** 未払いの注文の資源（URL）と受取先（記録した上流の offer の `payTo`）が、今の一覧の外か。記録の読めない行は外にしない（今までどおり）。 */
+  function unpaidOutsideAllowlist(quote: LedgerQuote): boolean {
+    const recorded = unpaidFieldsOf(quote.record).handover;
+    return recorded !== undefined && !upstreamAllowed(recorded.profileId, recorded.url, recorded.upstreamOffer.payTo);
+  }
+
   /** 既にある注文への、支払いの無い GET の応答（設計 §4 の 2・§4.1・§7）。**offer は返さない。** */
   function stateOfExisting(found: Exclude<Lookup, { kind: "none" }>, pay: string, url: string): HandoverStateResult {
     if (found.kind === "ambiguous") {
@@ -840,22 +899,28 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
   }
 
   /** 新しい注文を作る（設計 §4 の 3〜8）。**注文の鍵の中で、その値に注文が無いことを確かめた後に呼ぶ。** */
-  async function createOrder(input: HandoverOpenInput, orderDigest: string): Promise<HandoverOpenResult> {
+  /**
+   * `terms` は `open` が最初の待ちの前に作った注文の条件の写し（`orderTermsOf`）。この関数は設定（`handover`）を直に読まない: 注文の値（期限・価格・
+   * 上限の検査・MPP の上限）と指紋は、どちらもこの写しから作る。
+   */
+  async function createOrder(input: HandoverOpenInput, orderDigest: string, terms: typeof handover): Promise<HandoverOpenResult> {
     const refuse = (refusal: HandoverOrderRefusal): HandoverOrderRefusal => refusal;
     // 受付は再起動の照合（`reconcile`）が済むまで開かない（設計 §8）。保管の数え直しが済んだ印で見る。
     if (!vault.snapshot().reconciled) return refuse({ kind: "handover_unavailable", reason: "not_reconciled" });
     // 入口の名前（URL の `{entry}`。一意）でプロファイルを引く。x402 の入口は今と同じ決まり（`entry` が `pay` と同じもの）。
-    const byEntry = handoverProfileByEntryOf(handover, input.pay);
-    const profile = byEntry?.rail === "mpp" ? byEntry : handoverProfileOf(handover, input.pay);
+    const byEntry = handoverProfileByEntryOf(terms, input.pay);
+    const profile = byEntry?.rail === "mpp" ? byEntry : handoverProfileOf(terms, input.pay);
     if (profile === undefined) return refuse({ kind: "unknown_pay" });
     // 上流が MPP の注文は、その方式の送信 rail と `handover.tempo` があるときだけ（構成の検査で確かめてある。ここでも閉じる）。
     const mppRail = profile.rail === "mpp" ? deps.outboundMpp : undefined;
-    const tempoLimits = profile.rail === "mpp" ? handover.tempo : undefined;
+    const tempoLimits = profile.rail === "mpp" ? terms.tempo : undefined;
     if (profile.rail === "mpp" && (mppRail === undefined || tempoLimits === undefined)) return refuse({ kind: "handover_unavailable", reason: "outbound_unavailable" });
     const parsed = parseUpstreamUrl(input.url, { denyHosts });
     if (!parsed.ok) return refuse({ kind: "invalid_upstream_url", reason: parsed.reason });
+    // 承認した上流の一覧（設計 §4）: 読み取りの要求の前に、送る URL の文字列そのものを照らす。外なら何も送らない（固定の語。URL を写さない）。
+    if (!upstreamAllowed(profile.profileId, parsed.url)) return refuse({ kind: "invalid_upstream_url", reason: UPSTREAM_NOT_APPROVED });
     // 期限の整合: 未払いの注文は `issueBy` まで控えに置く。控えが持てる寿命を超える設定では注文を作らない。
-    const lifetimeMs = handover.acceptSeconds * 1000 + handover.issueGraceMs;
+    const lifetimeMs = terms.acceptSeconds * 1000 + terms.issueGraceMs;
     if (!(Number.isSafeInteger(lifetimeMs) && lifetimeMs > 0 && lifetimeMs <= MAX_QUOTE_LIFETIME_MS)) {
       return refuse({ kind: "handover_unavailable", reason: "deadline_exceeds_retention" });
     }
@@ -908,6 +973,8 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
           offer.amount !== "0",
       );
       if (selected === undefined) return refuse({ kind: "upstream_failed", reason: "no_matching_offer" });
+      // 承認した上流の一覧（設計 §4）: 選んだ offer の受取先が、その行の受取先に無ければ注文を作らない（決済・署名へ進む道を作らない）。
+      if (!upstreamAllowed(profile.profileId, parsed.url, selected.payTo)) return refuse({ kind: "invalid_upstream_url", reason: UPSTREAM_NOT_APPROVED });
 
       // 上流が MPP（`docs/handover-mpp-upstream-design.md` §4.2・§4.3）: 大きさの見積もり → 手数料の見積もり → cap。
       // 見積もりの RPC は外部への読取なので、門の quote の受付（この lease）の内側でだけ行う（宛先ホストの枠は返した後）。
@@ -943,7 +1010,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
         total: priced.total,
         ...(cap === undefined ? {} : { maxFee: cap.maxFee, estimate: cap.estimate }),
       };
-      const overLimit = handoverBudgetCheck(handover.budget, budget, handoverReservationOf(profile, pricing));
+      const overLimit = handoverBudgetCheck(terms.budget, budget, handoverReservationOf(profile, pricing));
       if (overLimit !== undefined) return refuse({ kind: "over_limit", reason: overLimit });
 
       // 作成の乱数と期限（設計 §4 の 6・§4.2）。どれも絶対時刻で、ここで決めた値を控えと（昇格のとき）journal に写す。
@@ -952,8 +1019,8 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
       const binding = handoverBindingOf(profile.profileId, parsed.url, orderDigest, gen);
       const requestId = handoverRequestIdOf(orderDigest, gen);
       const issuedAtMs = now();
-      const acceptBy = issuedAtMs + handover.acceptSeconds * 1000;
-      const issueBy = acceptBy + handover.issueGraceMs;
+      const acceptBy = issuedAtMs + terms.acceptSeconds * 1000;
+      const issueBy = acceptBy + terms.issueGraceMs;
       // x402（USDC）: 受信の期限は core が決める（`acceptBy + maxTimeoutSeconds`）。subetha-exact（zUSDC）は facilitator の注文の期限。
       const expiresAtSeconds = profile.sourceRail === "x402" ? Math.floor(acceptBy / 1000) + (inbound.maxTimeoutSeconds as number) : undefined;
       await stop("order_before_offer");
@@ -1027,7 +1094,8 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
           pricing,
           acceptBy,
           issueBy,
-          termsFingerprint: termsFingerprintOf(profile),
+          // 注文の値と同じ写しから（今の設定からではない）。
+          termsFingerprint: fingerprintOf(handoverAuthoritativeTermsOf(profile, terms)),
         },
       });
       // 印のある journal の配備: 注文の行に、印（`evidence: 1`）と、この注文で署名に使う署名者を書く（設計 §2.4。昇格の時の `created` 行そのもの）。
@@ -1073,16 +1141,22 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
     if (evidenceMissing) return { kind: "handover_unavailable", reason: "inbound_unavailable" };
     const orderDigest = handoverOrderDigestOf(input.principalId, input.order);
     if (orderDigest === undefined) return { kind: "invalid_order" };
+    // 注文の条件の写し（最初の待ちの前）。新しい注文を作る時は、注文の値も指紋もこの写しだけから作る。
+    const terms = orderTermsOf();
     return withOrder(orderDigest, async () => {
       if (closed) return { kind: "handover_unavailable", reason: "closed" };
-      let found = lookup(input.principalId, orderDigest);
+      let found = lookupExisting(input.principalId, orderDigest);
       if (found.kind === "promoted") {
         const unavailable = await settleIssued(found.intent);
         if (unavailable !== undefined) return unavailable;
-        found = lookup(input.principalId, orderDigest);
+        found = lookupExisting(input.principalId, orderDigest);
       }
       if (found.kind !== "none") return stateOfExisting(found, input.pay, input.url);
-      return createOrder(input, orderDigest);
+      // 一覧の外になった古い未払いの注文（期限切れと同じ扱い）は、控えの鍵を期限まで持ち続ける。同じ注文の値の作り直しは、上流を読む前に
+      // 固定の語で断る（読み取りの後に控えの衝突で断ると、要求が 1 回出てしまう）。期限で控えから消えた後は、新しい注文を作れる。
+      const held = lookup(input.principalId, orderDigest);
+      if (held.kind === "unpaid") return { kind: "handover_unavailable", reason: "ledger_conflict" };
+      return createOrder(input, orderDigest, terms);
     });
   }
 
@@ -1092,11 +1166,11 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
     if (orderDigest === undefined) return { kind: "invalid_order" };
     return withOrder(orderDigest, async () => {
       if (closed) return { kind: "handover_unavailable", reason: "closed" };
-      let found = lookup(input.principalId, orderDigest);
+      let found = lookupExisting(input.principalId, orderDigest);
       if (found.kind === "promoted") {
         const unavailable = await settleIssued(found.intent);
         if (unavailable !== undefined) return unavailable;
-        found = lookup(input.principalId, orderDigest);
+        found = lookupExisting(input.principalId, orderDigest);
       }
       return found.kind === "none" ? { kind: "not_found" } : stateOfExisting(found, input.pay, input.url);
     });
@@ -1275,6 +1349,8 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
     if (profile.rail === "mpp" && (mppRail === undefined || tempoLimits === undefined)) return undelivered("offer_unavailable");
 
     // 2. 上流の読み直し（2 回目）: 宛先ホストの枠 → `discover` → 保存した上流の offer と完全一致、`issueBy` の内、設定の指紋。
+    // 承認した上流の一覧（設計 §4）: 読み取りの要求の前に照らす。決済の後・予約の前なので、外れれば未発行（`paid_undelivered`）。
+    if (!upstreamAllowed(profile.profileId, recorded.url)) return undelivered(UPSTREAM_NOT_APPROVED);
     const parsed = parseUpstreamUrl(recorded.url, { denyHosts });
     if (!parsed.ok) return undelivered("offer_unavailable");
     // `parsed.url` は `recorded.url` そのもの（`parseUpstreamUrl` は正準でない入力を拒み、受けた文字列をそのまま返す。`tests/unit/upstream-url.test.ts`）。
@@ -1298,6 +1374,8 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
     if (discovered === undefined) return undelivered("offer_unavailable");
     const approved = stableJson(recorded.upstreamOffer);
     if (!discovered.offers.some((candidate) => stableJson(candidate) === approved)) return undelivered("offer_changed");
+    // 読み取りの後: 署名する offer（記録した上流の offer）の受取先が、その行の受取先にあること。
+    if (!upstreamAllowed(profile.profileId, recorded.url, recorded.upstreamOffer.payTo)) return undelivered(UPSTREAM_NOT_APPROVED);
     if (!(recorded.issueBy > 0) || now() >= recorded.issueBy) return undelivered("approval_expired");
     if (currentProfileOf(recorded) === undefined) return undelivered("quote_changed");
 
@@ -1343,7 +1421,21 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
               holds: (): boolean => signDeadline !== undefined && !clockSkewed() && !stageReached(signDeadline) && now() < recorded.issueBy,
             }),
           ];
-    const boundary = store.marked ? markedSigningBoundaryOf(store, paymentId, timeGuard) : undefined;
+    // 承認した上流の一覧（設計 §4 の 4 つ目の境）: 署名の前の記録の後、鍵を呼ぶ直前（同じ同期の区間）に、署名する文の受取先（`message.to`）と
+    // 注文の URL を照らす。印のある journal の注文だけ（一覧は必ずある）。署名の口を組む前に、守りの列へ足す（タスク P-T4c の順）。
+    const upstreamGuard: SigningGuardCheck[] = store.marked
+      ? [
+          Object.freeze({
+            name: "upstream_approved",
+            holds: (statement: Parameters<SigningGuardCheck["holds"]>[0]): boolean => {
+              const message: unknown = isRecord(statement) ? statement["message"] : undefined;
+              // 文の形が違えば通らない（受取先の無い文は入らない）。受取先の形（0x の 40 桁）と照合は `upstreamApproved` が見る。
+              return upstreamAllowed(profile.profileId, recorded.url, isRecord(message) ? message["to"] : undefined);
+            },
+          }),
+        ]
+      : [];
+    const boundary = store.marked ? markedSigningBoundaryOf(store, paymentId, [...timeGuard, ...upstreamGuard]) : undefined;
     const inboundIdentity = boundary === undefined ? `${profile.sourceRail}|${source.network}|${txRef}|${eventId}` : boundary.identity();
     if (inboundIdentity === undefined) return undelivered("handover_inbound_identity_missing");
 
@@ -1369,6 +1461,8 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
 
     // 5. 署名の直前にもう一度、期限と指紋（1〜4 の待ちの後）。外れたら署名しない（予約は消費済み）。
     if (now() >= recorded.issueBy || currentProfileOf(recorded) === undefined) return unknown("handover_issue_deadline");
+    // 承認した上流の一覧（設計 §4）: 予約の後に外れれば `unknown`（署名しない。予約は消費済み）。
+    if (!upstreamAllowed(profile.profileId, recorded.url, recorded.upstreamOffer.payTo)) return unknown(UPSTREAM_NOT_APPROVED);
 
     // 6. 署名（送らない。transport に触れない）。
     let issued: { readonly name: string; readonly value: string; readonly expiresAtMs: number };
@@ -2520,6 +2614,8 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
     };
 
     // 6. 上流の読み直し（1 回目）: 宛先ホストの枠 → `discover` → 保存した上流の offer と完全一致。credential はまだ Router の外へ出ていない。
+    // 承認した上流の一覧（設計 §4）: 読み取りの要求の前に照らす。決済の前なので、外れれば `not_sent`。
+    if (!upstreamAllowed(profile.profileId, recorded.url)) return notSent(UPSTREAM_NOT_APPROVED);
     const parsed = parseUpstreamUrl(recorded.url, { denyHosts });
     if (!parsed.ok) return notSent("offer_unavailable");
     const host = gate.admitHost(parsed.host);
@@ -2544,6 +2640,8 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
     if (read === undefined) return notSent("offer_unavailable");
     const approved = stableJson(recorded.upstreamOffer);
     if (!read.offers.some((candidate) => stableJson(candidate) === approved)) return notSent("offer_changed");
+    // 読み取りの後: 署名する offer（記録した上流の offer）の受取先が、その行の受取先にあること。
+    if (!upstreamAllowed(profile.profileId, recorded.url, recorded.upstreamOffer.payTo)) return notSent(UPSTREAM_NOT_APPROVED);
     // 上流が MPP: 今の challenge の credential の長さの見積もりが上限を超えるなら、settle を始めない（`docs/handover-mpp-upstream-design.md` §4.2）。
     if (mppRail !== undefined && handover.tempo !== undefined && !mppCredentialFits(mppRail, profile.profileId, recorded.upstreamOffer, read.challenge, handover.tempo.maxCredentialBytes)) {
       return notSent("offer_unavailable");
@@ -2662,6 +2760,8 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
     // 印のある journal の注文: settle を呼ぶ直前に、決済の述語（続き）をもう一度見る（買い手の資金を、発行できない配備へ動かさない）。
     const beforeSettle = settlementStop("continuation");
     if (beforeSettle !== undefined) return stoppedBeforeSettle(beforeSettle);
+    // 承認した上流の一覧（設計 §4 の「settle の直前」）: 外れれば settle を呼ばない（`not_sent`）。
+    if (!upstreamAllowed(profile.profileId, recorded.url, recorded.upstreamOffer.payTo)) return stoppedBeforeSettle(UPSTREAM_NOT_APPROVED);
     if (evidence !== undefined) {
       // 印のある journal の注文: 応答の決まり（版 1）の口で settle し、P-T1 の表（`readSettleReply`）のとおりに読む。
       if (bound === undefined || exchange === undefined) return stoppedBeforeSettle("source_verify_unavailable");

@@ -44,7 +44,10 @@ import {
 type Json = Record<string, any>;
 type Raw = { document: Json; env: Record<string, string | undefined> };
 const CONFIG_PATH = "/virtual/mainnet-config.json";
-const UPSTREAM_REFUSAL = /mainnet shape is not yet supported: upstream allowlist/;
+/** 全ての行が通った後に残る仮の拒否（P-T7 で上流の一覧の拒否を外した後は、上限の拒否。P-T8 まで）。 */
+const PENDING_REFUSAL = /mainnet shape is not yet supported: limits/;
+/** P-T7 が外した上流の一覧の仮の拒否（もう出ない）。 */
+const REMOVED_UPSTREAM_REFUSAL = /mainnet shape is not yet supported: upstream allowlist/;
 
 function load(raw: Raw, constants: DeploymentConstants = TEST_MAINNET_SHAPE_CONSTANTS, networks: readonly KnownNetwork[] = KNOWN_NETWORKS): unknown {
   return loadMainnetRuntimeConfig({ ...raw.env, ROUTER_CONFIG_PATH: CONFIG_PATH }, (file) => (file === CONFIG_PATH ? JSON.stringify(raw.document) : ""), { constants, networks });
@@ -66,7 +69,7 @@ function expectRow(mutate: (raw: Raw) => void, pattern: RegExp, networks: readon
   mutate(raw);
   const error = caught(() => load(raw, TEST_MAINNET_SHAPE_CONSTANTS, networks));
   expect(error.message).toMatch(pattern);
-  expect(error.message).not.toMatch(UPSTREAM_REFUSAL);
+  expect(error.message).not.toMatch(PENDING_REFUSAL);
 }
 
 const profileOf = (raw: Raw): Json => raw.document["router"]["handover"]["profiles"][0];
@@ -84,25 +87,26 @@ function tableWithMainnetDomain(domain: { name: string; version: string } | unde
 }
 
 describe("全ての行を満たす設定（fixture）", () => {
-  test("試験の束でも、全ての行が通った後の仮の拒否（上流の一覧）で止まる。上流の拒否を外しても上限の拒否が残る形（別の文言）", () => {
+  test("試験の束でも、全ての行が通った後の仮の拒否（上限。上流の一覧の拒否は P-T7 が外した）で止まる", () => {
     const error = caught(() => load(validMainnetRaw()));
-    expect(error.message).toMatch(UPSTREAM_REFUSAL);
-    expect(caught(() => parseMainnetRouterConfig(validMainnetRouterRaw(), TEST_MAINNET_SHAPE_CONSTANTS)).message).toMatch(UPSTREAM_REFUSAL);
+    expect(error.message).toMatch(PENDING_REFUSAL);
+    expect(error.message).not.toMatch(REMOVED_UPSTREAM_REFUSAL);
+    expect(caught(() => parseMainnetRouterConfig(validMainnetRouterRaw(), TEST_MAINNET_SHAPE_CONSTANTS)).message).toMatch(PENDING_REFUSAL);
     // testnet の型の入口も、mainnet の検査を通した上で同じ拒否に達する（mainnet の形を testnet の型にしない）。
-    expect(caught(() => parseRouterConfig(validMainnetRouterRaw(), { constants: TEST_MAINNET_SHAPE_CONSTANTS, networks: KNOWN_NETWORKS })).message).toMatch(UPSTREAM_REFUSAL);
-    expect(caught(() => loadDeploymentRuntimeConfig({ ...validMainnetRaw().env, ROUTER_CONFIG_PATH: CONFIG_PATH }, () => JSON.stringify(validMainnetRaw().document), { constants: TEST_MAINNET_SHAPE_CONSTANTS })).message).toMatch(UPSTREAM_REFUSAL);
+    expect(caught(() => parseRouterConfig(validMainnetRouterRaw(), { constants: TEST_MAINNET_SHAPE_CONSTANTS, networks: KNOWN_NETWORKS })).message).toMatch(PENDING_REFUSAL);
+    expect(caught(() => loadDeploymentRuntimeConfig({ ...validMainnetRaw().env, ROUTER_CONFIG_PATH: CONFIG_PATH }, () => JSON.stringify(validMainnetRaw().document), { constants: TEST_MAINNET_SHAPE_CONSTANTS })).message).toMatch(PENDING_REFUSAL);
   });
 
-  test("仮の拒否は順の一覧（上流の一覧 → 上限）。各々を単独で呼べ、それぞれ別の文言で止まる", () => {
-    expect(MAINNET_SHAPE_PENDING_REFUSALS.map((pending) => pending.name)).toEqual(["upstream allowlist", "limits"]);
+  test("仮の拒否の一覧は上限だけ（上流の一覧は P-T7 が外した）。単独で呼べる", () => {
+    expect(MAINNET_SHAPE_PENDING_REFUSALS.map((pending) => pending.name)).toEqual(["limits"]);
     expect(Object.isFrozen(MAINNET_SHAPE_PENDING_REFUSALS)).toBe(true);
-    expect(caught(() => MAINNET_SHAPE_PENDING_REFUSALS[0]!.refuse()).message).toMatch(UPSTREAM_REFUSAL);
+    expect(caught(() => MAINNET_SHAPE_PENDING_REFUSALS[0]!.refuse()).message).toMatch(PENDING_REFUSAL);
   });
-  test("上限の仮の拒否（P-T8 まで）は単独でも拒む（上流の拒否と別の文言）", () => {
+  test("上限の仮の拒否（P-T8 まで）は単独でも拒む（上流の拒否の文言は出ない）", () => {
     const limits = MAINNET_SHAPE_PENDING_REFUSALS.find((pending) => pending.name === "limits")!;
     const message = caught(() => limits.refuse()).message;
     expect(message).toMatch(/mainnet shape is not yet supported: limits \(the approved limits are checked from task P-T8\)/);
-    expect(message).not.toMatch(UPSTREAM_REFUSAL);
+    expect(message).not.toMatch(REMOVED_UPSTREAM_REFUSAL);
   });
   test("試験の束は承認した値（STAGE_A_APPROVED）に試験用の origin と連絡先を足しただけ。束の名前に test を含む", () => {
     expect(TEST_MAINNET_SHAPE_CONSTANTS.id).toMatch(/test/);
@@ -227,7 +231,7 @@ describe("設計 §1.1 の表の各行（1 行だけを破る）", () => {
   test("2. 空の process の入力は無いのと同じ（何も有効にしない）", () => {
     const raw: Raw = validMainnetRaw();
     Object.assign(raw.env, { SUBETHA_OUTBOUND_MPP_KEY: "", SUBETHA_TEMPO_RPC_URL: "", SUBETHA_OUTBOUND_SOLANA_KEY: "", SUBETHA_RAILS_ACTIVATION: "" });
-    expect(caught(() => load(raw)).message).toMatch(UPSTREAM_REFUSAL);
+    expect(caught(() => load(raw)).message).toMatch(PENDING_REFUSAL);
   });
   test("2. 合成レールでは読まない（ROUTER_ADAPTER_MODE=real だけ）", () => expectRow((raw) => { raw.env["ROUTER_ADAPTER_MODE"] = "synthetic"; }, /mainnet shape requires ROUTER_ADAPTER_MODE=real/));
   test.each(["synthetic", "subethaExact"])("2. 使わない節 %s は書けない", (key) => expectRow((raw) => { raw.document[key] = {}; }, new RegExp(`mainnet shape forbids the ${key} section`)));
@@ -269,7 +273,7 @@ describe("設計 §1.1 の表の各行（1 行だけを破る）", () => {
       raw.document["x402"]["inboundEvidence"][MAINNET_NETWORK]["expectedImplementation"] = spelled;
       expect(parseMainnetInboundEvidence(raw.document["x402"]["inboundEvidence"], shape).expectedImplementation).toBe(implementation.toLowerCase());
       // 全体の読み込みも、この綴りで仮の拒否まで進む。
-      expect(caught(() => load(raw)).message).toMatch(UPSTREAM_REFUSAL);
+      expect(caught(() => load(raw)).message).toMatch(PENDING_REFUSAL);
     }
     expect(syntheticMainnetRuntimeConfig().inboundEvidence.expectedImplementation).toBe(implementation.toLowerCase());
   });
@@ -309,7 +313,7 @@ describe("設計 §1.1 の表の各行（1 行だけを破る）", () => {
   test("11. 受信の facilitator の URL は末尾の / 1 つまで受ける（承認した origin と同じ）", () => {
     const raw: Raw = validMainnetRaw();
     raw.document["x402"]["inboundFacilitators"][MAINNET_NETWORK]["url"] = `${TEST_FACILITATOR_ORIGIN}/`;
-    expect(caught(() => load(raw)).message).toMatch(UPSTREAM_REFUSAL);
+    expect(caught(() => load(raw)).message).toMatch(PENDING_REFUSAL);
   });
   test("11. 受信の facilitator は束の loopback の origin（https の外部の URL は起動時に拒む）", () =>
     expectRow((raw) => { raw.document["x402"]["inboundFacilitators"][MAINNET_NETWORK]["url"] = "https://facilitator.example"; }, /the inbound facilitator URL must be the approved loopback origin/));

@@ -180,6 +180,8 @@ reviewer は全て Codex CLI `gpt-6.3-astra`（read-only）。
 | R-e4（P-T5d）4 回目 | 2026-12-17 | **APPROVE WITH CHANGES**（必須なし、推奨 1、細部 1）。推奨（block の指定が無い時ははっきり断る）と細部（取り決めの説明）は反映（直し方まで示された小さな変更なので、もう 1 回のレビューには回していない） |
 | R-f（P-T6）1〜3 回目 | 2026-12-17 | 全て **REVISE**。必須の数は 5 → 2 → 1。1 回目: 期限を過ぎた chain の確かめの結果が発行に使われる、上流の読み直しに期限が無い、書き込みの列を待つ間に期限を過ぎた行を書ける、時刻の設定の無い mainnet の組み立てで時刻の確かめが全て外れる、応答の本文の同じ項目の重なりで成功と失敗が入れ替わる。2 回目: 起動時の確かめと停止を解く道具が期限の確かめを通らない、単調な時計を直接読む所が残る。3 回目: 起動時の確かめと停止を解く道具が、確かめ付きでない単調な時計を読む。全て反映 |
 | R-f（P-T6）4 回目 | 2026-12-17 | **APPROVE WITH CHANGES**（必須なし、推奨 2、細部 1）。推奨（読み取りの部品だけが時計の戻りを見た時に運用者へ知らせる、流れの本体の知らせに見届けも止まると書き足す）は反映（直し方まで示された小さな変更なので、もう 1 回のレビューには回していない）。細部（範囲の外の testnet の決済の部品 4 か所の単調な時計）は今回の範囲に入れない |
+| R-f（P-T7）1〜2 回目 | 2026-12-17 | 全て **REVISE**。必須の数は 3 → 1。1 回目: 設定の origin に query を書くと承認していない path まで通る、受取先だけを一覧から外しても未払いの注文が受付中に見える、照合と指紋が別々の一覧を使い得る。2 回目: 一覧のほかの値（受付の期間、価格、金額の上限）を注文を作る途中で変えると、注文の内容と指紋が食い違う。全て反映 |
+| R-f（P-T7）3 回目 | 2026-12-17 | **APPROVE**（必須なし、推奨なし）。x402 と MPP の両方で、注文の内容と指紋を同じ写しから作っていると確認 |
 | R-e3（P-T5c）5 回目 | 2026-12-17 | **APPROVE**（必須なし、推奨なし）。4 回目の直しで処理の組み立てが変わったため、確かめのために回した。確かめ直しの経路で `verifyFinalized` を飛ばしても安全、との判定 |
 
 P-T1 で触ったファイル: 新規 `docs/mainnet-public-i1-records.md`、`src/core/mainnet-records.ts`、`src/shared/facilitator-profile.ts`、`tests/unit/mainnet-facilitator-profile.test.ts`、`tests/unit/mainnet-records.test.ts`（最後の 1 つはタスクの表に無い追加。記録の決まりの型の試験）。既存の試験の期待は変えていない。
@@ -375,6 +377,28 @@ P-T5c で決めたこと:
 - **P-T13**: 停止を解く道具と運用者の解決の口に、本物の読み取りの部品を渡す（今は渡されなければ断る）。
 - **文書**: 設計書と記録の文書に、`halt_unrecorded`・`recovery_owned`・回復中の止め・停止の印・`journal_failed` を書き足す（オーナーの了承の後）。
 
+P-T7 で触ったファイル: `src/config.ts`、`src/core/handover.ts`、新規 `tests/unit/mainnet-upstreams.test.ts`。タスクの表に無い追加: `src/config-mainnet.ts`（P-T2a の仮の拒否を外す、自分の受取先の一覧）、試験の仕組み（`tests/fixtures/mainnet-shape-config.ts`、`tests/unit/mainnet-p6-rig.ts`）。`src/adapters/outbound/x402-dynamic.ts` は変えていない（転送を追わない形のまま）。書き手は Opus。書き手は作業の初めに、リポジトリの外の一時ファイルを 1 つ bash の heredoc で作った（リポジトリのファイルは全て Edit と Write）。
+
+P-T7 で変えた試験（この増分で足した試験）: mainnet の設定と組み立ての試験で、まだ断る項目の一覧が `["limits"]` だけになった（前は上流の一覧も）。署名の境の試験で、最後の守りに `upstream_approved` が加わった。一覧から外れた URL の注文を開き直すと、外への読み取りの前に `ledger_conflict` で断る（前は `upstream_not_approved`）。
+
+P-T7 で決めたこと:
+
+- **一覧**（`handover.upstreams`）: `[{profile, origin, path = "/", payTo[]}]`。知らない項目は断る。origin は scheme と host だけで、読み込んだ値が設定の値とそのまま一致すること。path は正規化しても 1 文字も変わらないこと（`%` と末尾の `/` は不可）。受取先は 0x の 40 桁の 16 進で、0 でなく、重ならず、Router 自身の受取先でないこと。並べ替えて深く凍らせ、封をする。digest は 1 回だけ計算する（`sha256(JSON {v:1, entries})`）。
+- **正規化**（1 つの関数）: https だけ。userinfo・fragment・番号を書いたポート（443 も）・IP の宛先・末尾の `.` は不可。読み込みで 1 文字も変わらないこと（大文字、`\`、Unicode の host、`..`、空白を断る）。path に `%2F`・`%5C`・`%2E`・`%25` と `//` があれば断る。query は照合に使わない（設計 §4 のとおり。承認した path では、どの query も通る）。
+- **照合**（1 つの関数）: 同じ profile、origin が完全に一致、path は区切りごとの前方一致、受取先は小文字で比べる。
+- **確かめる場所**: 注文を作る時（外への読み取りの前に URL、読み取りの後に受取先）、購入の時の読み直し（同じ 2 つと settle の直前 → `not_sent`）、発行の前の読み直し（→ `paid_undelivered`）、予約の後（→ `unknown`）、鍵を呼ぶ直前の最後の守り（`upstream_approved`、署名する承認の宛先）。一覧の外の URL には、外への要求を 1 回も送らない。転送は追わない。
+- **指紋**: 一覧があれば、その digest を x402 と MPP の両方の指紋に入れる。一覧が無い時の指紋は前とバイト単位で同じ（testnet と mainnet の値を試験で固定）。
+- **注文の条件の写し**: 注文を作り始めた時点（外の応答を待つ前）に設定を写して凍らせ、注文の内容と指紋をその写しだけから作る。購入の時は今の設定と比べ、変わっていれば `quote_changed` で断る。
+- **一覧を変えた時**: 古い未払いの注文は、一覧に残っていれば指紋の違いで断り、外れていれば（URL でも受取先でも）期限切れとして扱う（取り出しは「見つからない」、開き直しは外への読み取りの前に断る）。発行済みの credential は取り出せる。
+- **testnet では一覧を受けない**（設計 §4 は testnet でも一覧を任意で置けるとしているが、この増分では testnet の振る舞いを変えない方針のため、意図して範囲を絞った。コードにも明記）。
+
+**後のタスクで閉じる項目**（R-f / P-T7）:
+
+- **P-T8**: まだ断る項目は `limits` だけ。
+- **P-T9a**: 期限の確かめで受け付けのまま残った注文の決まった文と、手順書の再起動の手順（P-T6 から持ち越し）。`upstream_not_approved` は診断の符号の一覧に無く、`unrecognized` と出る。
+- **P-T13**: 本物の上流への接続でも、転送を追わない形と、送る URL の文字列がそのまま一致することを保つ。
+- **後で決める**: testnet で一覧を受けるか。
+
 P-T6 で触ったファイル: `src/adapters/inbound/x402.ts`、`src/core/handover.ts`、`src/config.ts`、`src/main.ts`、新規 `tests/unit/mainnet-facilitator-contract.test.ts`・`tests/unit/mainnet-timing.test.ts`。タスクの表に無い追加: `src/config-mainnet.ts`（`router.timing.buyerWaitMs` を必須に、時間の関係の確かめ）、`src/ports/inbound.ts`（応答の表を読む口）、`src/core/handover-types.ts`（時刻の設定を必須に）、`src/core/store.ts`（列の中の期限の確かめ、控えが行を覆うかの確かめ）、`src/core/mainnet-evidence.ts`（探索を先に行う指定で元の取引を読まない、元の取引の観測の期限）、新規 `src/shared/monotonic-clock.ts`（確かめ付きの単調な時計）、`src/adapters/chain/evm-evidence-reader.ts`（同じ時計と、時計の戻りの知らせ）、`tools/halt-release.ts`（期限の確かめ）、試験の仕組み（新規 `tests/unit/mainnet-p6-rig.ts`・`tests/unit/mainnet-profile-fake.ts`、`tests/fixtures/mainnet-shape-config.ts`、mainnet の既存の試験の偽の facilitator と時計）。書き手は Opus。書き手は 1 回目に読み取り専用の `git log` を 1 回走らせ、`sed -i` を 1 回試みた（auto モードが断り、実行されていない）。
 
 P-T6 で変えた試験（全てこの増分で足した試験）: 受け付けの試験 2 件で「RPC の呼び出し 0 回」を「settle の後の RPC の呼び出し 0 回」に変えた（settle の前の確かめで基準の block を読むため）。試験の仕組み 3 つ（`mainnet-accept-issue`・`mainnet-reconcile`・`mainnet-refund`）は、chain の時刻を壁の時計の 1,000 秒前から始め、時計のずれの許容幅を大きく広げた（偽の単調な時計を壁の時計と別に進めるため。本番の値は変えていない。ずれの確かめ自体は `mainnet-p6-rig` の試験で確かめる）。4 つの試験で chain の時刻を `validBefore` の先へ進めた。
@@ -416,6 +440,8 @@ P-T5d で決めたこと:
 - **P-T6**: `tools/refunds` が返金の環境を渡すようにする（渡さないと署名は `chain_unverified`）。
 - **P-T9a**: 出ていった側の読み取りは、新しい部品を足さずに `readRefundOutbound` を使う。
 - **オーナーの判断**: 承認に署名したが使われないまま期限が切れた注文を返金するか（今は、署名の前の記録だけの注文は返金の対象、発行まで進んだ注文は対象外）。
+
+P-T7 の後の全体の試験: 型は通る。6,989 件のうち 6,921 件が通り、落ちたのは `guarded-transport` の既知の 3 件だけ。reviewer の側では、一時ディレクトリと loopback の権限で一部の試験が走らなかった（1〜3 回目）。その分は、この全体の実行で確かめた。
 
 P-T6 の後の全体の試験: 型は通る。6,865 件のうち 6,796 件が通り、落ちたのは 4 件（`guarded-transport` の 3 件と、全体の実行でだけ落ちる `evm-facilitator` の 1 件。単独では 219/219）。1 回目の全体の実行は、書き手の最後の直しと時間が重なり、`handover-restart` の 9 件が落ちた（取り直しでは通り、単独でも 16/16）。reviewer の側では、一時ディレクトリの権限で journal を使う試験が走らなかった（1〜4 回目）。その分は、この全体の実行で確かめた。
 
