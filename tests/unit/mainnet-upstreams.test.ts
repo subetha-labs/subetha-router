@@ -309,11 +309,10 @@ describe("指紋（termsFingerprint）", () => {
 // ───────────────────────── 設定の読み取りの入口
 
 describe("設定の読み取りの入口", () => {
-  test("P-T2a の仮の拒否（上流の一覧）は無い。全ての行が通った設定は、残る仮の拒否（上限。P-T8）で止まる", () => {
+  test("P-T2a の仮の拒否（上流の一覧・上限）は無い。全ての行が通った設定は読める（上限の仮の拒否は P-T8 が外した）", () => {
     const raw = validMainnetRaw();
-    const message = configError(() => mainnetRuntimeConfigOfDocument(raw.document, raw.env, { constants: TEST_MAINNET_SHAPE_CONSTANTS })).message;
-    expect(message).toMatch(/mainnet shape is not yet supported: limits/);
-    expect(message).not.toMatch(/upstream allowlist/);
+    const config = mainnetRuntimeConfigOfDocument(raw.document, raw.env, { constants: TEST_MAINNET_SHAPE_CONSTANTS });
+    expect(config.router.handover.upstreams).toBeDefined();
   });
 
   test("mainnet の形: 一覧の中身を検査する（受取先にこの口の受取先は置けない、正規でない origin は拒む）", () => {

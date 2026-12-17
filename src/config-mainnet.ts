@@ -6,8 +6,8 @@
  *   通っても testnet の型にはしない（拒む）。mainnet の形を読むのは `loadMainnetRuntimeConfig` か、種別で分かれた結果を返す `loadDeploymentRuntimeConfig`。
  * - **本番の拒否**: 束に mainnet の形が無ければ（本番の束）、設定の中身も env も読む前に `mainnet is not enabled` で拒む（P-T13 まで）。
  * - 設計 §1.1 の表の各行は、それぞれ別の検査で、別の文言の `ConfigError`（`mainnet shape ...`）。値（URL・token・アドレス）はメッセージに出さない。
- * - **仮の拒否**: 上限の検査（P-T8）はまだ無いので、ほかの検査が全て通った後に `mainnet shape is not yet supported: limits ...` で拒む
- *   （上流の一覧の仮の拒否は P-T7 が外した）。P-T8 までは、どの束でも mainnet の形の設定は読み込みに成功しない（意図どおり）。
+ * - **上限**（設計 §7.3、タスク P-T8）: 承認した値から計算した上限（`approvedHandoverLimitsOf`）と 1 字も違わない設定だけを受ける。P-T2a の仮の拒否
+ *   （上流の一覧・上限）は P-T7・P-T8 が外した。試験用の束では mainnet の形の設定が読める。本番の束は最初に拒んだまま（P-T13）。
  */
 import path from "node:path";
 
@@ -15,6 +15,11 @@ import { REFUND_OPERATOR_TOKEN_MIN_BYTES } from "./http/refund-operator.js";
 import {
   ConfigError,
   KNOWN_NETWORKS,
+  approvedHandoverLimitsOf,
+  approvedHandoverLimitsOfConfig,
+  isSealedHandoverUpstreams,
+  type ApprovedHandoverLimits,
+  type BudgetLimits,
   MAX_TIMER_DURATION_MS,
   HANDOVER_WIRE_TIMEOUT_SECONDS,
   MAINNET_STAGE_TIMING,
@@ -46,6 +51,7 @@ import { DEFAULT_X402_PROXY_LIMITS } from "./mcp/x402-proxy.js";
 import { DRAIN_TIMEOUT_MS } from "./shared/drain.js";
 import { mainnetJournalPathsProblemOf, managedStorageOverlapProblemOf, managedStorageProblemOf, type JournalIdentity, type ManagedStorage } from "./core/mainnet-records.js";
 import { HANDOVER_LEDGER_DIR } from "./core/quote-ledger.js";
+import { stableJson } from "./core/intent.js";
 import { PRODUCTION_DEPLOYMENT_CONSTANTS, type DeploymentConstants, type MainnetShapeConstants } from "./deployment-constants.js";
 import { eip3009DomainOfTable, type Eip3009Domain } from "./shared/eip3009.js";
 import { evmChainIdOf, knownAssetOf, knownNetworkOf, type KnownNetwork } from "./shared/networks.js";
@@ -148,14 +154,6 @@ export const MAINNET_FORBIDDEN_PROCESS_ENV: readonly string[] = Object.freeze(["
  */
 export const RAILS_ACTIVATION_ENV_NAME = "SUBETHA_RAILS_ACTIVATION";
 
-/**
- * 仮の拒否（タスク P-T2a）の順の一覧。それぞれ別に外す: 上流の一覧（`upstream allowlist`）は P-T7 が外した（一覧の検査は `parseHandoverUpstreams`）。
- * 上限の検査ができたら P-T8 が `limits` を一覧から外す。試験が各々を直接呼べるように export する（本番の拒否を飛ばす道は export しない）。
- */
-export const MAINNET_SHAPE_PENDING_REFUSALS: readonly { readonly name: "limits"; readonly refuse: () => void }[] = Object.freeze([
-  Object.freeze({ name: "limits" as const, refuse: refuseLimitsUntilSupported }),
-]);
-
 /** 進み具合の控えのパスの env（mainnet の形では必須。既定は無い）。 */
 export const MAINNET_CHECKPOINT_PATH_ENV = "ROUTER_JOURNAL_CHECKPOINT_PATH";
 
@@ -244,34 +242,147 @@ export function mainnetConfigNotTestnetError(): ConfigError {
 }
 
 /**
- * mainnet の形の `router` の節を読む（設計 §1.1 の表の、`router` の節に関わる行）。本番の束は最初に拒む。最後に仮の拒否（上流の一覧・上限）。
- * P-T2a の間は成功しない。
+ * mainnet の形の `router` の節を読む（設計 §1.1 の表の、`router` の節に関わる行。上限の行を含む）。本番の束は最初に拒む（秘密の env を読む前。
+ * Router を直接起動した時の拒否 `startRouterDirect` も env を読む前）。P-T2a の仮の拒否（上流の一覧・上限）は P-T7・P-T8 が外した。
  */
 export function parseMainnetRouterConfig(raw: unknown, constants: DeploymentConstants, networks: readonly KnownNetwork[] = KNOWN_NETWORKS): MainnetRouterConfig {
   const shape = refuseMainnetWithoutShape(constants);
-  const router = mainnetRouterConfigOf(raw, shape, constants.id, networks);
-  refuseNotYetSupported();
-  return router;
+  return mainnetRouterConfigOf(raw, shape, constants.id, networks);
+}
+
+/** 上限の検査の拒否（設計 §7.3。固定の文。括弧の中は、違った項目の名前だけ: 値は出さない）。 */
+function limitsRefusal(term: string): ConfigError {
+  return new ConfigError(`mainnet shape: the approved limits do not hold (${term})`);
 }
 
 /**
- * 仮の拒否（タスク P-T2a）。上流の一覧の拒否は P-T7 が外した。残るのは上限（P-T8 が外す）。
+ * 束の承認の値から上限を計算する（設計 §7.3。計算は `approvedHandoverLimitsOf` の 1 か所）。束に書いた承認の値（受信の上限 103,000・区分の 1 件 203,000・
+ * 区分の通算 40,600,000）が計算した値と 1 字でも違えば、束そのものが食い違っているので拒む（`constants`）。設定の検査と合成の照合が、この関数だけを使う。
  */
-/**
- * 拒否の順（どれが秘密の env を読む前か）:
- * - **秘密の env を読む前**: 本番の束の拒否（`refuseMainnetWithoutShape`。`mainnetRuntimeConfigOfDocument` の最初、env を 1 つも読まない）と、
- *   Router を直接起動した時の拒否（`src/main.ts` の `startRouterDirect`。読む env は `ROUTER_CONFIG_PATH` だけ）。
- * - **秘密の env を読んだ後**: この仮の拒否（P-T8）。env の行の検査（返金の運用者の token・受信の facilitator の token・証拠の RPC の URL・
- *   principal の token、与えてはいけない env の有無）を先に通してから止まる。行ごとの試験が各行の文言を見るための順で、意図したもの。
- *   読んだ値は検査するだけで、結果にも文言にも写さない（principal の token は結果に入るが、この拒否で結果は返らない）。
- *   順を前に出すと、行ごとの試験が全て仮の拒否で止まるので入れ替えない。
- */
-function refuseNotYetSupported(): void {
-  for (const pending of MAINNET_SHAPE_PENDING_REFUSALS) pending.refuse();
+export function mainnetApprovedLimitsOf(shape: MainnetShapeConstants): ApprovedHandoverLimits {
+  let computed: ApprovedHandoverLimits;
+  try {
+    computed = approvedHandoverLimitsOf({ network: shape.network, asset: shape.usdc.asset, maxPurchases: shape.limits.maxPurchases, maxUpstreamAmount: shape.limits.maxUpstreamAmount, fee: shape.fee });
+  } catch {
+    throw limitsRefusal("constants");
+  }
+  if (computed.maxInboundAmount !== shape.limits.maxInboundAmount || computed.bucketMaxPerPurchase !== shape.limits.bucketMaxPerPurchase || computed.bucketMaxTotal !== shape.limits.bucketMaxTotal) {
+    throw limitsRefusal("constants");
+  }
+  return computed;
 }
 
-function refuseLimitsUntilSupported(): void {
-  throw new ConfigError("mainnet shape is not yet supported: limits (the approved limits are checked from task P-T8)");
+const MAINNET_BUDGET_KEYS: readonly string[] = Object.freeze(["maxPurchases", "buckets"]);
+const MAINNET_BUCKET_KEYS: readonly string[] = Object.freeze(["network", "asset", "maxTotal", "maxPerPurchase"]);
+/** 手数料の決まりの欄（承認した 3 つちょうど）。 */
+const MAINNET_FEE_KEYS: readonly string[] = Object.freeze(["flat", "bps", "min"]);
+
+/** 継承と混ざる名前の欄（JSON の読み取りでは自前の欄になる）。上限と手数料の決まりのどの段にも置けない。 */
+const SPECIAL_KEYS: readonly string[] = Object.freeze(["__proto__", "constructor", "prototype"]);
+
+/**
+ * 自前の欄（列挙できない欄も含む）が `keys` ちょうどか。継承と混ざる名前の欄（`SPECIAL_KEYS`）があれば、それだけで違う（上限と手数料の決まりの
+ * 全ての段の検査がこの関数を使う）。
+ */
+function hasExactly(value: Record<string, unknown>, keys: readonly string[]): boolean {
+  const own = Object.getOwnPropertyNames(value);
+  if (own.some((key) => SPECIAL_KEYS.includes(key))) return false;
+  return own.length === keys.length && keys.every((key) => Object.hasOwn(value, key));
+}
+
+/**
+ * 合成が使う構成の写し（深く凍らせる。レビュー R-f8 の 2 回目と 3 回目）: 呼ぶ側の構成を後から書き換えても、検査した値と、その後に読む値が食い違わない。
+ * - 欄は `Object.defineProperty` で写す（代入で写すと `__proto__` の欄が消えて継承に化けるため）。継承と混ざる名前の欄（`SPECIAL_KEYS`）は、
+ *   どの段にあっても写さずに拒む。
+ * - 封の済んだ上流の一覧（深く凍った値で、封は同一性で見る）はそのまま使う。同じ object を指す欄（`router.profile` と `handover.profiles[0]`）は、
+ *   写しでも同じ object を指す。
+ * - principal の token の表（Map）は、呼ぶ側の Map とは別の Map に写すだけで、**凍らない**（Map は凍らせられない。書き換えられるのは写しを
+ *   持つ側だけで、上限・価格・手数料には関わらない）。
+ * - 素の object・配列・Map 以外の値（関数・class の実体）は写せないので拒む（黙って共有しない）。
+ */
+function frozenMainnetConfigOf(config: MainnetRuntimeConfig): MainnetRuntimeConfig {
+  const refuse = (): never => {
+    throw new ConfigError("mainnet shape: the config holds a value that cannot be copied");
+  };
+  const copies = new Map<object, unknown>();
+  const copy = (value: unknown): unknown => {
+    if (typeof value === "function") return refuse();
+    if (typeof value !== "object" || value === null) return value;
+    if (isSealedHandoverUpstreams(value)) return value;
+    const seen = copies.get(value);
+    if (seen !== undefined) return seen;
+    if (value instanceof Map) {
+      const out = new Map<unknown, unknown>();
+      copies.set(value, out);
+      for (const [key, item] of value) out.set(copy(key), copy(item));
+      return out;
+    }
+    if (Array.isArray(value)) {
+      const out: unknown[] = [];
+      copies.set(value, out);
+      for (const item of value) out.push(copy(item));
+      return Object.freeze(out);
+    }
+    const prototype: unknown = Object.getPrototypeOf(value);
+    if (prototype !== Object.prototype && prototype !== null) return refuse();
+    const out: Record<string, unknown> = {};
+    copies.set(value, out);
+    for (const key of Object.getOwnPropertyNames(value)) {
+      if (SPECIAL_KEYS.includes(key)) return refuse();
+      Object.defineProperty(out, key, { value: copy((value as Record<string, unknown>)[key]), enumerable: true, writable: false, configurable: false });
+    }
+    return Object.freeze(out);
+  };
+  return copy(config) as MainnetRuntimeConfig;
+}
+
+/** 検査済みの合成の入力: 深く凍った構成の写しと、1 度だけ計算した承認の上限（`checkedMainnetCompositionOf`）。 */
+export interface CheckedMainnetComposition {
+  readonly config: MainnetRuntimeConfig;
+  readonly approvedLimits: ApprovedHandoverLimits;
+}
+
+/**
+ * 呼ぶ側の構成を、最初に（await の前に）深く凍らせて写し、写しを束と照らし（`assertMainnetConfigMatchesConstants`）、承認の上限を 1 度だけ計算する。
+ * 写しから計算した上限が承認の上限と 1 字でも違えば拒む（照らし合わせが既に確かめた。二重の守り）。Router の合成（`composeMainnet`）と、停止を解く
+ * 道具（`tools/halt-release.ts`）が使う: どちらも、この後は写しと、この上限だけを読む（タスク P-T8）。
+ */
+export function checkedMainnetCompositionOf(liveConfig: MainnetRuntimeConfig, constants: DeploymentConstants, networks: readonly KnownNetwork[]): CheckedMainnetComposition {
+  const config = frozenMainnetConfigOf(liveConfig);
+  assertMainnetConfigMatchesConstants(config, constants, networks);
+  const approvedLimits = mainnetApprovedLimitsOf(refuseMainnetWithoutShape(constants));
+  if (stableJson(approvedHandoverLimitsOfConfig(config.router.handover)) !== stableJson(approvedLimits)) {
+    throw new ConfigError("mainnet shape: the config does not match the deployment constants (limits)");
+  }
+  return Object.freeze({ config, approvedLimits });
+}
+
+/**
+ * 書かれた `handover.budget` と 1 件の上流の額が、計算した値と同じか（設計 §1.1 の表の「上限」の行）。欄の過不足（綴りの違う欄を含む）・区分の数・
+ * 件数（数の型も）・区分の 1 件と通算（文字列で 1 字も違わない）・1 件の上流の額。区分の network と資産の綴りは、参照の検査（`assertMainnetReference`）が
+ * 表の綴りと承認した組で先に確かめ、合成の照合（`assertMainnetConfigMatchesConstants`）が計算した区分と比べ直す。
+ */
+function assertMainnetLimitsRaw(rawBudget: unknown, profile: HandoverX402Profile, limits: ApprovedHandoverLimits): void {
+  if (!isRecord(rawBudget) || !hasExactly(rawBudget, MAINNET_BUDGET_KEYS)) throw limitsRefusal("handover.budget fields");
+  const buckets = rawBudget["buckets"];
+  if (!Array.isArray(buckets) || buckets.length !== 1) throw limitsRefusal("handover.budget.buckets");
+  const bucket: unknown = buckets[0];
+  if (!isRecord(bucket) || !hasExactly(bucket, MAINNET_BUCKET_KEYS)) throw limitsRefusal("handover.budget.buckets[0] fields");
+  if (rawBudget["maxPurchases"] !== limits.maxPurchases) throw limitsRefusal("handover.budget.maxPurchases");
+  if (bucket["maxPerPurchase"] !== limits.bucketMaxPerPurchase) throw limitsRefusal("handover.budget.buckets[0].maxPerPurchase");
+  if (bucket["maxTotal"] !== limits.bucketMaxTotal) throw limitsRefusal("handover.budget.buckets[0].maxTotal");
+  if (profile.maxUpstreamAmount !== limits.maxUpstreamAmount) throw limitsRefusal("handover.profiles[0].maxUpstreamAmount");
+}
+
+/** 構成の予算が計算した予算と同じ（欄の集合・件数・区分の数・区分の各欄が 1 字も違わない）。合成の照合が使う。 */
+function sameApprovedBudget(budget: BudgetLimits, approved: BudgetLimits): boolean {
+  const record = budget as unknown as Record<string, unknown>;
+  if (!isRecord(record) || !hasExactly(record, MAINNET_BUDGET_KEYS) || budget.maxPurchases !== approved.maxPurchases) return false;
+  if (!Array.isArray(budget.buckets) || budget.buckets.length !== approved.buckets.length) return false;
+  return approved.buckets.every((expected, index) => {
+    const bucket = budget.buckets[index] as unknown as Record<string, unknown>;
+    return isRecord(bucket) && hasExactly(bucket, MAINNET_BUCKET_KEYS) && MAINNET_BUCKET_KEYS.every((key) => bucket[key] === (expected as unknown as Record<string, unknown>)[key]);
+  });
 }
 
 /** 参照する network と資産の綴りの検査（設計 §1.1 の表の 4 行目）。 */
@@ -389,10 +500,13 @@ function mainnetRouterConfigOf(raw: unknown, shape: MainnetShapeConstants, const
   if (profile.destination.scheme !== shape.scheme) {
     throw new ConfigError(`mainnet shape: handover.profiles[0].destination.scheme must be "${shape.scheme}"`);
   }
-  // 5. 手数料の決まりは承認した値と同じ。
-  if (profile.fee.flat !== shape.fee.flat || profile.fee.bps !== shape.fee.bps || profile.fee.min !== shape.fee.min) {
+  // 5. 手数料の決まりは承認した値と同じ。書いた欄も 3 つちょうど（綴りの違う欄・余分な欄は、読み飛ばさずに拒む。タスク P-T8）。
+  const rawFee = isRecord(rawProfile) ? rawProfile["fee"] : undefined;
+  if (!isRecord(rawFee) || !hasExactly(rawFee, MAINNET_FEE_KEYS) || profile.fee.flat !== shape.fee.flat || profile.fee.bps !== shape.fee.bps || profile.fee.min !== shape.fee.min) {
     throw new ConfigError("mainnet shape: handover.profiles[0].fee must equal the approved fee rule");
   }
+  // 上限（設計 §7.3）: 承認した値から計算した値と 1 字も違わない（タスク P-T8。P-T2a の仮の拒否はここで置き換えた）。
+  assertMainnetLimitsRaw(handover["budget"], profile, mainnetApprovedLimitsOf(shape));
   // 7. 返金の方針は manual、連絡先は承認した値。
   if (raw["refunds"] === undefined) throw new ConfigError('mainnet shape requires router.refunds.policy "manual"');
   const refunds = parseRefunds(raw["refunds"]);
@@ -555,7 +669,7 @@ function hasEnv(env: Readonly<Record<string, string | undefined>>, name: string)
 }
 
 /**
- * mainnet の形のランタイム構成を、読んだ文書から作る。順: 本番の拒否（env を読む前）→ `router` の節 → 使わない節 → env の行 → `x402` の節 → 仮の拒否。
+ * mainnet の形のランタイム構成を、読んだ文書から作る。順: 本番の拒否（env を読む前）→ `router` の節（上限を含む）→ 使わない節 → env の行 → `x402` の節 → 束との照合 → 時間の関係。
  */
 export function mainnetRuntimeConfigOfDocument(
   document: Record<string, unknown>,
@@ -665,7 +779,6 @@ export function mainnetRuntimeConfigOfDocument(
   assertMainnetConfigMatchesConstants(config, constants, networks);
   // 時間の関係（設計 §3。合成も同じ関数で確かめる）。
   assertMainnetTiming(config);
-  refuseNotYetSupported();
   return config;
 }
 
@@ -693,7 +806,9 @@ export function assertMainnetConfigMatchesConstants(config: MainnetRuntimeConfig
   const destination = profile.destination;
   if (destination.scheme !== shape.scheme || destination.network !== shape.network || destination.asset !== usdc.asset || destination.decimals !== usdc.decimals) mismatch("destination terms");
   if (destination.tokenDomain === undefined || destination.tokenDomain.name !== usdc.domain.name || destination.tokenDomain.version !== usdc.domain.version) mismatch("destination domain");
-  if (profile.fee.flat !== shape.fee.flat || profile.fee.bps !== shape.fee.bps || profile.fee.min !== shape.fee.min) mismatch("fee rule");
+  if (!hasExactly(profile.fee as unknown as Record<string, unknown>, MAINNET_FEE_KEYS) || profile.fee.flat !== shape.fee.flat || profile.fee.bps !== shape.fee.bps || profile.fee.min !== shape.fee.min) mismatch("fee rule");
+  // 上限（設計 §7.3）: 予算は計算した値と同じ形・同じ値（件数、区分は 1 つで綴りも額も同じ、欄の過不足なし）、1 件の上流の額も同じ。
+  if (!sameApprovedBudget(router.handover.budget, mainnetApprovedLimitsOf(shape).budget) || profile.maxUpstreamAmount !== shape.limits.maxUpstreamAmount) mismatch("limits");
   const table = eip3009DomainOfTable(networks, shape.network, usdc.asset);
   if (table === undefined || table.name !== usdc.domain.name || table.version !== usdc.domain.version || table.chainId !== shape.chainId) mismatch("network table domain");
   const inbound = router.inboundDomain;

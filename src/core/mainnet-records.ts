@@ -12,6 +12,7 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 
 import { eip3009SigningDigestOf, type Eip3009Statement } from "../shared/eip3009.js";
+import { KNOWN_NETWORKS, knownAssetOf, knownNetworkOf } from "../shared/networks.js";
 import { isTerminal, type InternalStatus } from "./intent.js";
 import { REFUND_EVENTS } from "./refund-eligibility.js";
 
@@ -932,6 +933,9 @@ export interface MarkedCreatedFacts {
   readonly payTo: string;
   /** 上流の元本。 */
   readonly upstreamAmount: string;
+  /** 換算した額と手数料（`handover.pricing`。`converted + fee = amount`。承認の上限の検査に使う。タスク P-T8）。 */
+  readonly converted: string;
+  readonly fee: string;
   /** 記録した上流の offer の、署名する文と照らす値（タスク P-T4c）。 */
   readonly upstream: MarkedUpstreamFacts;
 }
@@ -1009,6 +1013,17 @@ export interface MarkedLedger {
    * 放さない: 同じ authorization を、別の注文に結び付け直さない）。
    */
   readonly authOwners: ReadonlyMap<string, string>;
+  /**
+   * 受けた予算の予約の行（`handover_budget_reserved`）の全て（journal に現れた順。凍結済み）。予算の数（件数と区分ごとの合計）は、この列からだけ
+   * 数える（`budgetUsageOf`、設計 §7.3・タスク P-T8）。行は戻らない: 後で決済が失敗・不明・取り消し・決着になった注文の予約も、列に残ったまま。
+   */
+  readonly reservations: readonly MarkedReservation[];
+}
+
+/** 受けた予算の予約の行の 1 件（2 つの足: 受信の合計、上流の元本）。 */
+export interface MarkedReservation {
+  readonly paymentId: string;
+  readonly legs: readonly { readonly network: string; readonly asset: string; readonly amount: string }[];
 }
 
 /** 空の記録（呼ぶ度に新しい値。共有の可変の集合を渡さない）。 */
@@ -1021,6 +1036,7 @@ export function emptyMarkedLedger(): MarkedLedger {
     inclusionOwners: new Map<string, string>(),
     orderDigests: new Map<string, string>(),
     authOwners: new Map<string, string>(),
+    reservations: Object.freeze([]),
   });
 }
 
@@ -1034,6 +1050,8 @@ export function snapshotMarkedLedger(ledger: MarkedLedger): MarkedLedger {
     inclusionOwners: new Map(ledger.inclusionOwners),
     orderDigests: new Map(ledger.orderDigests),
     authOwners: new Map(ledger.authOwners),
+    // 列と中の行は凍結済み（置き換えでだけ変わる）。
+    reservations: ledger.reservations,
   });
 }
 
@@ -1174,6 +1192,12 @@ const BOUND_ROW_KEYS = ["digest", "payer", ...BOUND_KEYS] as const;
 
 function onlyKeys(value: unknown, keys: readonly string[]): value is Record<string, unknown> {
   return isPlainObject(value) && exactKeys(value, keys);
+}
+
+/** network の表（`KNOWN_NETWORKS`）に、この綴りのまま載っている資産か（大文字小文字も同じ）。予算の予約の足の区分の検査。 */
+function isTableSpelling(network: string, asset: string): boolean {
+  const entry = knownNetworkOf(KNOWN_NETWORKS, network);
+  return entry !== undefined && knownAssetOf(entry, asset)?.id === asset;
 }
 
 /** 取り込みの位置（`txRef` を除く 3 つの欄）。 */
@@ -1332,14 +1356,25 @@ export function reduceMarkedRow(ledger: MarkedLedger, row: MarkedRow, context: M
       if (settlementBlockersOf(facts(order, context.status), "admission").length > 0) return refuse("settlement_blocked");
       return step(order);
     case "handover_budget_reserved": {
-      // 予算の予約（受信の合計と上流の元本の 2 つの足）。ここは足の数・形・額だけ。
-      // P-T8 で足す（今は受けている）: 区分（network・asset）の綴りが配備の区分と完全に同じこと、上限。それまで区分は任意の文字列を受ける。
+      // 予算の予約（設計 §7.3。受信の合計と上流の元本の 2 つの足）。足の数・欄・額の形、額と区分が `created` の注文の値と同じこと、2 つの足が
+      // 同じ区分（network と資産の綴りが 1 字も違わない）で、その綴りが表の綴りであること（段階 A の区分の形。タスク P-T8）。上限そのもの（件数・
+      // 区分の 1 件・通算）は、配備の上限を知る store の行の門と起動時の当て直しが、この列（`reservations`）から数えて見る。
       const reservation = patch["reservation"];
       const legs = onlyKeys(patch, ["reservation"]) && onlyKeys(reservation, ["legs"]) && Array.isArray(reservation["legs"]) ? (reservation["legs"] as unknown[]) : undefined;
       if (legs === undefined || legs.length !== 2 || !legs.every((leg) => onlyKeys(leg, ["network", "asset", "amount"]) && typeof leg["network"] === "string" && typeof leg["asset"] === "string" && decimalUintOf(leg["amount"]) !== undefined)) return refuse("fields");
-      if ((legs[0] as Record<string, unknown>)["amount"] !== order.created.amount || (legs[1] as Record<string, unknown>)["amount"] !== order.created.upstreamAmount) return refuse("value_mismatch");
+      const [inbound, upstream] = legs as { network: string; asset: string; amount: string }[];
+      if (inbound!.amount !== order.created.amount || upstream!.amount !== order.created.upstreamAmount) return refuse("value_mismatch");
+      // 区分: 受信の足は注文の受信の network と資産、上流の足は記録した上流の offer の network と資産（`created` の資産は小文字の形で持つ）。
+      if (inbound!.network !== order.created.network || inbound!.asset.toLowerCase() !== order.created.asset) return refuse("value_mismatch");
+      if (upstream!.network !== order.created.upstream.network || upstream!.asset.toLowerCase() !== order.created.upstream.asset) return refuse("value_mismatch");
+      // 2 つの足は同じ区分の同じ綴り（合算の形）で、綴りは表の綴り（予算の照合は綴りを区別する: 違う綴りの足は別の区分として数えられてしまう）。
+      if (inbound!.network !== upstream!.network || inbound!.asset !== upstream!.asset || !isTableSpelling(inbound!.network, inbound!.asset)) return refuse("value_mismatch");
       if (settlementBlockersOf(facts(order, context.status), "continuation").length > 0) return refuse("settlement_blocked");
-      return step(order);
+      const recorded: MarkedReservation = Object.freeze({
+        paymentId,
+        legs: Object.freeze([inbound!, upstream!].map((leg) => Object.freeze({ network: leg.network, asset: leg.asset, amount: leg.amount }))),
+      });
+      return step(order, { reservations: Object.freeze([...ledger.reservations, recorded]) });
     }
     case SOURCE_ACKNOWLEDGED_EVENT: {
       const { ackTxRef, kind } = patch;

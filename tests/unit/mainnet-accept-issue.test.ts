@@ -11,7 +11,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { MAINNET_STAGE_TIMING } from "../../src/config.js";
+import { MAINNET_STAGE_TIMING, approvedHandoverLimitsOfConfig } from "../../src/config.js";
 
 // 上流の未払いの読み取りだけを偽物にする（署名の口 `issueCredential` は本物のまま）。合成（`openMainnetRouter`）が作る rail にも同じものが掛かる。
 const upstream = vi.hoisted(() => ({ offers: [] as unknown[] }));
@@ -288,6 +288,8 @@ async function build(world: World, config: MainnetRuntimeConfig, journal: Mainne
   const profile = handover.profiles[0]!;
   const loadedRows = journal.records.length;
   const store = await IntentStore.load(journal);
+  // 配備の合成と同じく、予算の上限を store に置く（タスク P-T8）。
+  store.setMarkedLimits(approvedHandoverLimitsOfConfig(handover));
   if (options.liveSigner !== false) store.setLiveOutboundSigner(kit.address);
   const ledger = await QuoteLedger.open({ dir: handoverLedgerDirOf(config.journalPath), now: Date.now, retentionDays: handover.limits.ledgerRetentionDays, isPromoted: (quoteId) => store.byQuoteId(quoteId) !== undefined });
   const budget = Budget.loadHandover(handover.budget, journal);

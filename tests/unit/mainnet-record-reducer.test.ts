@@ -16,6 +16,7 @@ import path from "node:path";
 import { generatePrivateKey } from "viem/accounts";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
+import { approvedHandoverLimitsOf } from "../../src/config.js";
 import { mainnetJournalIdentityOf, resolvedMainnetManagedStorageOf, type MainnetRuntimeConfig } from "../../src/config-mainnet.js";
 import { checkpointTextOf, openJournal, openMainnetJournal, type Journal, type JournalRecord, type MainnetJournal } from "../../src/core/journal.js";
 import { fingerprintOf, stableJson, type InternalStatus } from "../../src/core/intent.js";
@@ -158,6 +159,14 @@ const PAY_TO = TEST_HANDOVER_RECIPIENT.toLowerCase();
 const URL_A = "https://upstream.example/v1/paid";
 const GEN = "0123456789abcdef0123456789abcdef";
 const SIGNER = "0x9999999999999999999999999999999999999999";
+/** 試験の束の承認の値から計算した上限（段階 A。タスク P-T8）。 */
+const TEST_STAGE_A_LIMITS = approvedHandoverLimitsOf({
+  network: TEST_MAINNET_SHAPE_CONSTANTS.mainnetShape!.network,
+  asset: TEST_MAINNET_SHAPE_CONSTANTS.mainnetShape!.usdc.asset,
+  maxPurchases: TEST_MAINNET_SHAPE_CONSTANTS.mainnetShape!.limits.maxPurchases,
+  maxUpstreamAmount: TEST_MAINNET_SHAPE_CONSTANTS.mainnetShape!.limits.maxUpstreamAmount,
+  fee: TEST_MAINNET_SHAPE_CONSTANTS.mainnetShape!.fee,
+});
 const IMPLEMENTATION = `0x${"ab".repeat(20)}`;
 const UPSTREAM = { scheme: "exact", network: NET, asset: MAINNET_USDC, amount: "100000", payTo: "0x2222222222222222222222222222222222222222", maxTimeoutSeconds: 60, extra: { name: "USD Coin", version: "2" } };
 
@@ -1124,6 +1133,8 @@ async function openMarked(config: MainnetRuntimeConfig, checked = true): Promise
 /** 生きた追記をする store（今の設定の署名者を置く。P-T4c: 置かない store は、署名者に結び付いた行を書かない）。 */
 async function loadLive(journal: Journal): Promise<IntentStore> {
   const store = await IntentStore.load(journal);
+  // 配備の合成と同じく、予算の上限（段階 A）を置く（タスク P-T8: 置かない store は予算の予約の行を書かない）。
+  store.setMarkedLimits(TEST_STAGE_A_LIMITS);
   store.setLiveOutboundSigner(SIGNER);
   return store;
 }

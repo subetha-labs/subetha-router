@@ -23,7 +23,7 @@ vi.mock("../../src/adapters/outbound/x402-issue.js", async (importOriginal) => {
 
 import { EvmEvidenceReader } from "../../src/adapters/chain/evm-evidence-reader.js";
 import { createHandoverX402Rail } from "../../src/adapters/outbound/x402-issue.js";
-import { MAINNET_STAGE_TIMING, type RouterConfig } from "../../src/config.js";
+import { MAINNET_STAGE_TIMING, approvedHandoverLimitsOfConfig, type RouterConfig } from "../../src/config.js";
 import { handoverLedgerDirOf, mainnetJournalIdentityOf, resolvedMainnetManagedStorageOf, type MainnetRuntimeConfig } from "../../src/config-mainnet.js";
 import { Budget } from "../../src/core/budget.js";
 import { DynamicGate } from "../../src/core/dynamic-gate.js";
@@ -238,6 +238,8 @@ async function build(world: World, config: MainnetRuntimeConfig, journal: Mainne
   const handover = config.router.handover;
   const profile = handover.profiles[0]!;
   const store = await IntentStore.load(journal);
+  // 配備の合成と同じく、予算の上限を store に置く（タスク P-T8）。
+  store.setMarkedLimits(approvedHandoverLimitsOfConfig(handover));
   store.setLiveOutboundSigner(world.kit.address);
   const ledger = await QuoteLedger.open({ dir: handoverLedgerDirOf(config.journalPath), now: Date.now, retentionDays: handover.limits.ledgerRetentionDays, isPromoted: (quoteId) => store.byQuoteId(quoteId) !== undefined });
   const budget = Budget.loadHandover(handover.budget, journal);

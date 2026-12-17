@@ -12,7 +12,7 @@
 import { randomBytes } from "node:crypto";
 import { EvmEvidenceReader } from "../../src/adapters/chain/evm-evidence-reader.js";
 import { createHandoverX402Rail } from "../../src/adapters/outbound/x402-issue.js";
-import { MAINNET_STAGE_TIMING, type MainnetStageTiming } from "../../src/config.js";
+import { MAINNET_STAGE_TIMING, approvedHandoverLimitsOfConfig, type ApprovedHandoverLimits, type MainnetStageTiming } from "../../src/config.js";
 import { handoverLedgerDirOf, mainnetJournalIdentityOf, resolvedMainnetManagedStorageOf, type MainnetRuntimeConfig } from "../../src/config-mainnet.js";
 import { Budget } from "../../src/core/budget.js";
 import { DynamicGate } from "../../src/core/dynamic-gate.js";
@@ -192,6 +192,8 @@ export interface RigOptions {
   readonly anchorInstead?: () => AnchorResult | undefined | Promise<AnchorResult | undefined>;
   /** 組み立てる設定の差し替え（上流の一覧を替えた再起動の試験。タスク P-T7）。journal・控え・保管の場所は変えないこと。 */
   readonly configOf?: (config: MainnetRuntimeConfig) => MainnetRuntimeConfig;
+  /** store に置く承認の上限（既定は構成から承認の式で計算した値。予算の昇格と store の行の門の食い違いの試験だけが替える。タスク P-T8）。 */
+  readonly storeLimits?: ApprovedHandoverLimits;
 }
 
 export interface Rig {
@@ -235,10 +237,12 @@ async function build(world: World, baseConfig: MainnetRuntimeConfig, journal: Ma
   const handover = config.router.handover;
   const profile = handover.profiles[0]!;
   const store = await IntentStore.load(journal);
+  store.setMarkedLimits(options.storeLimits ?? approvedHandoverLimitsOfConfig(handover));
   store.setLiveOutboundSigner(world.kit.address);
   const now = (): number => world.clocks.wall;
   const ledger = await QuoteLedger.open({ dir: handoverLedgerDirOf(config.journalPath), now, retentionDays: handover.limits.ledgerRetentionDays, isPromoted: (quoteId) => store.byQuoteId(quoteId) !== undefined });
-  const budget = Budget.loadHandover(handover.budget, journal);
+  // 配備の合成と同じく、記録の reducer が受けた予約の行の写しから数える（タスク P-T8）。
+  const budget = Budget.loadHandoverFrom(handover.budget, store.markedLedger!.reservations);
   const vault = createHandoverVault({ dir: handover.vaultDir, maxStoredCredentials: handover.maxStoredCredentials, maxStoredBytes: handover.maxStoredBytes, now });
   const gate = new DynamicGate({ limits: handover.limits, now });
   const facilitator = new ProfileFacilitator(world);

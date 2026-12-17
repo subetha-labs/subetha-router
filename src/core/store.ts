@@ -11,7 +11,8 @@ import type { MessageReservation, SentAuthorization, SigningLastGuard, SigningSt
 import type { DestinationOffer } from "../ports/outbound.js";
 import { HANDOVER_TEMPO_MAX_CHALLENGE_ID_BYTES, type HandoverTempoAuthorizationRecord } from "../ports/handover-outbound.js";
 import { createHash, randomUUID } from "node:crypto";
-import { HANDOVER_BUDGET_RESERVED_EVENT } from "./budget.js";
+import { approvedHandoverLimitsOf, approvedOrderAmountsRefusalOf, type ApprovedHandoverLimits } from "../config.js";
+import { HANDOVER_BUDGET_RESERVED_EVENT, MarkedBudgetRefusedError, bucketKey, budgetUsageOf, reservationCheckOf, reservationHistoryRefusalOf } from "./budget.js";
 import {
   fingerprintOf,
   isInterrupted,
@@ -705,6 +706,26 @@ function handoverBudgetLegsOf(patch: Patch): NonNullable<IntentHandover["budgetR
     out.push({ network: leg["network"], asset: leg["asset"], amount: leg["amount"] });
   }
   return { legs: out };
+}
+
+/**
+ * 印のある store に置く上限: 渡された値を、承認の式（`approvedHandoverLimitsOf`）で計算し直した値（凍結）。区分は 1 つ。計算し直した値と 1 字でも
+ * 違う（欄の過不足を含む）・計算できない値は `undefined`（呼ぶ側が後から書き換えても、置いた値は変わらない）。
+ */
+function recomputedApprovedLimitsOf(limits: ApprovedHandoverLimits): ApprovedHandoverLimits | undefined {
+  if (!isPlainRecord(limits as unknown) || !isPlainRecord(limits.budget as unknown) || !Array.isArray(limits.budget.buckets) || limits.budget.buckets.length !== 1) return undefined;
+  const bucket = limits.budget.buckets[0] as unknown;
+  if (!isPlainRecord(bucket) || typeof bucket["network"] !== "string" || typeof bucket["asset"] !== "string") return undefined;
+  let recomputed: ApprovedHandoverLimits;
+  try {
+    recomputed = approvedHandoverLimitsOf({ network: bucket["network"], asset: bucket["asset"], maxPurchases: limits.budget.maxPurchases, maxUpstreamAmount: limits.maxUpstreamAmount, fee: limits.fee });
+  } catch {
+    return undefined;
+  }
+  // `stableJson` は値が `undefined` の欄を落とすので、欄の集合も別に比べる（2 段まで: 上限・手数料・予算・区分）。
+  const sameKeys = (a: unknown, b: unknown): boolean => isPlainRecord(a) && isPlainRecord(b) && stableJson(Object.keys(a).sort()) === stableJson(Object.keys(b).sort());
+  if (!sameKeys(limits, recomputed) || !sameKeys(limits.fee, recomputed.fee) || !sameKeys(limits.budget, recomputed.budget) || !sameKeys(bucket, recomputed.budget.buckets[0])) return undefined;
+  return stableJson(limits) === stableJson(recomputed) && limits.maxPurchases === recomputed.maxPurchases ? recomputed : undefined;
 }
 
 /**
@@ -1427,12 +1448,16 @@ interface StoreRowState {
  * 印のある journal を、行の中身の検査つきで開く（本番の道。`openMainnetJournal` に、記録の全体の遷移の再生を `beforeRecovery` として渡す）。
  * 控えを進める回復の書き込みの前に、全ての行を store の 1 行の遷移に通し、受けられない行があれば 1 バイトも書かずに拒む。
  * `IntentStore.load` は、この関数で開いた印のある journal だけを受ける。
+ * `approvedLimits` を渡せば（配備の合成）、同じ時点で、読み込んだ行の全てに承認の上限を当て直す（`setMarkedLimits` と同じ判定。タスク P-T8）:
+ * 収まらなければ、回復の行を 1 行も書かずに `MarkedBudgetRefusedError` で起動しない。
  */
-export async function openCheckedMainnetJournal(options: Omit<OpenMainnetJournalOptions, "beforeRecovery">): Promise<MainnetJournal> {
+export async function openCheckedMainnetJournal(options: Omit<OpenMainnetJournalOptions, "beforeRecovery"> & { readonly approvedLimits?: ApprovedHandoverLimits }): Promise<MainnetJournal> {
+  const { approvedLimits, ...journalOptions } = options;
   const journal = await openMainnetJournal({
-    ...options,
+    ...journalOptions,
     beforeRecovery: (records) => {
-      IntentStore.replayMarked(records);
+      const replayed = IntentStore.replayMarked(records);
+      if (approvedLimits !== undefined) replayed.setMarkedLimits(approvedLimits);
       // 前提の崩れを見た跡があるのに、停止の行が効いていない（止める行も停止の印も残せなかった配備）: 印と同じに、起動しない。解くのは運用者だけ。
       if (markedUnrecordedHaltOf(records)) {
         throw new MainnetJournalRefusedError("halt_unrecorded", "the journal records an order stopped by a broken evidence assumption, but no deployment halt is in effect. The Router does not start until an operator verifies the deployment and records the halt and its release");
@@ -1466,8 +1491,15 @@ function markedCreatedFactsOf(paymentId: string, patch: Patch): MarkedCreatedFac
     offer: Object.freeze({ network: offer.network, asset: offer.asset.toLowerCase(), amount: offer.amount }),
     payTo: payTo.toLowerCase(),
     upstreamAmount: handover.pricing.upstreamAmount,
+    converted: handover.pricing.converted,
+    fee: handover.pricing.fee,
     upstream: markedUpstreamFactsOf(handover.upstreamOffer),
   });
+}
+
+/** 記録した注文の額（`created` の事実）が承認の上限に収まらない理由。収まれば `undefined`（式は `approvedOrderAmountsRefusalOf` の 1 つ）。 */
+function markedOrderAmountsRefusalOf(limits: ApprovedHandoverLimits, created: MarkedCreatedFacts): string | undefined {
+  return approvedOrderAmountsRefusalOf(limits, { upstreamAmount: created.upstreamAmount, converted: created.converted, fee: created.fee, total: created.amount });
 }
 
 /**
@@ -1555,6 +1587,11 @@ export class IntentStore {
   #queue: Promise<void> = Promise.resolve();
   /** 今の設定の署名者（印のある journal の生きた追記の決まりに使う。行からは作らない: 再生では使わない）。 */
   #liveOutboundSigner: string | undefined;
+  /**
+   * 配備の承認の上限（印のある journal だけ。承認の式 `approvedHandoverLimitsOf` で計算した値。`setMarkedLimits` で 1 度だけ置く。タスク P-T8）。
+   * 置いていない印のある store は、注文の行（`created`）も予算の予約の行も 1 行も書かない。数は行からだけ（記録の `reservations`）。
+   */
+  #markedLimits: ApprovedHandoverLimits | undefined;
   /** 見た停止の柵（`raiseHaltBarrier`。このプロセスの間だけ。行からは作らない: 再生では使わない。下ろす口は無い）。 */
   #haltBarrier = false;
   /**
@@ -1876,6 +1913,47 @@ export class IntentStore {
     if (record.event === "created") return outboundSignerOfCreated(record.patch);
     if (record.event === "source_pending") return this.#marked?.orders.get(record.paymentId)?.outboundSigner;
     return undefined;
+  }
+
+  /**
+   * 配備の承認の上限を置く（印のある journal の配備の合成が、起動の時に、注文を受ける前に 1 度だけ呼ぶ。設計 §7.3、タスク P-T8）。
+   * 置く前に、読み込んだ行の全てに、動いている間の行の門と同じ判定を当て直す: 1 件でも収まらなければ `MarkedBudgetRefusedError` で投げて置かない
+   * （起動しない。上限を超えた journal で、数えないまま続けることはしない）。
+   * 承認の式で計算し直した値と違う上限・2 度目（同じ値でも）・testnet の journal の store は投げる。
+   */
+  setMarkedLimits(limits: ApprovedHandoverLimits): void {
+    if (this.#marked === undefined) throw new Error("the approved limits are set only on a marked journal store");
+    if (this.#markedLimits !== undefined) throw new Error("the marked limits are already set");
+    const approved = recomputedApprovedLimitsOf(limits);
+    if (approved === undefined) throw new Error("the marked limits are malformed (they must equal the limits computed by approvedHandoverLimitsOf, with one budget bucket)");
+    // 1 件の注文の額（承認の式。動いている間の `created` の行の門と同じ判定）: 読み込んだ注文の全てに当て直す（注文の現れた順）。
+    let index = 0;
+    for (const order of this.#marked.orders.values()) {
+      index += 1;
+      const amounts = markedOrderAmountsRefusalOf(approved, order.created);
+      if (amounts !== undefined) {
+        throw new MarkedBudgetRefusedError(amounts, `the journal's orders do not fit the approved limits (order ${String(index)} of the journal: ${amounts})`);
+      }
+    }
+    const refusal = reservationHistoryRefusalOf(approved.budget, this.#marked.reservations);
+    if (refusal !== undefined) {
+      throw new MarkedBudgetRefusedError(refusal.reason, `the journal's budget reservations do not fit the approved limits (row ${String(refusal.index + 1)} of the reservations: ${refusal.reason})`);
+    }
+    this.#markedLimits = approved;
+  }
+
+  /** 印のある journal の予算の使い方（行から数えた件数と、区分ごとの合計。区分は現れた順）。testnet の store は 0 件。 */
+  get markedBudgetUsage(): { readonly purchases: number; readonly spent: readonly { readonly network: string; readonly asset: string; readonly amount: string }[] } {
+    const reservations = this.#marked?.reservations ?? [];
+    const usage = budgetUsageOf(reservations);
+    const spent: { network: string; asset: string; amount: string }[] = [];
+    for (const reservation of reservations) {
+      for (const leg of reservation.legs) {
+        if (spent.some((entry) => entry.network === leg.network && entry.asset === leg.asset)) continue;
+        spent.push({ network: leg.network, asset: leg.asset, amount: (usage.spent.get(bucketKey(leg.network, leg.asset)) ?? 0n).toString() });
+      }
+    }
+    return { purchases: usage.purchases, spent };
   }
 
   /** 印のある journal の store か（testnet の journal の store は `false`）。 */
@@ -3007,6 +3085,28 @@ export class IntentStore {
       const journal = this.#journal;
       if (!isMainnetJournal(journal)) throw new Error("marked store over an unmarked journal");
       const prepared = journal.prepareRow({ paymentId, event, patch });
+      // 生きた追記だけの決まり（予算の上限。設計 §7.3、タスク P-T8）: 予算の予約の行は、置いた上限と、行から数えた今の数（記録の `reservations`。
+      // 再起動の後も、読み込んだ行から同じ関数で数え直した値）で、書く前に判定する。追記の列の中なので、判定と書き込みの間に別の行は入らない
+      // （同時の 2 つの注文が、最後の 1 枠を両方は取れない）。上限を置いていない store は書かない。足の形が読めない行は判定に掛けず、記録の reducer が
+      // 形で拒む。ほかの拒否より先に見る（予算で断る行を、停止や回復の柵の理由で隠さない）。
+      if (event === "created" || event === HANDOVER_BUDGET_RESERVED_EVENT) {
+        const limits = this.#markedLimits;
+        if (limits === undefined) throw new MarkedBudgetRefusedError("budget_limits_unset");
+        // 注文の行: 1 件の額を承認の式で確かめる（再起動の時に `setMarkedLimits` が当て直す判定と同じ）。事実が読めない行は判定に掛けず、記録の
+        // reducer が形で拒む。
+        if (event === "created") {
+          const created = markedCreatedFactsOf(paymentId, prepared.record.patch);
+          const amounts = created === undefined ? undefined : markedOrderAmountsRefusalOf(limits, created);
+          if (amounts !== undefined) throw new MarkedBudgetRefusedError(amounts);
+        }
+        if (event === HANDOVER_BUDGET_RESERVED_EVENT) {
+          const reservation = handoverBudgetLegsOf(prepared.record.patch);
+          if (reservation !== undefined) {
+            const checked = reservationCheckOf(limits.budget, budgetUsageOf(this.#marked.reservations), reservation.legs);
+            if (!checked.ok) throw new MarkedBudgetRefusedError(checked.reason);
+          }
+        }
+      }
       // 生きた追記だけの決まり（再生には掛けない）: 今の設定の署名者と違う署名者の注文は、作らない・決済を始めない。
       const rowSigner = this.#signerOfLiveRow(prepared.record);
       if (rowSigner !== undefined && rowSigner !== this.#liveOutboundSigner) throw new OutboundSignerChangedError();

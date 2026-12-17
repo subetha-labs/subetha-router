@@ -30,7 +30,8 @@ export interface DynamicReservation {
   readonly legs: readonly BucketAmount[];
 }
 
-function bucketKey(network: string, asset: string): string {
+/** 区分の鍵（network と資産の綴りそのもの。大文字小文字を区別する）。 */
+export function bucketKey(network: string, asset: string): string {
   return `${network}\u0000${asset}`;
 }
 
@@ -66,6 +67,108 @@ export class PromotionNotWrittenError extends Error {
 
 /** この口（credential handover）の予算の予約の行（`docs/credential-handover-design.md` §2・§5.1 の 9）。patch は `{reservation: {legs}}`。 */
 export const HANDOVER_BUDGET_RESERVED_EVENT = "handover_budget_reserved";
+
+/** 予算の使い方（行から数えた件数と、区分ごとの合計。区分の鍵は `bucketKey` = network と資産の綴りそのもの）。 */
+export interface BudgetUsage {
+  readonly purchases: number;
+  readonly spent: ReadonlyMap<string, bigint>;
+}
+
+/** 記録した 1 件の予約（行 `handover_budget_reserved` の足。印のある journal の記録の reducer が、受けた行から作る）。 */
+export interface RecordedReservation {
+  readonly paymentId: string;
+  readonly legs: readonly BucketAmount[];
+}
+
+export type ReservationCheck =
+  | { readonly ok: true; readonly requested: ReadonlyMap<string, { readonly network: string; readonly asset: string; readonly amount: bigint }> }
+  | { readonly ok: false; readonly reason: string };
+
+/**
+ * **予約の可否を決める 1 つの関数**（設計 §7.3）。予算の昇格（`Budget.promote`）と、印のある journal の store の行の門（`IntentStore`）が同じものを使う。
+ * - 件数: 今までの予約の件数 + 1 が上限以下（全ての予約を 1 本で数える）
+ * - 全ての足を数える: 同じ区分（network と資産の綴りが 1 字も違わない）に落ちる足は合算して 1 件の上限と通算の上限に当てる（段階 A は受信 + 上流の元本）
+ * - 区分の照合は綴りを区別する（大文字小文字の違う資産は別の区分 = 上限に無い区分なので断る）
+ * 状態を変えない。
+ */
+export function reservationCheckOf(limits: BudgetLimits, usage: BudgetUsage, legs: readonly BucketAmount[]): ReservationCheck {
+  if (usage.purchases + 1 > limits.maxPurchases) {
+    return { ok: false, reason: "purchase_count_limit" };
+  }
+  const requested = new Map<string, { network: string; asset: string; amount: bigint }>();
+  for (const side of legs) {
+    const amount = parseAmount(side.amount);
+    if (amount === undefined) {
+      return { ok: false, reason: "invalid_amount" };
+    }
+    const key = bucketKey(side.network, side.asset);
+    const current = requested.get(key);
+    requested.set(key, { network: side.network, asset: side.asset, amount: (current?.amount ?? 0n) + amount });
+  }
+  if (requested.size === 0) {
+    return { ok: false, reason: "invalid_amount" };
+  }
+  for (const [key, entry] of requested) {
+    const bucket = limits.buckets.find((candidate) => candidate.network === entry.network && candidate.asset === entry.asset);
+    if (bucket === undefined) {
+      return { ok: false, reason: "bucket_not_allowed" };
+    }
+    const perPurchase = parseAmount(bucket.maxPerPurchase);
+    const maxTotal = parseAmount(bucket.maxTotal);
+    if (perPurchase === undefined || maxTotal === undefined) {
+      return { ok: false, reason: "invalid_budget_limit" };
+    }
+    if (entry.amount > perPurchase) {
+      return { ok: false, reason: "per_purchase_limit" };
+    }
+    if ((usage.spent.get(key) ?? 0n) + entry.amount > maxTotal) {
+      return { ok: false, reason: "bucket_limit" };
+    }
+  }
+  return { ok: true, requested };
+}
+
+/**
+ * 記録した予約の列から使い方を数える**唯一の関数**（行だけから: 動いている store と、再生・再起動の後の store が同じ列で同じ答え）。
+ * 行 1 つで 1 件。全ての足を、その綴りの区分に足す（額の読めない足は 0 にせず、列を作る側 = 記録の reducer が形の違う行を受けない）。
+ * 予約は戻らない: 後で決済が失敗・不明・取り消しになった注文の予約も数えたまま（設計 §7.3「予約は消費したら戻らない」）。
+ */
+export function budgetUsageOf(reservations: readonly RecordedReservation[]): BudgetUsage {
+  const spent = new Map<string, bigint>();
+  for (const reservation of reservations) {
+    for (const leg of reservation.legs) {
+      const key = bucketKey(leg.network, leg.asset);
+      spent.set(key, (spent.get(key) ?? 0n) + BigInt(leg.amount));
+    }
+  }
+  return { purchases: reservations.length, spent };
+}
+
+/**
+ * 記録した予約の列の全体が上限に収まるか: 行ごとに、その前の行までの使い方で `reservationCheckOf` を当て直す（動いている間の行の門と同じ判定を、
+ * 再生した列に順に当てる）。最初に断る行の位置と理由。全て通れば `undefined`。
+ */
+export function reservationHistoryRefusalOf(limits: BudgetLimits, reservations: readonly RecordedReservation[]): { readonly index: number; readonly reason: string } | undefined {
+  for (let index = 0; index < reservations.length; index += 1) {
+    const checked = reservationCheckOf(limits, budgetUsageOf(reservations.slice(0, index)), reservations[index]!.legs);
+    if (!checked.ok) return { index, reason: checked.reason };
+  }
+  return undefined;
+}
+
+/**
+ * 印のある journal の store が予算の予約の行を断った（行の門。1 バイトも書いていない）。理由は `reservationCheckOf` の理由か、
+ * `budget_limits_unset`（上限を置いていない store）。起動時の当て直し（`IntentStore.setMarkedLimits`）が断った時も同じ型（起動しない）。注文の行（`created`）の額が承認の上限に
+ * 収まらない時も同じ型で、理由は `approvedOrderAmountsRefusalOf` の理由。
+ */
+export class MarkedBudgetRefusedError extends Error {
+  readonly reason: string;
+  constructor(reason: string, message = `the marked journal refused a budget reservation (${reason})`) {
+    super(message);
+    this.name = "MarkedBudgetRefusedError";
+    this.reason = reason;
+  }
+}
 
 export class Budget {
   readonly #limits: BudgetLimits;
@@ -127,6 +230,21 @@ export class Budget {
         budget.#add(network, asset, parsed);
       }
     }
+    return budget;
+  }
+
+  /**
+   * 印のある journal の予算: 記録の reducer が受けた予約の行の写し（`IntentStore` の `markedLedger.reservations`。store の行の門と同じ列）から数える
+   * （生の行を読み直さない。数え方は `budgetUsageOf` の 1 つ）。配備の合成（印のある journal）が使う。上限は合成の時の承認の上限の `budget`。
+   */
+  static loadHandoverFrom(limits: BudgetLimits, reservations: readonly RecordedReservation[]): Budget {
+    const budget = new Budget(limits, async () => {
+      throw new Error("the handover budget does not append reservation rows; use promote()");
+    });
+    budget.#dynamic = true;
+    const usage = budgetUsageOf(reservations);
+    budget.#purchases = usage.purchases;
+    for (const [key, amount] of usage.spent) budget.#spent.set(key, amount);
     return budget;
   }
 
@@ -225,44 +343,9 @@ export class Budget {
     return this.#blocked;
   }
 
-  /** 残枠の検査だけ（状態を変えない）。同じバケットに落ちる区分は合算する。 */
-  #check(
-    legs: readonly BucketAmount[],
-  ): { readonly ok: true; readonly requested: Map<string, { network: string; asset: string; amount: bigint }> } | { readonly ok: false; readonly reason: string } {
-    if (this.#purchases + 1 > this.#limits.maxPurchases) {
-      return { ok: false, reason: "purchase_count_limit" };
-    }
-    const requested = new Map<string, { network: string; asset: string; amount: bigint }>();
-    for (const side of legs) {
-      const amount = parseAmount(side.amount);
-      if (amount === undefined) {
-        return { ok: false, reason: "invalid_amount" };
-      }
-      const key = bucketKey(side.network, side.asset);
-      const current = requested.get(key);
-      requested.set(key, { network: side.network, asset: side.asset, amount: (current?.amount ?? 0n) + amount });
-    }
-    if (requested.size === 0) {
-      return { ok: false, reason: "invalid_amount" };
-    }
-    for (const [key, entry] of requested) {
-      const bucket = this.#bucketFor(entry.network, entry.asset);
-      if (bucket === undefined) {
-        return { ok: false, reason: "bucket_not_allowed" };
-      }
-      const perPurchase = parseAmount(bucket.maxPerPurchase);
-      const maxTotal = parseAmount(bucket.maxTotal);
-      if (perPurchase === undefined || maxTotal === undefined) {
-        return { ok: false, reason: "invalid_budget_limit" };
-      }
-      if (entry.amount > perPurchase) {
-        return { ok: false, reason: "per_purchase_limit" };
-      }
-      if ((this.#spent.get(key) ?? 0n) + entry.amount > maxTotal) {
-        return { ok: false, reason: "bucket_limit" };
-      }
-    }
-    return { ok: true, requested };
+  /** 残枠の検査だけ（状態を変えない）。同じバケットに落ちる区分は合算する。判定は store の行の門と同じ 1 つの関数（`reservationCheckOf`）。 */
+  #check(legs: readonly BucketAmount[]): ReservationCheck {
+    return reservationCheckOf(this.#limits, { purchases: this.#purchases, spent: this.#spent }, legs);
   }
 
   static load(limits: BudgetLimits, journal: Journal, append: AppendReservation): Budget {

@@ -10,7 +10,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { MAINNET_STAGE_TIMING } from "../../src/config.js";
+import { MAINNET_STAGE_TIMING, approvedHandoverLimitsOfConfig } from "../../src/config.js";
 
 const upstream = vi.hoisted(() => ({ offers: [] as unknown[] }));
 vi.mock("../../src/adapters/outbound/x402-issue.js", async (importOriginal) => {
@@ -50,7 +50,8 @@ import { HANDOVER_RECONCILE_PATH, startRefundOperator, type RefundOperatorOption
 import { main as refundsMain, type RefundsIo } from "../../tools/refunds.js";
 import { presentedFor } from "./handover-core-helpers.js";
 import { profileExchangeOf } from "./mainnet-profile-fake.js";
-import { HAPPY, UPSTREAM, URL_A, createSigningKit, createWorkspace, fromOf, hex, nonceOf, type SigningKit } from "./mainnet-signing-helpers.js";
+import { HAPPY, SIGNER, UPSTREAM, URL_A, createSigningKit, createWorkspace, fromOf, hex, markedCreated, nonceOf, r, type SigningKit } from "./mainnet-signing-helpers.js";
+import { MarkedBudgetRefusedError } from "../../src/core/budget.js";
 
 const SHAPE = TEST_MAINNET_SHAPE_CONSTANTS.mainnetShape!;
 const NO_NETWORK = { allowLoopback: false, boundsDns: true, report: () => {}, fetch: async () => Promise.reject(new Error("no network")) } as unknown as GuardedTransport;
@@ -217,6 +218,8 @@ async function build(world: World, config: MainnetRuntimeConfig, journal: Mainne
   const handover = config.router.handover;
   const profile = handover.profiles[0]!;
   const store = await IntentStore.load(journal);
+  // 配備の合成と同じく、予算の上限を store に置く（タスク P-T8）。
+  store.setMarkedLimits(approvedHandoverLimitsOfConfig(handover));
   store.setLiveOutboundSigner(world.kit.address);
   const ledger = await QuoteLedger.open({ dir: handoverLedgerDirOf(config.journalPath), now: Date.now, retentionDays: handover.limits.ledgerRetentionDays, isPromoted: (quoteId) => store.byQuoteId(quoteId) !== undefined });
   const budget = Budget.loadHandover(handover.budget, journal);
@@ -1614,6 +1617,37 @@ describe("停止の解除の道具（lock → 印 → 道具だけの開き方 �
     expect(await releaseHalt(config, TEST_MAINNET_SHAPE_CONSTANTS, { reason: "again" }, evidenceFor(world, config))).toEqual({ kind: "nothing_to_release" });
     expect(bytes(config)).toEqual(before);
     await routerComesUpReleased(world, config);
+  });
+
+  test("承認の上限に収まらない注文がある journal: 解除の道具も Router の起動と同じ判定で拒み、何も書かない（停止は解けない。タスク P-T8）", async () => {
+    const rig = await start();
+    const { config, world } = rig;
+    await rig.close();
+    // 検査の無い低い層で、上流 100,001 の注文の行を書く（Router の道では書けない journal）。
+    const managedStorage = (await resolvedMainnetManagedStorageOf(config)).managedStorage;
+    const raw = await openMainnetJournal({ journalPath: config.journalPath, checkpointPath: config.checkpointPath, expect: mainnetJournalIdentityOf(config), managedStorage });
+    const over = r(1, "created", markedCreated(1, SIGNER, { ...UPSTREAM, amount: "100001" }, { upstreamAmount: "100001", converted: "100001", fee: "2998", total: "102999" }));
+    await raw.append({ paymentId: over.paymentId, event: over.event, patch: over.patch });
+    await raw.close();
+    writeFileSync(markerOfConfig(config), haltMarkerTextOf({ v: 1, deploymentId: config.router.deploymentId, at: new Date().toISOString(), cause: "observed_row_pending" }));
+    const before = bytes(config);
+    const refused = await releaseHalt(config, TEST_MAINNET_SHAPE_CONSTANTS, { reason: "checked", recordedHalt: recordedHaltOf(world) }, evidenceFor(world, config)).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    expect(refused).toBeInstanceOf(MarkedBudgetRefusedError);
+    expect((refused as MarkedBudgetRefusedError).reason).toBe("upstream_amount_limit");
+    expect(bytes(config)).toEqual(before);
+  });
+
+  test("呼ぶ側が実行の途中で構成を書き換えても、道具は最初に写した構成で解く（await の後に呼ぶ側の構成を読み直さない）", async () => {
+    const { world, config } = await haltedWithRow();
+    const live = { ...config };
+    const releasing = releaseHalt(live, TEST_MAINNET_SHAPE_CONSTANTS, { reason: "implementation verified by the operator" }, evidenceFor(world, config));
+    (live as { journalPath: string }).journalPath = path.join(path.dirname(config.journalPath), "elsewhere.ndjson");
+    (live as { checkpointPath: string }).checkpointPath = path.join(path.dirname(config.checkpointPath), "elsewhere.checkpoint.json");
+    expect(await releasing).toMatchObject({ kind: "released", markerRemoved: true });
+    expect(deploymentEvents(config)).toEqual(["deployment_halted", "deployment_halt_released"]);
   });
 
   test("解除の後に現れた印（時刻が解除の行より前: 時計が戻った）: 印は自分の停止と解除の組を持つ。崩れ方と block が無ければ、消さずに拒む", async () => {

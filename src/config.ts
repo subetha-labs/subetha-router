@@ -1568,9 +1568,132 @@ function parseDynamicBudget(value: Record<string, unknown>, at = "dynamic.budget
 
 /** この口（handover）の最大の手数料: 上流額が `maxUpstreamAmount` のときの `max(min, flat + ceil(額 × bps / 10000))`（桁は同じ）。 */
 function maxHandoverFeeOf(profile: Pick<HandoverProfile, "maxUpstreamAmount" | "fee">): bigint {
-  const computed = BigInt(profile.fee.flat) + (BigInt(profile.maxUpstreamAmount) * BigInt(profile.fee.bps) + 9_999n) / 10_000n;
-  const min = BigInt(profile.fee.min);
+  return handoverFeeOf(BigInt(profile.maxUpstreamAmount), profile.fee);
+}
+
+/**
+ * この口（handover）の 1 件の手数料の式（唯一）: 上流の額 `upstreamAmount` に対して `max(min, flat + ceil(額 × bps / 10000))`（桁は同じ。整数だけ）。
+ * 最大の手数料（`maxHandoverFeeOf`）も、記録の境の注文の額の検査（`approvedOrderAmountsRefusalOf`）も、この式で計算する。
+ */
+export function handoverFeeOf(upstreamAmount: bigint, fee: { readonly flat: string; readonly bps: number; readonly min: string }): bigint {
+  const computed = BigInt(fee.flat) + (upstreamAmount * BigInt(fee.bps) + 9_999n) / 10_000n;
+  const min = BigInt(fee.min);
   return computed > min ? computed : min;
+}
+
+/** 上限を計算する入力（承認した値。`docs/mainnet-public-i1-design.md` §7.3）。額は資産の最小単位（USDC は 6 桁: 0.10 USDC = 100000）の 10 進の文字列。 */
+export interface ApprovedLimitInputs {
+  /** 区分の network と資産（綴りは表のまま。区分の照合は綴りを区別する）。 */
+  readonly network: string;
+  readonly asset: string;
+  /** 承認した件数（全ての予約の行を 1 本で数える。段階 B を足しても A と B で共有）。 */
+  readonly maxPurchases: number;
+  /** 承認した 1 件の上流の額。 */
+  readonly maxUpstreamAmount: string;
+  /** 承認した手数料の決まり。 */
+  readonly fee: { readonly flat: string; readonly bps: number; readonly min: string };
+}
+
+/** 承認した値から計算した上限（全て凍結）。`budget` は設定の `handover.budget` と 1 字も違わない形。 */
+export interface ApprovedHandoverLimits {
+  readonly maxPurchases: number;
+  readonly maxUpstreamAmount: string;
+  /** 1 件の最大の手数料（`maxHandoverFeeOf`）。 */
+  readonly maxFee: string;
+  /** 1 件の受信の上限 = 上流 + 最大の手数料（自前の facilitator の額の上限と同じ値）。 */
+  readonly maxInboundAmount: string;
+  /** 区分の 1 件の上限 = 受信 + 上流（予約の 2 つの足は同じ区分に落ちるので合算する）。 */
+  readonly bucketMaxPerPurchase: string;
+  /** 区分の通算の上限 = 区分の 1 件 × 件数。 */
+  readonly bucketMaxTotal: string;
+  /** 承認した手数料の決まり（凍結した写し。記録の境で 1 件ごとの手数料を計算し直す）。 */
+  readonly fee: { readonly flat: string; readonly bps: number; readonly min: string };
+  readonly budget: BudgetLimits;
+}
+
+const LIMIT_AMOUNT_PATTERN = /^[1-9][0-9]{0,29}$/;
+const LIMIT_FEE_PATTERN = /^(0|[1-9][0-9]{0,29})$/;
+
+/**
+ * **上限を計算する唯一の関数**（設計 §7.3。mainnet の形の設定の検査と、束の承認の値の照合が使う）。整数（bigint）だけで計算し、浮動小数点を使わない。
+ * 単位は資産の最小単位（USDC は 6 桁）。
+ * - 最大の手数料 = `max(min, flat + ceil(上流 × bps / 10000))`（この口の手数料の式 `maxHandoverFeeOf` そのもの。率の手数料も最大で数える）
+ * - 受信の上限 = 上流 + 最大の手数料（段階 A: 100,000 + 3,000 = 103,000）
+ * - 区分の 1 件 = 受信 + 上流（予約は受信の合計と上流の元本の 2 つの足で、同じ区分に落ちる: 103,000 + 100,000 = 203,000）
+ * - 区分の通算 = 区分の 1 件 × 件数（203,000 × 200 = 40,600,000）
+ * 形の違う入力は計算せずに `ConfigError`（固定の文）。
+ */
+export function approvedHandoverLimitsOf(inputs: ApprovedLimitInputs): ApprovedHandoverLimits {
+  const refuse = (): never => {
+    throw new ConfigError("the approved limits cannot be computed from malformed inputs");
+  };
+  const { network, asset, maxPurchases, maxUpstreamAmount, fee } = inputs;
+  if (typeof network !== "string" || network === "" || typeof asset !== "string" || asset === "") refuse();
+  if (typeof maxPurchases !== "number" || !Number.isSafeInteger(maxPurchases) || maxPurchases < 1) refuse();
+  if (typeof maxUpstreamAmount !== "string" || !LIMIT_AMOUNT_PATTERN.test(maxUpstreamAmount)) refuse();
+  if (typeof fee?.flat !== "string" || !LIMIT_FEE_PATTERN.test(fee.flat) || typeof fee.min !== "string" || !LIMIT_FEE_PATTERN.test(fee.min)) refuse();
+  if (typeof fee.bps !== "number" || !Number.isSafeInteger(fee.bps) || fee.bps < 0 || fee.bps > 10_000) refuse();
+  const upstream = BigInt(maxUpstreamAmount);
+  const maxFee = maxHandoverFeeOf({ maxUpstreamAmount, fee });
+  const inbound = upstream + maxFee;
+  const perPurchase = inbound + upstream;
+  const total = perPurchase * BigInt(maxPurchases);
+  const bucket: BucketLimit = Object.freeze({ network, asset, maxTotal: total.toString(), maxPerPurchase: perPurchase.toString() });
+  return Object.freeze({
+    maxPurchases,
+    maxUpstreamAmount,
+    maxFee: maxFee.toString(),
+    maxInboundAmount: inbound.toString(),
+    bucketMaxPerPurchase: perPurchase.toString(),
+    bucketMaxTotal: total.toString(),
+    fee: Object.freeze({ flat: fee.flat, bps: fee.bps, min: fee.min }),
+    budget: Object.freeze({ maxPurchases, buckets: Object.freeze([bucket]) }),
+  });
+}
+
+/**
+ * 検査済みの handover の構成（プロファイルが 1 つ、予算の区分が 1 つ）から、承認の式で上限を計算する（配備の合成が store に置く値）。
+ * 計算した予算が構成の予算と 1 字でも違えば、計算に使えない構成として拒む（mainnet の形の構成は、設定の検査で既に同じと確かめてある）。
+ */
+export function approvedHandoverLimitsOfConfig(handover: Pick<HandoverConfig, "profiles" | "budget">): ApprovedHandoverLimits {
+  const refuse = (): never => {
+    throw new ConfigError("the approved limits cannot be computed from this handover config (exactly one profile and one budget bucket, equal to the computed values)");
+  };
+  const profile = handover.profiles.length === 1 ? handover.profiles[0] : undefined;
+  const bucket = handover.budget.buckets.length === 1 ? handover.budget.buckets[0] : undefined;
+  if (profile === undefined || bucket === undefined) return refuse();
+  const limits = approvedHandoverLimitsOf({ network: bucket.network, asset: bucket.asset, maxPurchases: handover.budget.maxPurchases, maxUpstreamAmount: profile.maxUpstreamAmount, fee: profile.fee });
+  const expected = limits.budget.buckets[0]!;
+  if (bucket.maxTotal !== expected.maxTotal || bucket.maxPerPurchase !== expected.maxPerPurchase) return refuse();
+  return limits;
+}
+
+/** 記録した 1 件の注文の額（`created` の行の `handover.pricing`）。 */
+export interface RecordedOrderAmounts {
+  readonly upstreamAmount: string;
+  readonly converted: string;
+  readonly fee: string;
+  readonly total: string;
+}
+
+/**
+ * 記録の境（印のある journal の追記と再生）で、1 件の注文の額が承認の上限に収まるか（設計 §7.3。レビュー R-f8 の 1 回目）。最初に破る項目の名前、
+ * 全て収まれば `undefined`。検査の順（どの順でも断ることは同じ。名前は最初の 1 つ）:
+ * 1. 受信の額（`total`）≤ 受信の上限（上流の上限 + その最大の手数料）— `inbound_amount_limit`
+ * 2. 上流の額 ≤ 1 件の上流の上限 — `upstream_amount_limit`
+ * 3. 換算は恒等（`converted` = 上流の額。受信と送信が同じ network・同じ資産）— `conversion_mismatch`
+ * 4. 手数料が、その上流の額に承認の式（`handoverFeeOf`）を当てた値と完全に同じ — `fee_mismatch`
+ * `converted + fee = total` は、記録を読む所（store の `created` の読み方）が先に確かめる。
+ */
+export function approvedOrderAmountsRefusalOf(limits: ApprovedHandoverLimits, amounts: RecordedOrderAmounts): "invalid_amount" | "inbound_amount_limit" | "upstream_amount_limit" | "conversion_mismatch" | "fee_mismatch" | undefined {
+  const values = [amounts.upstreamAmount, amounts.converted, amounts.fee, amounts.total];
+  if (!values.every((value) => typeof value === "string" && LIMIT_FEE_PATTERN.test(value))) return "invalid_amount";
+  const [upstream, converted, fee, total] = values.map((value) => BigInt(value)) as [bigint, bigint, bigint, bigint];
+  if (total > BigInt(limits.maxInboundAmount)) return "inbound_amount_limit";
+  if (upstream > BigInt(limits.maxUpstreamAmount)) return "upstream_amount_limit";
+  if (converted !== upstream) return "conversion_mismatch";
+  if (fee !== handoverFeeOf(upstream, limits.fee)) return "fee_mismatch";
+  return undefined;
 }
 
 /** この口で買い手が払う network（要件 D-6: testnet では Base Sepolia だけ）。 */

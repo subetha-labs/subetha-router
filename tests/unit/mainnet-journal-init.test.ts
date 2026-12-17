@@ -1107,8 +1107,8 @@ describe("Router が管理するディレクトリの中には置かない", () 
 
   test("管理されるディレクトリが journal の親の中にあるのは受ける（注文の控えは作りの上で journal の隣）", () => {
     const raw = validMainnetRaw();
-    // 検査は最後の「まだ使えない」の拒否まで進む（管理されるディレクトリの規則では落ちない）。
-    expect(() => mainnetRuntimeConfigOfDocument(raw.document, { ...raw.env, ROUTER_JOURNAL_PATH: "runtime/mainnet-journal.ndjson" }, { constants: BUNDLE })).toThrow(/mainnet shape is not yet supported/);
+    // 検査は最後まで通る（管理されるディレクトリの規則では落ちない。P-T2a の「まだ使えない」の拒否は P-T8 が外した）。
+    expect(() => mainnetRuntimeConfigOfDocument(raw.document, { ...raw.env, ROUTER_JOURNAL_PATH: "runtime/mainnet-journal.ndjson" }, { constants: BUNDLE })).not.toThrow();
     expect(mainnetManagedStorageForConfigCheckOf(syntheticMainnetRuntimeConfig()).map((storage) => storage.name)).toEqual(["handover vault", "handover orders ledger"]);
   });
 

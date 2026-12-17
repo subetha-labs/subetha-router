@@ -7,7 +7,7 @@
  * - 受取先の除外（§1.4）を合成につなぐ。合成は束と照らした構成だけを受ける
  * - Router を直接起動するすり抜けの拒否（定数の束の拒否とは別の拒否。文書は 1 回だけ読む）と、本番の束の拒否
  *
- * mainnet の形の生の設定は、P-T7・P-T8 の仮の拒否で読み込めない。合成の試験は、検査済みの合成の設定（fixture）と試験の束をコードから渡す。
+ * 合成の試験は、検査済みの合成の設定（fixture）と試験の束をコードから渡す（生の設定の読み込みの試験は tests/unit/mainnet-config.test.ts）。
  */
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
@@ -220,12 +220,15 @@ describe("mainnet の形の合成は、使うものだけを作る（設計 §1.
   test("SubEtha・subetha-exact・MPP・Solana・動的・秘匿・静的の送信の adapter と、静的の予算は作らない。作るのはこの口の受信 1 つと送信の rail 1 つ、この口の予算", async () => {
     const load = vi.spyOn(Budget, "load");
     const loadHandover = vi.spyOn(Budget, "loadHandover");
+    const loadHandoverFrom = vi.spyOn(Budget, "loadHandoverFrom");
     await open();
     for (const name of FACTORIES_NOT_IN_THE_SHAPE) expect([name, made.counts.get(name) ?? 0]).toEqual([name, 0]);
     expect(made.counts.get("createX402Inbound")).toBe(1);
     expect(made.counts.get("createHandoverX402Rail")).toBe(1);
     expect(load).not.toHaveBeenCalled();
-    expect(loadHandover).toHaveBeenCalledTimes(1);
+    // この口の予算は 1 つ。印のある journal では、記録の reducer が受けた予約の行の写しから数える（生の行は読み直さない。タスク P-T8）。
+    expect(loadHandover).not.toHaveBeenCalled();
+    expect(loadHandoverFrom).toHaveBeenCalledTimes(1);
   });
 
   // 実装の一覧から作らない（一覧から 1 つ消すと、その試験が落ちる）。
@@ -359,11 +362,9 @@ describe("Router の口（設計 §1.5）", () => {
       expect(error.message).toMatch(/^router config invalid: mainnet shape forbids env ROUTER_CANONICAL_BASE_URL|^mainnet shape forbids env ROUTER_CANONICAL_BASE_URL/);
       expect(error.message).not.toContain(value);
     }
-    // 空文字は「無い」と同じ（この module のほかの与えてはいけない env と同じ扱い）: canonical では止まらず、最後の仮の拒否まで進む。
+    // 空文字は「無い」と同じ（この module のほかの与えてはいけない env と同じ扱い）: canonical では止まらず、読み込みが通る（仮の拒否は P-T8 が外した）。
     const raw = validMainnetRaw();
-    const empty = caught(() => mainnetRuntimeConfigOfDocument(raw.document, { ...raw.env, ROUTER_CANONICAL_BASE_URL: "" }, { constants: BUNDLE }));
-    // 最後の仮の拒否は上限（上流の一覧の仮の拒否は P-T7 が外した）。
-    expect(empty.message).toMatch(/mainnet shape is not yet supported: limits/);
+    expect(() => mainnetRuntimeConfigOfDocument(raw.document, { ...raw.env, ROUTER_CANONICAL_BASE_URL: "" }, { constants: BUNDLE })).not.toThrow();
   });
 
   test("認証はどの口よりも前: 認証の無い要求は、health・一覧・入口・無い口・知らないパスのどれも同じ 401（testnet の口と同じ応答）", async () => {
@@ -462,12 +463,13 @@ describe("本番の拒否（設計 §6。互いに独立）", () => {
     expect(made.listenOrder).toEqual([]);
   });
 
-  test("試験の束を差し込んでも、生の mainnet の設定は仮の拒否（P-T8 の上限）で止まり、何も作らない", async () => {
+  test("試験の束を差し込むと、生の mainnet の設定は読めて（仮の拒否は P-T8 が外した）、初期化していない journal で止まり、何も作らない", async () => {
     vi.stubEnv("ROUTER_CONFIG_PATH", mainnetConfigFile());
     for (const [name, value] of Object.entries(validMainnetRaw().env)) vi.stubEnv(name, value);
     const error = await rejected(() => startRouter(capabilities({ deploymentConstantsForTest: BUNDLE })));
-    expect(error.message).toMatch(/mainnet shape is not yet supported: limits/);
-    expect(made.counts.get("createX402Inbound") ?? 0).toBe(0);
+    expect(error.message).toMatch(/^mainnet journal refused \(journal_missing\)/);
+    // 合成は journal を開く前に受信の adapter の値を組む（network には出ない。P-T2b からの順）。口は 1 つも開かない。
+    expect(made.counts.get("createX402Inbound") ?? 0).toBe(1);
     expect(made.listenOrder).toEqual([]);
   });
 });

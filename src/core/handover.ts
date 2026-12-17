@@ -23,7 +23,7 @@ import { parseUpstreamUrl } from "../net/upstream-url.js";
 import { COMPLETE_TRANSIENT_REASONS, COMPLETE_UNREPORTED_REASONS, InboundOfferError, OFFER_REFUSAL_DETAILS, type InboundOffer, type InboundVerifyResult, type OfferRefusalDetail, type PaymentCredential } from "../ports/inbound.js";
 import type { DestinationOffer, SigningGuardCheck } from "../ports/outbound.js";
 import type { IssuedCredential, PrivateDiscovery } from "../ports/private-outbound.js";
-import { HANDOVER_BUDGET_RESERVED_EVENT, type Budget, type DynamicReservation } from "./budget.js";
+import { HANDOVER_BUDGET_RESERVED_EVENT, MarkedBudgetRefusedError, type Budget, type DynamicReservation } from "./budget.js";
 import type { HandoverTempoRail, IssuedTempoCredential, PreparedTempoTransfer } from "../ports/handover-outbound.js";
 import { capOf, priceOf } from "./dynamic.js";
 import type { GateLease, GateRejection } from "./dynamic-gate.js";
@@ -2744,7 +2744,13 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
       reserved = await budget.promote(handoverReservationOf(profile, recorded.pricing), async (frozen) => {
         await store.append(paymentId, HANDOVER_BUDGET_RESERVED_EVENT, { reservation: frozen });
       });
-    } catch {
+    } catch (error) {
+      // 印のある journal の store の行の門が上限で断った（1 バイトも書いていない。タスク P-T8）: 予算の昇格の数と、行から数えた store の数が
+      // 食い違っている。予算は以後の予約を止めたまま（再起動で行から数え直すまで）。この注文は settle を呼ばずに断る。
+      if (error instanceof MarkedBudgetRefusedError) {
+        note?.(`handover budget reservation refused by the journal (paymentId=${paymentId}, why=${/^[a-z_]{1,64}$/.test(error.reason) ? error.reason : "unknown"})`);
+        return stoppedBeforeSettle("budget_unavailable");
+      }
       // 行が書けたか分からない（予算は以後の予約を止める）。settle へ進まない。
       throw new JournalWriteError();
     }

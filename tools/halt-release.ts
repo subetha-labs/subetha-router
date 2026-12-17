@@ -17,11 +17,12 @@ import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 import { ConfigError, KNOWN_NETWORKS } from "../src/config.js";
-import { assertMainnetConfigMatchesConstants, loadMainnetRuntimeConfig, mainnetJournalIdentityOf, resolvedMainnetManagedStorageOf, type MainnetRuntimeConfig } from "../src/config-mainnet.js";
+import { checkedMainnetCompositionOf, loadMainnetRuntimeConfig, mainnetJournalIdentityOf, resolvedMainnetManagedStorageOf, type MainnetRuntimeConfig } from "../src/config-mainnet.js";
 import { HaltReleaseRefusedError, JournalLockedError, MainnetJournalRefusedError, releaseMainnetDeploymentHalt, type DurableFs, type ReleaseDeploymentHaltResult } from "../src/core/journal.js";
 import { stageBoundReaderOf } from "../src/core/handover.js";
 import { trackedMonotonicClockOf } from "../src/shared/monotonic-clock.js";
 import { IntentStore } from "../src/core/store.js";
+import { MarkedBudgetRefusedError } from "../src/core/budget.js";
 import { PRODUCTION_DEPLOYMENT_CONSTANTS, type DeploymentConstants } from "../src/deployment-constants.js";
 import type { EvidenceReader } from "../src/ports/evidence.js";
 import type { KnownNetwork } from "../src/shared/networks.js";
@@ -44,17 +45,18 @@ export interface HaltReleaseOptions {
 }
 
 /**
- * 検査済みの構成で停止を解く。構成は束と照らし直す（合成と同じ検査）。読み手は、この口の受信の network と資産の読み手であることを確かめ、
- * lock の中で、起動と同じ検査（`startupCheck`）と、確定した anchor での実装の確かめ（`readImplementation`）の両方が通った時だけ書く。
+ * 検査済みの構成で停止を解く。構成は、最初の await の前に深く凍らせて写し、束と照らし直し、承認の上限を 1 度だけ計算する（Router の合成と同じ
+ * `checkedMainnetCompositionOf`。以後は写しだけを読む）。読み手は、この口の受信の network と資産の読み手であることを確かめ、lock の中で、
+ * 起動と同じ検査（`startupCheck`）と、確定した anchor での実装の確かめ（`readImplementation`）の両方が通った時だけ書く。
  */
 export async function releaseHalt(
-  config: MainnetRuntimeConfig,
+  liveConfig: MainnetRuntimeConfig,
   constants: DeploymentConstants,
   request: HaltReleaseRequest,
   evidence: HaltReleaseEvidence,
   options: HaltReleaseOptions = {},
 ): Promise<ReleaseDeploymentHaltResult> {
-  assertMainnetConfigMatchesConstants(config, constants, options.networks ?? KNOWN_NETWORKS);
+  const { config, approvedLimits } = checkedMainnetCompositionOf(liveConfig, constants, options.networks ?? KNOWN_NETWORKS);
   const profile = config.router.handover.profiles[0]!;
   const identity = evidence.reader.identity;
   if (identity.network !== profile.source.network || identity.asset !== profile.source.asset.toLowerCase()) {
@@ -74,9 +76,10 @@ export async function releaseHalt(
     expect: mainnetJournalIdentityOf(config),
     managedStorage,
     ...(options.fs === undefined ? {} : { fsForTest: options.fs }),
-    // Router の起動と同じ、行の中身の検査（store の 1 行の遷移の再生）。`halt_unrecorded` の拒否だけは掛けない（それを解くのがこの道具）。
+    // Router の起動と同じ、行の中身の検査（store の 1 行の遷移の再生）と、承認の上限の当て直し（`setMarkedLimits`。注文の額・予約の行が上限に
+    // 収まらない journal は、起動と同じく 1 バイトも書かずに拒む。タスク P-T8）。`halt_unrecorded` の拒否だけは掛けない（それを解くのがこの道具）。
     checkRows: (records) => {
-      IntentStore.replayMarked(records);
+      IntentStore.replayMarked(records).setMarkedLimits(approvedLimits);
     },
     verifyImplementation: async () => {
       // 期限を過ぎて届いた答え・単調な時計が戻った間の答えは、成功でも使わない（core と同じ包み。後戻りを見張る時計は、2 つの確かめで 1 つ。
@@ -174,7 +177,7 @@ export async function main(argv: readonly string[], io: HaltReleaseIo, deps: Hal
  * ほかの失敗は種類の符号だけ。
  */
 export function haltReleaseErrorTextOf(error: unknown): string {
-  if (error instanceof ConfigError || error instanceof MainnetJournalRefusedError || error instanceof HaltReleaseRefusedError) return error.message;
+  if (error instanceof ConfigError || error instanceof MainnetJournalRefusedError || error instanceof HaltReleaseRefusedError || error instanceof MarkedBudgetRefusedError) return error.message;
   if (error instanceof JournalLockedError) return "halt release refused: the journal lock is held (stop the Router first)";
   const code = (error as { code?: unknown } | null)?.code;
   return `halt release failed (${typeof code === "string" && /^[A-Za-z0-9_]{1,32}$/.test(code) ? code : "unexpected error"})`;

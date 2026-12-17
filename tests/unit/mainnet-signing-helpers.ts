@@ -12,6 +12,7 @@ import path from "node:path";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 
 import { signX402PaymentOnly, type X402SignOnlyResult } from "../../src/adapters/outbound/x402-dynamic.js";
+import { approvedHandoverLimitsOf, type ApprovedHandoverLimits } from "../../src/config.js";
 import { mainnetJournalIdentityOf, resolvedMainnetManagedStorageOf, type MainnetRuntimeConfig } from "../../src/config-mainnet.js";
 import { markedSigningBoundaryOf } from "../../src/core/handover.js";
 import { fingerprintOf } from "../../src/core/intent.js";
@@ -53,24 +54,30 @@ export const r = (n: number, event: string, patch: Record<string, unknown> = {})
 /** 欄を書かないことを表す値（`markedCreated` の `signer`）。 */
 export const NO_SIGNER = Symbol("no outbound signer");
 
-/** 印のある `created`（`signer`: この注文で署名に使う署名者。`NO_SIGNER` なら欄を書かない。`upstream`: 記録する上流の offer）。 */
-export function markedCreated(n: number, signer: unknown = SIGNER, upstream: Record<string, unknown> = UPSTREAM): Record<string, unknown> {
+/** 段階 A の注文の額（上流 100,000・換算 100,000・手数料 3,000・受信 103,000）。 */
+export const STAGE_A_PRICING = Object.freeze({ upstreamAmount: "100000", converted: "100000", fee: "3000", total: "103000" });
+
+/**
+ * 印のある `created`（`signer`: この注文で署名に使う署名者。`NO_SIGNER` なら欄を書かない。`upstream`: 記録する上流の offer。
+ * `pricing`: 記録する額。受信の額と受信の offer の額は `total`、宛先の見積もりは `converted` にそろえる）。
+ */
+export function markedCreated(n: number, signer: unknown = SIGNER, upstream: Record<string, unknown> = UPSTREAM, pricing: { upstreamAmount: string; converted: string; fee: string; total: string } = STAGE_A_PRICING): Record<string, unknown> {
   const orderDigest = orderDigestOf(n);
   const input: HandoverCreatedInput = {
     quoteId: `0xq-${n}`,
     principalId: "alice",
     requestId: `ho:${orderDigest}:${GEN}`,
     source: {
-      amount: "103000",
+      amount: pricing.total,
       asset: MAINNET_USDC,
       network: NET,
-      offer: { scheme: "exact", network: NET, asset: MAINNET_USDC, amount: "103000", payTo: TEST_HANDOVER_RECIPIENT, maxTimeoutSeconds: 60, extra: { entry: "usdc", challengeNonce: `0xq-${n}`, expiresAt: 1_800_000_110, routeBinding: handoverBindingOf("usdc-base", URL_A, orderDigest, GEN) } } as HandoverCreatedInput["source"]["offer"],
+      offer: { scheme: "exact", network: NET, asset: MAINNET_USDC, amount: pricing.total, payTo: TEST_HANDOVER_RECIPIENT, maxTimeoutSeconds: 60, extra: { entry: "usdc", challengeNonce: `0xq-${n}`, expiresAt: 1_800_000_110, routeBinding: handoverBindingOf("usdc-base", URL_A, orderDigest, GEN) } } as HandoverCreatedInput["source"]["offer"],
     },
-    destination: { quoted: "100000", asset: MAINNET_USDC, network: NET },
+    destination: { quoted: pricing.converted, asset: MAINNET_USDC, network: NET },
     // 選んだ上流の offer の指紋（印のある journal の再生は計算し直して照らす: 設計 §7.2、P-T5d）。
     quoteFingerprint: fingerprintOf(upstream),
     approvalDeadlineMs: 1_800_000_050_000,
-    handover: { orderDigest, pay: "usdc", profileId: "usdc-base", url: URL_A, gen: GEN, upstreamOffer: upstream as unknown as DestinationOffer, pricing: { upstreamAmount: "100000", converted: "100000", fee: "3000", total: "103000" }, acceptBy: 1_800_000_050_000, issueBy: 1_800_000_080_000, termsFingerprint: `sha256:${"7".repeat(64)}` },
+    handover: { orderDigest, pay: "usdc", profileId: "usdc-base", url: URL_A, gen: GEN, upstreamOffer: upstream as unknown as DestinationOffer, pricing: { ...pricing }, acceptBy: 1_800_000_050_000, issueBy: 1_800_000_080_000, termsFingerprint: `sha256:${"7".repeat(64)}` },
   };
   const patch = handoverCreatedPatch(input) as Record<string, unknown>;
   const handover: Record<string, unknown> = { ...(patch["handover"] as Record<string, unknown>), evidence: 1 };
@@ -233,9 +240,19 @@ export function bytesOf(config: MainnetRuntimeConfig): string {
   return `${readFileSync(config.journalPath).toString("hex")}|${readFileSync(config.checkpointPath).toString("hex")}`;
 }
 
-/** 今の設定の署名者を置いた store（`null` なら置かない）。 */
-export async function loadLive(journal: Journal, signer: string | null = SIGNER): Promise<IntentStore> {
+/** 試験の束の承認の値から計算した上限（段階 A: 200 件、1 件の上流 100,000、受信 103,000、区分の 1 件 203,000、通算 40,600,000。タスク P-T8）。 */
+export const TEST_STAGE_A_LIMITS: ApprovedHandoverLimits = approvedHandoverLimitsOf({
+  network: TEST_MAINNET_SHAPE_CONSTANTS.mainnetShape!.network,
+  asset: TEST_MAINNET_SHAPE_CONSTANTS.mainnetShape!.usdc.asset,
+  maxPurchases: TEST_MAINNET_SHAPE_CONSTANTS.mainnetShape!.limits.maxPurchases,
+  maxUpstreamAmount: TEST_MAINNET_SHAPE_CONSTANTS.mainnetShape!.limits.maxUpstreamAmount,
+  fee: TEST_MAINNET_SHAPE_CONSTANTS.mainnetShape!.fee,
+});
+
+/** 今の設定の署名者（`null` なら置かない）と承認の上限（既定は段階 A。`null` なら置かない）を置いた store。 */
+export async function loadLive(journal: Journal, signer: string | null = SIGNER, limits: ApprovedHandoverLimits | null = TEST_STAGE_A_LIMITS): Promise<IntentStore> {
   const store = await IntentStore.load(journal);
+  if (limits !== null && store.marked) store.setMarkedLimits(limits);
   if (signer !== null) store.setLiveOutboundSigner(signer);
   return store;
 }

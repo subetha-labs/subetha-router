@@ -3,9 +3,9 @@
  *
  * - `TEST_MAINNET_SHAPE_CONSTANTS`: 試験だけが差し込める定数の束（名前に test を含む）。承認した値（`STAGE_A_APPROVED`）に、試験用の facilitator の
  *   loopback の origin と、試験用の返金の連絡先を足したもの。本番の束（`PRODUCTION_DEPLOYMENT_CONSTANTS`）は mainnet の形を持たない。
- * - `validMainnetRaw()`: 設計 §1.1 の表の全ての行を満たす生の設定と env（各試験はここから 1 行だけ壊す）。仮の拒否（上流の一覧・上限）があるので、
- *   P-T2a の間はこれでも読み込みには成功しない。
- * - `syntheticMainnetRouterConfig()`／`syntheticMainnetRuntimeConfig()`: 検査済みの形を直接組んだもの（仮の拒否を通さない。後の合成の試験用）。
+ * - `validMainnetRaw()`: 設計 §1.1 の表の全ての行を満たす生の設定と env（各試験はここから 1 行だけ壊す）。試験の束で読み込める
+ *   （P-T2a の仮の拒否は P-T7・P-T8 が外した）。
+ * - `syntheticMainnetRouterConfig()`／`syntheticMainnetRuntimeConfig()`: 検査済みの形を直接組んだもの（読み込みを通さない。後の合成の試験用）。
  * 鍵・token は架空の値（本物の秘密ではない）。
  */
 import type { DeploymentConstants } from "../../src/deployment-constants.js";
@@ -117,7 +117,7 @@ export function validMainnetRaw(): { document: Json; env: Record<string, string>
   return { document: { router: validMainnetRouterRaw(), x402: validMainnetX402Raw() }, env: validMainnetEnv() };
 }
 
-/** 検査済みの合成の `MainnetRouterConfig`（仮の拒否を通さずに組む。後の合成の試験用）。 */
+/** 検査済みの合成の `MainnetRouterConfig`（読み込みを通さずに組む。後の合成の試験用）。 */
 /** 試験の上流の一覧（生の形）。合成の上流（`https://upstream.example`、受取先 `0x2222…`）だけを承認する。 */
 function testUpstreamsRaw(): Json[] {
   return [{ profile: "usdc-base", origin: "https://upstream.example", payTo: ["0x2222222222222222222222222222222222222222"] }];

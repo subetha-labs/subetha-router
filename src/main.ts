@@ -58,8 +58,8 @@ import {
   type RouterConfig,
   type RuntimeConfig,
   usesGasIndexedFee, MPP_SOLANA_SCHEME, evmTestnetDeadlinesOf, EVM_TESTNET_NETWORKS, tlsModeOf,
-  HANDOVER_WIRE_TIMEOUT_SECONDS, MAINNET_STAGE_TIMING } from "./config.js";
-import { assertMainnetConfigMatchesConstants, assertMainnetTiming, checkMainnetHandoverRecipients, deploymentRuntimeConfigOfDocument, handoverLedgerDirOf, mainnetJournalIdentityOf, mainnetUnacceptedPayToOf, resolvedMainnetManagedStorageOf, type MainnetRuntimeConfig } from "./config-mainnet.js";
+  HANDOVER_WIRE_TIMEOUT_SECONDS, MAINNET_STAGE_TIMING, type ApprovedHandoverLimits, type BudgetLimits } from "./config.js";
+import { assertMainnetTiming, checkMainnetHandoverRecipients, checkedMainnetCompositionOf, deploymentRuntimeConfigOfDocument, handoverLedgerDirOf, mainnetJournalIdentityOf, mainnetUnacceptedPayToOf, resolvedMainnetManagedStorageOf, type MainnetRuntimeConfig } from "./config-mainnet.js";
 import { PRODUCTION_DEPLOYMENT_CONSTANTS, type DeploymentConstants } from "./deployment-constants.js";
 import { getBase58Encoder } from "@solana/kit";
 import { tempo as tempoMainnet, tempoModerato } from "viem/tempo/chains";
@@ -74,8 +74,7 @@ import type { EvidenceReader } from "./ports/evidence.js";
 import { createHandoverVault, type HandoverVault } from "./core/handover-vault.js";
 import { managedStorageCollisionOf, openJournal, type Journal } from "./core/journal.js";
 import { HANDOVER_LEDGER_DIR, QuoteLedger } from "./core/quote-ledger.js";
-import { handoverBindingOf, IntentStore, openCheckedMainnetJournal, type HandoverRecipient } from "./core/store.js";
-import { refundEnvOf } from "./core/refund-env.js";
+import { handoverBindingOf, IntentStore, openCheckedMainnetJournal, type HandoverRecipient } from "./core/store.js";import { refundEnvOf } from "./core/refund-env.js";
 import { createHandoverX402Rail } from "./adapters/outbound/x402-issue.js";
 import { createRouterCore, type RouterCore, type RouterCoreOptions } from "./core/orchestrator.js";
 import { startHttpServer } from "./http/app.js";
@@ -932,11 +931,13 @@ export interface HandoverWiring {
    */
   open(deps: {
     readonly journal: Journal;
-    readonly store: HandoverRecipientStore & Pick<IntentStore, "byQuoteId">;
+    readonly store: HandoverRecipientStore & Pick<IntentStore, "byQuoteId" | "markedLedger">;
     readonly journalPath: string;
     readonly now?: () => number;
     /** 控えの行が journal に昇格済みか（既定は動的と同じ `store.byQuoteId`）。 */
     readonly isPromoted?: (quoteId: string) => boolean;
+    /** 印のある journal だけ（必須）: この口の予算の上限（合成の時に 1 度だけ計算した承認の上限の `budget`。構成の `handover.budget` は読まない）。 */
+    readonly budgetLimits?: BudgetLimits;
   }): Promise<HandoverStorage>;
 }
 
@@ -1132,9 +1133,13 @@ export function composeHandover(config: Pick<RuntimeConfig, "router">, deps: Han
     transport,
     recipients,
     assertRecipients,
-    open: async ({ journal, store, journalPath, now, isPromoted }) => {
+    open: async ({ journal, store, journalPath, now, isPromoted, budgetLimits }) => {
+      // 印のある journal: 上限は合成の時の承認の上限だけ（無ければ何も開かずに起動しない。構成の `handover.budget` は読まない。タスク P-T8）。
+      const marked = store.markedLedger;
+      if (marked !== undefined && budgetLimits === undefined) throw new Error("a marked journal needs the approved budget limits captured at composition");
       await assertRecipients(store);
-      const budget = Budget.loadHandover(handover.budget, journal);
+      // 印のある journal: 記録の reducer が受けた予約の行の写しから数える（store の行の門と同じ列）。testnet の journal は今までどおり行から。
+      const budget = marked === undefined ? Budget.loadHandover(handover.budget, journal) : Budget.loadHandoverFrom(budgetLimits!, marked.reservations);
       const ledger = await QuoteLedger.open({
         dir: handoverLedgerDirOf(journalPath),
         ...(now === undefined ? {} : { now }),
@@ -1221,6 +1226,11 @@ export interface HandoverCoreWiringDeps {
    * （`setLiveOutboundSigner`。注文の `created` の署名者の欄と、署名者の入れ替えの決まりが使う）。
    */
   readonly outboundSigner?: string;
+  /**
+   * 印のある journal の配備だけ（タスク P-T8）: 合成の時に 1 度だけ計算した、深く凍った承認の上限（`MainnetComposed.approvedLimits`）。store に置く上限と、
+   * この口の予算の上限は、どちらもこの値（構成から計算し直さない）。印のある journal でこれが無ければ起動しない。
+   */
+  readonly approvedLimits?: ApprovedHandoverLimits;
   /** 印のある journal の配備だけ: 受信の証拠の道（起動時の検査を通した読み手）。 */
   readonly evidence?: HandoverEvidenceDeps;
   /** 照合が済んだ core を受け取る（HTTP の口に渡す）。照合が済むまで呼ばれない = それまで受付は無い。 */
@@ -1235,9 +1245,14 @@ export interface HandoverCoreWiringDeps {
 export function handoverCoreOptionsOf(wiring: HandoverWiring, deps: HandoverCoreWiringDeps): NonNullable<RouterCoreOptions["handover"]> {
   return {
     attach: async ({ journal, store, now, nextPaymentId }) => {
-      const storage = await wiring.open({ journal, store, journalPath: deps.journalPath, now });
+      // 印のある journal の配備: 合成の時の承認の上限が無ければ、何も開かずに起動しない（構成から計算し直さない。タスク P-T8）。
+      if (store.marked && deps.approvedLimits === undefined) throw new Error("a marked journal needs the approved limits captured at composition");
+      const storage = await wiring.open({ journal, store, journalPath: deps.journalPath, now, ...(deps.approvedLimits === undefined ? {} : { budgetLimits: deps.approvedLimits.budget }) });
       let core: ReturnType<typeof createHandoverCore> | undefined;
       try {
+        // 印のある journal の配備: 承認の上限（合成の時に 1 度だけ計算した値）を、注文を 1 つも受ける前に store に置く。読み込んだ行が上限に収まらなければ
+        // 投げる（起動しない。タスク P-T8）。置かない store は注文の行も予約の行も書かない。
+        if (store.marked) store.setMarkedLimits(deps.approvedLimits!);
         // 印のある journal の配備: 今の設定の署名者を、注文を 1 つも受ける前に store に置く（置けなければ起動しない）。
         if (deps.outboundSigner !== undefined) store.setLiveOutboundSigner(deps.outboundSigner);
         core = createHandoverCore({
@@ -2290,22 +2305,34 @@ export interface MainnetComposed {
   readonly unacceptedPayTo: readonly string[];
   /** 上流の宛先にできない host（受信の facilitator・公開の入口・証拠の RPC・能力の依存先）。 */
   readonly denyHosts: readonly string[];
+  /**
+   * 合成が検査して使った構成の写し（`checkedMainnetCompositionOf`。principal の表の Map を除いて深く凍っている）。合成の後の起動と、動いている間は、呼ぶ側の構成ではなくこれだけを読む
+   * （呼ぶ側が後から構成を書き換えても、上限・手数料・条件は変わらない。レビュー R-f8 の 2 回目）。
+   */
+  readonly config: MainnetRuntimeConfig;
+  /**
+   * 承認の上限（束の承認の値から承認の式で 1 度だけ計算した、深く凍った値。タスク P-T8）。検査つきの journal の開き方・store に置く上限・この口の予算は、
+   * どれもこの同じ 1 つの値を使う（構成から計算し直さない）。
+   */
+  readonly approvedLimits: ApprovedHandoverLimits;
 }
 
 /**
  * mainnet の形の合成（純粋ではないが I/O はしない: adapter と rail を作るだけで、通信も journal も開かない）。
  * 受取先の除外（設計 §1.4）: この口の受取先は Router が持つ**全ての** EVM の署名者と違うこと。上流の `payTo` として受けない集合に、この口の全ての受取先を入れる。
+ * 合成は、呼ぶ側の構成を最初に深く凍らせて写し、検査も組み立ても写しだけで行う（結果の `config`）。承認の上限は 1 度だけ計算する（結果の `approvedLimits`）。
  */
 export function composeMainnet(
-  config: MainnetRuntimeConfig,
+  liveConfig: MainnetRuntimeConfig,
   constants: DeploymentConstants,
   capabilities: RouterCapabilities,
   env: Readonly<Record<string, string | undefined>>,
   reportToOperator: (event: TransportEvent) => void = reportTransportToStderr((m) => process.stderr.write(m)),
 ): MainnetComposed {
-  // 構成は束で検査したものだけが来る前提だが、合成は export されているので、呼ぶ側が作った構成をそのまま信じない。設定の解析と同じ検査を、
-  // 何かを作る前に通す（実際に組み立てに使うプロファイル・domain・env の名前まで）。
-  assertMainnetConfigMatchesConstants(config, constants, capabilities.knownNetworksForTest ?? KNOWN_NETWORKS);
+  // 呼ぶ側の構成は、検査の前に深く凍らせて写す。以後は写しだけを読む（検査した値と使う値を 1 つにする）。構成は束で検査したものだけが来る前提だが、
+  // 合成は export されているので、呼ぶ側が作った構成をそのまま信じない。設定の解析と同じ検査を、何かを作る前に写しに通す（実際に組み立てに使う
+  // プロファイル・domain・env の名前まで）。承認の上限は、ここで 1 度だけ計算した深く凍った値（`checkedMainnetCompositionOf`）。
+  const { config, approvedLimits } = checkedMainnetCompositionOf(liveConfig, constants, capabilities.knownNetworksForTest ?? KNOWN_NETWORKS);
   for (const name of MAINNET_FORBIDDEN_CAPABILITIES) {
     if (capabilities[name] !== undefined) throw new ConfigError(`mainnet shape: the Router capability ${name} is not part of the mainnet shape`);
   }
@@ -2401,6 +2428,8 @@ export function composeMainnet(
     handover,
     unacceptedPayTo,
     denyHosts,
+    config,
+    approvedLimits,
   };
 }
 
@@ -2411,6 +2440,8 @@ export interface MainnetRouter {
   readonly server: Awaited<ReturnType<typeof startHttpServer>>;
   readonly refundServer: RefundOperatorServer;
   readonly drain: ReturnType<typeof createDrainGate>;
+  /** 合成が検査して使った構成の写し（`MainnetComposed.config`）。起動の後に構成の値を読む側は、呼ぶ側の構成ではなくこれを読む。 */
+  readonly config: MainnetRuntimeConfig;
   /** listener を閉じ、core（と journal）を閉じる。 */
   close(): Promise<void>;
 }
@@ -2420,13 +2451,16 @@ export interface MainnetRouter {
  * 返金の運用者の token は env から直接読む（設定に写さない。testnet と同じ）。
  */
 export async function openMainnetRouter(
-  config: MainnetRuntimeConfig,
+  liveConfig: MainnetRuntimeConfig,
   constants: DeploymentConstants,
   capabilities: RouterCapabilities,
   env: Readonly<Record<string, string | undefined>>,
   note: (message: string) => void = (m) => process.stderr.write(`${m}\n`),
 ): Promise<MainnetRouter> {
-  const composed = composeMainnet(config, constants, capabilities, env);
+  const composed = composeMainnet(liveConfig, constants, capabilities, env);
+  // 以後は、合成が検査した深く凍った写しだけを読む（呼ぶ側の構成は読まない。起動の途中に書き換えられても、検査した値と使う値は同じ）。
+  const config = composed.config;
+  const approvedLimits = composed.approvedLimits;
   // journal は作らない（ディレクトリも作らない）: 印のある journal と控えは初期化の道具（`tools/journal-init.ts`）だけが作る。
   // 開くのは `openCheckedMainnetJournal` だけ（見出しの検査・再生・行の中身の検査・控えの照合。設計 §2.4）。値は検査済みの構成から写す。
   const journalPath = config.journalPath;
@@ -2479,7 +2513,8 @@ export async function openMainnetRouter(
   const core = await createRouterCore({
     journalPath,
     // 行の中身（store の 1 行の遷移）は、控えを進める回復の書き込みの前に検査する（検査つきの開き方だけ。store は検査なしで開いた journal を受けない）。
-    openJournal: () => openCheckedMainnetJournal({ journalPath, checkpointPath, expect: journalIdentity, managedStorage }),
+    // 承認の上限（合成の時に 1 度だけ計算した値）も渡す: 注文の額・予約の行が上限に収まらない journal は、回復の行を書く前に起動しない（タスク P-T8）。
+    openJournal: () => openCheckedMainnetJournal({ journalPath, checkpointPath, expect: journalIdentity, managedStorage, approvedLimits }),
     config: composed.coreConfig,
     inbound: composed.inbound,
     outbound: composed.outbound,
@@ -2494,6 +2529,7 @@ export async function openMainnetRouter(
       refundsManual: true,
       note,
       outboundSigner: signing.signer.address.toLowerCase(),
+      approvedLimits,
       ...(evidence === undefined ? {} : { evidence }),
       ...(capabilities.diagnostics === undefined ? {} : { diagnostics: capabilities.diagnostics }),
       ...(capabilities.handoverHooksForTest === undefined ? {} : { hooksForTest: capabilities.handoverHooksForTest }),
@@ -2556,6 +2592,7 @@ export async function openMainnetRouter(
     throw error;
   }
   return {
+    config,
     core,
     handoverCore: readyHandover,
     server,
@@ -2802,7 +2839,7 @@ export function dynamicCoreOptionsOf(wiring: DynamicWiring, _capabilities: Route
 async function startMainnetRouter(config: MainnetRuntimeConfig, constants: DeploymentConstants, capabilities: RouterCapabilities): Promise<void> {
   const router = await openMainnetRouter(config, constants, capabilities, process.env);
   process.stdout.write(
-    `${JSON.stringify({ event: "listening", port: router.server.port, refundOperatorPort: router.refundServer.port, host: config.http.host, mode: "real", environment: "mainnet" })}\n`,
+    `${JSON.stringify({ event: "listening", port: router.server.port, refundOperatorPort: router.refundServer.port, host: router.config.http.host, mode: "real", environment: "mainnet" })}\n`,
   );
   let stopping = false;
   const drainTimeoutMs = capabilities.drainTimeoutMsForTest ?? DRAIN_TIMEOUT_MS;
