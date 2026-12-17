@@ -503,6 +503,99 @@ export const HANDOVER_ACCEPT_SECONDS_MAX = 3600;
 export const HANDOVER_MAX_STORED_CREDENTIALS_LIMIT = 100_000;
 export const HANDOVER_MAX_STORED_BYTES_LIMIT = 1_073_741_824;
 
+/** この口の USDC の受信（kind `x402`）の wire の `maxTimeoutSeconds`。合成（`src/main.ts`）と時間の検査が同じ 1 つの値を使う。 */
+export const HANDOVER_WIRE_TIMEOUT_SECONDS = 120;
+
+/**
+ * 印のある journal の配備（mainnet の形）の、Router の中の段の時間（ms。`docs/mainnet-public-i1-design.md` §3）。設定には持たない固定の値で、
+ * 起動の検査（`mainnetTimingProblemOf`）と、動いている間の各境の検査（`src/core/handover.ts`）が、同じこの値を使う。
+ * - `journalWriteMs`: 行 1 つの書き込み（行 → fsync → 控え）。`upstreamReadMs`: 上流の読み直し 1 回。`verifyMs`: verify の待ち。
+ * - `anchorReadMs`: anchor の読み取り 1 回。`settleWaitMs`: settle の待ち（Router の側の期限）。
+ * - `facilitatorDeadlineMs` と `transportMarginMs`: facilitator の側の期限と通信の余裕（足して `settleWaitMs` 以下）。
+ * - `issueWriteReserveMs`: 発行の行の書き込みの取り置き。`signReserveMs`: 署名の段（記録の書き込み → 鍵）の取り置き。`marginMs`: 各関係の余裕。
+ * - `clockSkewToleranceMs`: 壁の時計と単調な時計の差の許容（進み・戻りとも）。越えたら新しい決済を始めない（解くのは再起動）。
+ */
+export interface MainnetStageTiming {
+  readonly journalWriteMs: number;
+  readonly upstreamReadMs: number;
+  readonly verifyMs: number;
+  readonly anchorReadMs: number;
+  readonly settleWaitMs: number;
+  readonly facilitatorDeadlineMs: number;
+  readonly transportMarginMs: number;
+  readonly issueWriteReserveMs: number;
+  readonly signReserveMs: number;
+  readonly marginMs: number;
+  readonly clockSkewToleranceMs: number;
+}
+
+export const MAINNET_STAGE_TIMING: MainnetStageTiming = Object.freeze({
+  journalWriteMs: 2_000,
+  upstreamReadMs: 10_000,
+  verifyMs: 10_000,
+  anchorReadMs: 5_000,
+  settleWaitMs: 20_000,
+  facilitatorDeadlineMs: 15_000,
+  transportMarginMs: 2_000,
+  issueWriteReserveMs: 2_000,
+  signReserveMs: 5_000,
+  marginMs: 2_000,
+  clockSkewToleranceMs: 5_000,
+});
+
+/** 決済の前の仕事（§3）: 束縛と pending の書き込み + 読み直し + verify + 予算の予約の書き込み + anchor の読み取り。 */
+export function preSettleWorkMsOf(stage: MainnetStageTiming): number {
+  return 2 * stage.journalWriteMs + stage.upstreamReadMs + stage.verifyMs + stage.journalWriteMs + stage.anchorReadMs;
+}
+
+/** `source_settled` を書いてから鍵までの取り置き（§3 の「`source_settled` を書く」）: 読み直し + 発行の書き込み + 署名。 */
+export function issueReserveMsOf(stage: MainnetStageTiming): number {
+  return stage.upstreamReadMs + stage.issueWriteReserveMs + stage.signReserveMs;
+}
+
+/** 時間の検査の入力（起動時）。 */
+export interface MainnetTimingInputs {
+  readonly acceptSeconds: number;
+  readonly issueGraceMs: number;
+  readonly maxTimeoutSeconds: number;
+  readonly budgetMs: number;
+  readonly searchReserveMs: number;
+  /** 買い手に示す待ち時間（設定 `router.timing.buyerWaitMs`）。 */
+  readonly buyerWaitMs: number;
+  /** proxy の待ち（`DEFAULT_X402_PROXY_LIMITS.upstreamTimeoutMs`）。 */
+  readonly proxyWaitMs: number;
+  /** 子プロセスの drain（`DRAIN_TIMEOUT_MS`）。 */
+  readonly drainMs: number;
+  readonly stage: MainnetStageTiming;
+}
+
+/** 破れた関係の固定の名前（起動しない理由。値は出さない）。 */
+export type MainnetTimingProblem = "g0_accept_window" | "g1_before_settle" | "g2_settle_to_issue" | "g2_search_reserve" | "g3_end_to_end" | "facilitator_deadline";
+
+/**
+ * 起動時に検査する時間の関係（`docs/mainnet-public-i1-design.md` §3 の G0〜G3 と facilitator の期限）。純粋関数。最初に破れた関係の名前、全て満たせば `undefined`。
+ * - G0: `acceptSeconds × 1000 ≥ 決済の前の仕事 + 余裕`
+ * - G1: `maxTimeoutSeconds × 1000 ≥ 決済の前の仕事 + settle + 余裕`
+ * - G2: `settle + budgetMs + 読み直し + 発行の書き込みの取り置き + 署名の取り置き ≤ issueGraceMs`、`searchReserveMs < budgetMs`
+ * - G3: `決済の前の仕事 + G2 の左辺 + 余裕 ≤ 買い手に示す待ち時間 ≤ proxy の待ち ≤ drain`
+ * - facilitator: `facilitator の期限 + 通信の余裕 ≤ settle の待ち`
+ */
+export function mainnetTimingProblemOf(input: MainnetTimingInputs): MainnetTimingProblem | undefined {
+  const s = input.stage;
+  const values = [input.acceptSeconds, input.issueGraceMs, input.maxTimeoutSeconds, input.budgetMs, input.searchReserveMs, input.buyerWaitMs, input.proxyWaitMs, input.drainMs, ...Object.values(s)];
+  // 形の崩れた値は、どの関係も満たさないものとして最初の関係で止める（比較が NaN で通らないように）。
+  if (!values.every((value) => typeof value === "number" && Number.isSafeInteger(value) && value > 0)) return "g0_accept_window";
+  const preSettle = preSettleWorkMsOf(s);
+  const g2Left = s.settleWaitMs + input.budgetMs + s.upstreamReadMs + s.issueWriteReserveMs + s.signReserveMs;
+  if (!(input.acceptSeconds * 1000 >= preSettle + s.marginMs)) return "g0_accept_window";
+  if (!(input.maxTimeoutSeconds * 1000 >= preSettle + s.settleWaitMs + s.marginMs)) return "g1_before_settle";
+  if (!(g2Left <= input.issueGraceMs)) return "g2_settle_to_issue";
+  if (!(input.searchReserveMs < input.budgetMs)) return "g2_search_reserve";
+  if (!(preSettle + g2Left + s.marginMs <= input.buyerWaitMs && input.buyerWaitMs <= input.proxyWaitMs && input.proxyWaitMs <= input.drainMs)) return "g3_end_to_end";
+  if (!(s.facilitatorDeadlineMs + s.transportMarginMs <= s.settleWaitMs)) return "facilitator_deadline";
+  return undefined;
+}
+
 /**
  * 今の入口（`pay` で引く）のプロファイル: 上流が x402 で、`pay` が一致し、`entry` も `pay` と同じもの（今の設定では今と同じ結果）。
  * `entry` だけで引くと、`pay: "zusdc", entry: "usdc"` のプロファイルが `/usdc` から zUSDC の注文を作ってしまう（レビュー R-a 1）。

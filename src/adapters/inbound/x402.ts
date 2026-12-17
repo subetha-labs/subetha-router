@@ -25,6 +25,7 @@ import type { GuardedTransport, TransportContext } from "../../net/guarded-fetch
 import type {
   CreateOfferRequest,
   InboundOffer,
+  InboundProfileReply,
   InboundRail,
   PaymentCredential,
   PreflightResult,
@@ -139,6 +140,58 @@ export interface X402InboundOptions {
    * 無ければ（既定）今までと 1 つも変わらない。結果・要求・journal は sink の有無で変わらない。
    */
   readonly diagnostics?: DiagnosticsSink;
+  /**
+   * 自前の facilitator の応答の決まり（版 1。`docs/mainnet-public-i1-design.md` §5.4）の口（`InboundRail.profile`）を持たせる。`requireEntry` と kind `x402` の
+   * 時だけ受ける。`facilitatorUrl` は origin だけ（path・query・userinfo なし）。
+   * - `bearerToken`: verify と settle の要求にだけ `authorization: Bearer` で付ける。付けるのは、送る URL の origin が `facilitatorUrl` の origin と同じで、
+   *   path が `/verify`・`/settle` の時だけ（リダイレクトは追わない）。ほかの要求・診断・例外・戻り値には出さない。
+   * - `verifyTimeoutMs`・`settleTimeoutMs`: 通信の期限（settle は facilitator の期限 + 通信の余裕）。
+   * 応答の本文は上限つきで読み、読み方は core（`src/shared/facilitator-profile.ts`）。
+   */
+  readonly profile?: { readonly bearerToken: string; readonly verifyTimeoutMs: number; readonly settleTimeoutMs: number };
+}
+
+/** 自前の facilitator の応答の本文の上限（bytes）。超えれば本文なし（表では形の崩れ）。 */
+export const PROFILE_RESPONSE_MAX_BYTES = 16 * 1024;
+
+/**
+ * JSON の本文（`JSON.parse` が受けた文字列だけを渡すこと）のどこかの object に、同じ名前の欄が 2 つ以上あるか。名前は解いた値で比べる
+ * （`"a"` と `"a"` は同じ）。外の依存を足さない小さな走査: 文字列の外の `{`・`[`・`}`・`]`・`,`・`:` だけを見る。
+ */
+export function jsonHasDuplicateKeys(text: string): boolean {
+  const stack: (Set<string> | undefined)[] = [];
+  let expectKey = false;
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === '"') {
+      let j = i + 1;
+      while (j < text.length && text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
+      const keys = stack.at(-1);
+      if (expectKey && keys !== undefined) {
+        const key = JSON.parse(text.slice(i, j + 1)) as string;
+        if (keys.has(key)) return true;
+        keys.add(key);
+        expectKey = false;
+      }
+      i = j + 1;
+      continue;
+    }
+    if (c === "{") {
+      stack.push(new Set());
+      expectKey = true;
+    } else if (c === "[") {
+      stack.push(undefined);
+      expectKey = false;
+    } else if (c === "}" || c === "]") {
+      stack.pop();
+      expectKey = false;
+    } else if (c === ",") {
+      expectKey = stack.at(-1) !== undefined;
+    }
+    i += 1;
+  }
+  return false;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -175,6 +228,65 @@ export function createX402Inbound(options: X402InboundOptions): InboundRail {
   }
   /** 印のある offer の写しに許す `extra` の鍵（発行分 + `entry`）。 */
   const markedExtraKeys: readonly string[] = [...issuedExtraKeys, "entry"];
+  // 応答の決まりの口（版 1）: token を付けてよい origin は、組み立ての時に 1 度だけ決める。
+  const profileOptions = options.profile;
+  let tokenOrigin: string | undefined;
+  if (profileOptions !== undefined) {
+    if (requireEntry === undefined || kind !== "x402") throw new Error("x402 inbound: profile requires requireEntry and kind x402");
+    const token: unknown = profileOptions.bearerToken;
+    if (typeof token !== "string" || token === "" || !/^[\x21-\x7e]+$/.test(token)) throw new Error("x402 inbound: profile requires a bearer token");
+    const timeouts = [profileOptions.verifyTimeoutMs, profileOptions.settleTimeoutMs];
+    if (!timeouts.every((value) => Number.isSafeInteger(value) && value > 0)) throw new Error("x402 inbound: profile timeouts must be positive integers");
+    let parsed: URL | undefined;
+    try {
+      parsed = new URL(options.facilitatorUrl);
+    } catch {
+      parsed = undefined;
+    }
+    if (parsed === undefined || parsed.origin === "null" || options.facilitatorUrl.replace(/\/$/, "") !== parsed.origin) throw new Error("x402 inbound: profile requires the facilitator URL to be an origin");
+    tokenOrigin = parsed.origin;
+  }
+
+  /**
+   * 応答の決まりの口の 1 回きりの POST（版 1）。宛先は組み立ての時に決めた origin の `/verify`・`/settle` だけで、token はこの 2 つにだけ付ける
+   * （ほかの要求の `post` は token を持たない）。応答が無い（接続・期限・本文の読み取りの失敗）は `undefined`。投げない。token は戻り値・例外に出さない。
+   */
+  async function profilePost(path: "/verify" | "/settle", offer: InboundOffer, credential: PaymentCredential, context: InboundCallContext | undefined): Promise<InboundProfileReply | undefined> {
+    if (profileOptions === undefined || tokenOrigin === undefined) return undefined;
+    // 宛先は、組み立ての時に確かめた origin と固定の path だけから作る（token を付けてよい宛先が構造で決まる）。
+    const url = `${tokenOrigin}${path}`;
+    const requestText = JSON.stringify({ x402Version: 2, paymentPayload: payloadOf(offer, credential), paymentRequirements: requirementsOf(offer) });
+    const transportContext: TransportContext = { routeId: context?.routeId ?? "-", operation: path === "/verify" ? "facilitator_verify" : "facilitator_settle" };
+    const deadlineMs = path === "/verify" ? profileOptions.verifyTimeoutMs : profileOptions.settleTimeoutMs;
+    let response: Response;
+    try {
+      response = await transport.fetch(
+        url,
+        { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${profileOptions.bearerToken}` }, body: requestText, redirect: "error", signal: AbortSignal.timeout(deadlineMs) },
+        transportContext,
+      );
+    } catch {
+      return undefined;
+    }
+    let read: Awaited<ReturnType<typeof readBoundedBody>>;
+    try {
+      read = await readBoundedBody(response, PROFILE_RESPONSE_MAX_BYTES);
+    } catch {
+      // 本文の読み取りの失敗（接続の切断・期限）は「応答が無い」。
+      return undefined;
+    }
+    // 上限を超えた・UTF-8 でない・JSON でない本文、どこかの深さに同じ名前の欄が 2 つある本文は、本文なし（表では形の崩れ: verify は使えない、
+    // settle は不明）。`JSON.parse` は後の欄を黙って採るので、食い違う答え（`success` が 2 つ など）を表に渡さない。
+    let body: unknown;
+    try {
+      const text = read.ok ? new TextDecoder("utf-8", { fatal: true }).decode(read.bytes) : undefined;
+      const parsed: unknown = text === undefined ? undefined : JSON.parse(text);
+      body = text === undefined || jsonHasDuplicateKeys(text) ? undefined : parsed;
+    } catch {
+      body = undefined;
+    }
+    return { status: response.status, body };
+  }
 
   /**
    * 手元の `to` の検査（設計 credential-handover §5.3、要件 SR-H2 の例外）: `payload.authorization` が object なら、その `to` は address の形で
@@ -417,6 +529,17 @@ export function createX402Inbound(options: X402InboundOptions): InboundRail {
 
     // 手元の署名の検査（この口の実体だけが持つ。facilitator を呼ばない）。
     ...(requireEntry === undefined ? {} : { checkSignature }),
+
+    // 応答の決まりの口（版 1。指定した時だけ）。
+    ...(profileOptions === undefined
+      ? {}
+      : {
+          profile: Object.freeze({
+            version: 1 as const,
+            verify: (offer: InboundOffer, credential: PaymentCredential, context?: InboundCallContext) => profilePost("/verify", offer, credential, context),
+            settle: (offer: InboundOffer, credential: PaymentCredential, context?: InboundCallContext) => profilePost("/settle", offer, credential, context),
+          }),
+        }),
 
     async verify(offer: InboundOffer, credential: PaymentCredential, context?: InboundCallContext): Promise<{ isValid: boolean }> {
       // **1 度だけ直列化**し、証明も送信もこの文字列に束縛する（設計 §4.2）。

@@ -9,7 +9,7 @@
  * - 上流用の署名の値（bearer）は、発行済みの結果（`kind: "issued"`）の `header.value` にだけ現れる。
  */
 
-import type { HandoverConfig } from "../config.js";
+import type { HandoverConfig, MainnetStageTiming } from "../config.js";
 import type { InboundOffer, InboundRail, OfferRefusalDetail } from "../ports/inbound.js";
 import type { EvidenceReader } from "../ports/evidence.js";
 import type { HandoverTempoRail } from "../ports/handover-outbound.js";
@@ -400,6 +400,11 @@ export interface HandoverEvidenceDeps {
   readonly sleep?: (ms: number) => Promise<void>;
   /** 見届けの繰り返しの上限と時計（無い欄は既定の値）。 */
   readonly witness?: Partial<HandoverWitnessSettings>;
+  /**
+   * 各境の時刻の検査（`docs/mainnet-public-i1-design.md` §3 の「動いている間の検査」）の段の時間。必須（合成 `openMainnetRouter` は
+   * `MAINNET_STAGE_TIMING` を渡す）。証拠の道のある core は、これが無い・形の崩れた値なら組み立てない（検査を省いて動かない）。
+   */
+  readonly timing: MainnetStageTiming;
 }
 
 /** 取り込みの見直し（`recheckInclusion`）の結果。 */

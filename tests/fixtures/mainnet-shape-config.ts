@@ -22,6 +22,8 @@ export const TEST_REFUND_CONTACT = "refunds@example.invalid";
 /** この口の受取先（架空）。大文字小文字の混じる英字の hex（EIP-55）で、受取先の比較が小文字に揃えることを試験で確かめられるように。 */
 export const TEST_HANDOVER_RECIPIENT = "0xABcdEFABcdEFabcdEfAbCdefabcdeFABcDEFabCD";
 export const TEST_DEPLOYMENT_ID = "0123456789abcdef0123456789abcdef";
+/** 買い手に示す待ち時間（設計 §3 の G3 を満たす値）。 */
+export const TEST_BUYER_WAIT_MS = 150_000;
 
 /** 試験専用の束。**本番の入口からは渡らない**（`src/` はこの module を import しない）。 */
 export const TEST_MAINNET_SHAPE_CONSTANTS: DeploymentConstants = Object.freeze({
@@ -41,6 +43,7 @@ export function validMainnetRouterRaw(): Json {
     environment: "mainnet",
     routes: {},
     deploymentId: TEST_DEPLOYMENT_ID,
+    timing: { buyerWaitMs: TEST_BUYER_WAIT_MS },
     refunds: { policy: "manual", contact: TEST_REFUND_CONTACT },
     handover: {
       profiles: [
@@ -146,6 +149,7 @@ export function syntheticMainnetRouterConfig(): MainnetRouterConfig {
     refunds: { policy: "manual", contact: TEST_REFUND_CONTACT },
     deploymentId: TEST_DEPLOYMENT_ID,
     inboundDomain: { name: "USD Coin", version: "2", chainId: 8453, verifyingContract: MAINNET_USDC },
+    timing: { buyerWaitMs: TEST_BUYER_WAIT_MS },
   };
 }
 

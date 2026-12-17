@@ -100,6 +100,7 @@ import {
 const ENV = {
   ROUTER_REFUND_OPERATOR_TOKEN: "test-refund-operator-token-0123456789abcdef",
   ROUTER_INBOUND_EVIDENCE_RPC_URL: "https://evidence-rpc.example/v1/test-key",
+  ROUTER_INBOUND_FACILITATOR_TOKEN: "test-inbound-facilitator-token-0123456789abcdef",
 };
 const PUBLIC_ORIGIN = "https://router.example";
 const SIGNER = createRealEvmCapability(generatePrivateKey());

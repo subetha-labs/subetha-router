@@ -17,10 +17,11 @@
 
 import { createHash, randomBytes as cryptoRandomBytes, timingSafeEqual } from "node:crypto";
 
-import { handoverAuthoritativeTermsOf, handoverProfileByEntryOf, handoverProfileOf, type BudgetLimits, type DynamicProfile, type HandoverProfile } from "../config.js";
+import { handoverAuthoritativeTermsOf, handoverProfileByEntryOf, handoverProfileOf, issueReserveMsOf, MAINNET_STAGE_TIMING, preSettleWorkMsOf, type BudgetLimits, type DynamicProfile, type HandoverProfile } from "../config.js";
+import { readSettleReply, readVerifyReply } from "../shared/facilitator-profile.js";
 import { parseUpstreamUrl } from "../net/upstream-url.js";
 import { COMPLETE_TRANSIENT_REASONS, COMPLETE_UNREPORTED_REASONS, InboundOfferError, OFFER_REFUSAL_DETAILS, type InboundOffer, type InboundVerifyResult, type OfferRefusalDetail, type PaymentCredential } from "../ports/inbound.js";
-import type { DestinationOffer } from "../ports/outbound.js";
+import type { DestinationOffer, SigningGuardCheck } from "../ports/outbound.js";
 import type { IssuedCredential, PrivateDiscovery } from "../ports/private-outbound.js";
 import { HANDOVER_BUDGET_RESERVED_EVENT, type Budget, type DynamicReservation } from "./budget.js";
 import type { HandoverTempoRail, IssuedTempoCredential, PreparedTempoTransfer } from "../ports/handover-outbound.js";
@@ -55,14 +56,17 @@ import type {
   HandoverStateResult,
   HandoverStopPoint,
   HandoverUnavailable,
+  HandoverEvidenceDeps,
   MarkedSigningBoundary,
 } from "./handover-types.js";
+import type { EvidenceNotYet, EvidenceReader } from "../ports/evidence.js";
 import { HANDOVER_MAX_HEADER_VALUE_BYTES } from "./handover-vault.js";
 import { fingerprintOf, handoverEntryOf, handoverProjectionOf, isTerminal, stableJson, toPublicStatus, type Intent, type IntentHandover, type PublicStatus } from "./intent.js";
 import { standardCredentialDigest } from "./orchestrator.js";
 import { LedgerDuplicateError, LedgerLifetimeError, LedgerRecordTooLargeError, MAX_QUOTE_LIFETIME_MS, type LedgerQuote } from "./quote-ledger.js";
-import { MarkedRowRefusedError, OutboundSignerChangedError, handoverBindingOf, handoverCreatedPatch, handoverFieldsOf, markedUnpaidHandoverFieldsOf, type IntentStore, type RefundEnv, type RefundStepResult } from "./store.js";
+import { MarkedRowRefusedError, OutboundSignerChangedError, StageDeadlineError, handoverBindingOf, handoverCreatedPatch, handoverFieldsOf, markedUnpaidHandoverFieldsOf, type IntentStore, type RefundEnv, type RefundStepResult } from "./store.js";
 import { issuedCredentialProblemOf } from "../shared/eip3009.js";
+import { pastDeadlineOn, trackedMonotonicClockOf, type TrackedMonotonicClock } from "../shared/monotonic-clock.js";
 import { inboundKeyOf, refundSettlePatch } from "./inbound-key.js";
 import {
   confirmDisplacement,
@@ -113,6 +117,49 @@ const HANDOVER_ENTRY = "handover";
 const GATE_WINDOW_MS = 60_000;
 /** 同時数の拒否の再試行の目安。 */
 const CONCURRENCY_RETRY_MS = 1_000;
+
+/**
+ * 証拠の読み手を段の期限で包む（設計 §3「遅れて届いた結果は捨てる」を、読み手の外の 1 か所で確かめる）。各操作の結果を使う前に、その操作の
+ * `deadlineAt` を、後戻りを見張る時計 `clock`（操作ごとに 1 つ。期限を作る読みも同じ時計で）で確かめ、過ぎていれば（時計が戻っていても）「まだ」
+ * （`budget_exhausted`。探索は不完全、起動の検査は答え無し）に替える。core の外では、合成の起動の検査（`main.ts`）と停止の解除の道具
+ * （`tools/halt-release.ts`）だけが使う。
+ */
+export function stageBoundReaderOf(reader: EvidenceReader, clock: TrackedMonotonicClock): EvidenceReader {
+  const past = (deadlineAt: number): boolean => pastDeadlineOn(clock, deadlineAt);
+  const late: EvidenceNotYet = Object.freeze({ kind: "not_yet", reason: "budget_exhausted" });
+  const bound: EvidenceReader = {
+    identity: reader.identity,
+    startupCheck: async (deadlineAt) => {
+      const result = await reader.startupCheck(deadlineAt);
+      return past(deadlineAt) ? Object.freeze({ ok: false as const, refusal: "no_answer" as const }) : result;
+    },
+    readAnchor: async (kind, deadlineAt) => {
+      const result = await reader.readAnchor(kind, deadlineAt);
+      return past(deadlineAt) ? late : result;
+    },
+    observeTransaction: async (request) => {
+      const result = await reader.observeTransaction(request);
+      return past(request.deadlineAt) ? late : result;
+    },
+    readImplementation: async (request) => {
+      const result = await reader.readImplementation(request);
+      return past(request.deadlineAt) ? late : result;
+    },
+    readAuthorizationState: async (request) => {
+      const result = await reader.readAuthorizationState(request);
+      return past(request.deadlineAt) ? late : result;
+    },
+    searchAuthorizationEvents: async (request) => {
+      const result = await reader.searchAuthorizationEvents(request);
+      return past(request.deadlineAt) ? Object.freeze({ kind: "search" as const, complete: false as const, reason: "budget_exhausted" as const, hints: Object.freeze([]) }) : result;
+    },
+    readCanonicalBlock: async (request) => {
+      const result = await reader.readCanonicalBlock(request);
+      return past(request.deadlineAt) ? late : result;
+    },
+  };
+  return Object.freeze(bound);
+}
 
 /**
  * `orderDigest = sha256("handover-order-v1" ‖ principalId ‖ order)`（設計 §3）。小文字 hex 64 字。
@@ -409,12 +456,13 @@ export function issuedSnapshotOf(outcome: unknown): { readonly name: unknown; re
  * ここは結び付けるだけで、決まりは持たない: 鍵の形は `markedIssuanceIdentityOf`、行の照合は記録の reducer、最後の守りの検査は store、
  * credential の照らし合わせは `issuedCredentialProblemOf`。
  */
-export function markedSigningBoundaryOf(store: IntentStore, paymentId: string): MarkedSigningBoundary {
+export function markedSigningBoundaryOf(store: IntentStore, paymentId: string, extraGuard: readonly SigningGuardCheck[] = []): MarkedSigningBoundary {
   return Object.freeze({
     identity: () => store.markedIssuanceIdentityFor(paymentId),
     recordAuthorization: (sent, statement) => store.recordHandoverAuthorization(paymentId, sent, statement),
-    // 列は必ず 1 つ以上の検査を持つ（store が作る）。署名の口は、渡された列が空・形の違うものなら署名しない。
-    lastGuard: store.signingGuardFor(paymentId),
+    // 列は必ず 1 つ以上の検査を持つ（store が作る）。署名の口は、渡された列が空・形の違うものなら署名しない。`extraGuard` は core が足す
+    // 時刻の検査（設計 §3 の「鍵を呼ぶ」。タスク P-T6）で、store の検査の後に並ぶ。列は署名の口を組む前に、ここで 1 度だけ作る。
+    lastGuard: extraGuard.length === 0 ? store.signingGuardFor(paymentId) : Object.freeze([...store.signingGuardFor(paymentId), ...extraGuard]),
     verifyIssued: async (headerValue: string) => {
       const record = store.handoverSigningRecordOf(paymentId);
       const recorded = store.byPaymentId(paymentId)?.handover;
@@ -443,8 +491,6 @@ const DEFAULT_WITNESS_SCHEDULER: HandoverWitnessScheduler = Object.freeze({
   },
 });
 
-/** facilitator の成功の応答の取引の hash として受ける形（小文字の 32 バイトの hex だけ。ほかの形は成功として扱わない）。 */
-const ACK_TX_HASH = /^0x[0-9a-f]{64}$/;
 
 /**
  * 束縛の行（印のある journal。設計 §2.5）を、買い手の credential から正準の形で作る: アドレスと nonce は小文字にする。数は読み替えない
@@ -469,15 +515,44 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
    * 予算 → `source_acknowledged` → 証拠の確かめ → `source_settled rv:3` → 発行）を書く。無い core は今までどおり（testnet）。
    * 印のある journal の store に、これの無い core を合わせても、行は 1 行も書けない（記録の reducer が、印の無い `created` を拒む）。
    */
-  const evidence = deps.evidence;
-  if (evidence !== undefined) {
+  if (deps.evidence !== undefined) {
     if (!store.marked) throw new Error("the handover evidence path needs a marked journal");
-    const s = evidence.settings;
+    const s = deps.evidence.settings;
     const positive = (value: number): boolean => Number.isSafeInteger(value) && value > 0;
     if (![s.confirmations, s.logWindowBlocks, s.pollMs, s.budgetMs, s.searchReserveMs].every(positive) || s.searchReserveMs >= s.budgetMs) {
       throw new Error("the handover evidence settings must be positive integers with searchReserveMs below budgetMs");
     }
+    // 段の時間（設計 §3）が無い・崩れた証拠の道は組まない（各境の時刻の検査を省いて動かない）。
+    const t: unknown = deps.evidence.timing;
+    if (!isRecord(t) || !Object.keys(MAINNET_STAGE_TIMING).every((key) => positive(t[key] as number))) {
+      throw new Error("the handover evidence path needs the stage timing");
+    }
   }
+  /**
+   * 段の期限を過ぎたか（単調な時計。**遅れて戻った結果を捨てる決まりの 1 か所**: 証拠の読み手の全ての操作・応答の待ち・上流の読み直しが、結果を使う前に
+   * ここで確かめる）。単調な時計の後戻り（前に読んだ値より小さい）を見たら、時計の差として固定する（以後、全ての段が過ぎた扱い = 再起動まで）。
+   */
+  const stageClock = trackedMonotonicClockOf(
+    () => deps.evidence?.monotonicNow() ?? performance.now(),
+    () => note?.("handover clock check: the monotonic clock went backwards; new settlements and evidence-dependent reconciliation stop until restart"),
+  );
+  const monotonicRead = (): number | undefined => stageClock.read();
+  const pastStageDeadline = (deadlineAt: number): boolean => pastDeadlineOn(stageClock, deadlineAt);
+  /**
+   * この core の単調な時計の読みは、全てこの 2 つ（と `pastStageDeadline`）を通す（期限を作る・比べるの全て。`monotonicNow` を直に読まない）。
+   * 後戻りを見た後は、作る期限は全て過ぎている（-∞）、比べれば全て達している。
+   */
+  const stageNow = (): number => monotonicRead() ?? Number.NEGATIVE_INFINITY;
+  const stageReached = (at: number): boolean => {
+    const read = monotonicRead();
+    return read === undefined || read >= at;
+  };
+  /**
+   * 証拠の読み手を、段の期限で包む（結果を使う前に `pastStageDeadline`）。期限を過ぎて戻った結果は「まだ」（`budget_exhausted`）に替える
+   * （観測・anchor・探索・状態・正規の block・実装・起動の検査の全て）。読み手が自分で同じ決まりを守ることには頼らない。
+   */
+  const evidence: HandoverEvidenceDeps | undefined =
+    deps.evidence === undefined ? undefined : Object.freeze({ ...deps.evidence, reader: stageBoundReaderOf(deps.evidence.reader, stageClock) });
   /**
    * 印のある journal の store に、証拠の道の無い core（合成が読み手を渡さなかった）。**この core の中で**断る（合成の包みだけに頼らない）: 注文を作る・
    * 支払いを受ける入口（`open`・`purchase`）は、行を書く前・外を呼ぶ前に `inbound_unavailable` を返す。束縛の後に止まった注文への同じ credential の再送も
@@ -488,6 +563,76 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
    */
   const evidenceMissing = store.marked && evidence === undefined;
   const sleep = evidence?.sleep ?? ((ms: number): Promise<void> => new Promise((resolve) => void setTimeout(resolve, ms)));
+  /**
+   * 各境の時刻の検査（`docs/mainnet-public-i1-design.md` §3。印のある journal の注文だけ）。時計は 2 つで、役目を分ける:
+   * - **単調な時計**（`evidence.monotonicNow`。読み手の期限と同じ）: 段の経過と期限（verify・settle の待ち、署名の段）。遅れて戻った結果はこれで捨てる。
+   * - **壁の時計**（`now`）: 注文の期限（`acceptBy`・`issueBy`・offer の期限）。authorization の有効期間は chain の時刻（anchor）と比べる。
+   * 2 つの時計の差（起動からの経過の違い）が許容を越えたら（進み・戻りとも）、その時から新しい決済を始めない（解くのは再起動）。
+   */
+  const timing = evidence?.timing;
+  /** 応答の待ちの期限（証拠の道の無い core では使わない。表の読み方は印のある注文だけ）。 */
+  const responseTiming = timing ?? MAINNET_STAGE_TIMING;
+  // 起動の時の読み（単調な時計の後戻りの床も、ここから始まる）。
+  const clockBase = evidence === undefined ? undefined : { wall: now(), mono: monotonicRead() ?? Number.NaN };
+  let clockBroken = false;
+  /** 時計の差（証拠の道のある core だけ）。一度越えたら戻らない。単調な時計の後戻り（`monotonicRead`）も同じ扱い。 */
+  const clockSkewed = (): boolean => {
+    if (timing === undefined || evidence === undefined || clockBase === undefined) return false;
+    if (clockBroken) return true;
+    const wall = now() - clockBase.wall;
+    const at = monotonicRead();
+    const mono = at === undefined ? Number.NaN : at - clockBase.mono;
+    if (!Number.isFinite(wall) || !Number.isFinite(mono) || mono < 0 || Math.abs(wall - mono) > timing.clockSkewToleranceMs) {
+      clockBroken = true;
+      note?.("handover clock check: the wall clock and the monotonic clock disagree beyond the tolerance; new settlements stop until restart");
+    }
+    return clockBroken;
+  };
+  /**
+   * 期限つきの札（単調な時計）: `work` の結果を、`ms` の内に戻った時だけ返す。期限を過ぎて戻った結果・期限までに戻らない結果は `late`（捨てる）。
+   * `work` そのものは止めない（通信は adapter の期限で切れる）。待ちの timer は結果が戻れば外す。`work` が投げた時は値 `undefined`。
+   */
+  const withinStage = async <T>(ms: number, work: () => Promise<T>): Promise<{ readonly kind: "on_time"; readonly value: T | undefined } | { readonly kind: "late" }> => {
+    const startedAt = monotonicRead();
+    if (startedAt === undefined) return { kind: "late" };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<"expired">((resolve) => {
+      timer = setTimeout(() => resolve("expired"), ms);
+      timer.unref?.();
+    });
+    try {
+      const outcome = await Promise.race([work().then((value): { value: T | undefined } => ({ value }), (): { value: T | undefined } => ({ value: undefined })), expired]);
+      if (outcome === "expired") return { kind: "late" };
+      if (pastStageDeadline(startedAt + ms)) return { kind: "late" };
+      return { kind: "on_time", value: outcome.value };
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
+  /**
+   * settle を呼ぶ直前の chain の時刻の検査（設計 §3。`timing` のある core だけ）。新しい `latest` の anchor を読み、束縛の行の authorization の
+   * 有効期間と比べる: `validAfter < anchor の時刻`（等しい時は不可）、`validBefore − anchor の時刻 ≥ settle の待ち + 余裕`。満たさなければ理由（固定の語）。
+   * anchor が読めない・期限を過ぎて戻った時は `source_time_unverified`（決済を始めない）。時計の差は `clock_check_failed`。
+   */
+  const settleTimeRefusalOf = async (bound: { readonly validAfter: string; readonly validBefore: string }): Promise<string | undefined> => {
+    if (timing === undefined || evidence === undefined) return undefined;
+    if (clockSkewed()) return "clock_check_failed";
+    const read = await withinStage(timing.anchorReadMs, () => evidence.reader.readAnchor("latest", stageNow() + timing.anchorReadMs));
+    const anchor = read.kind === "on_time" && isRecord(read.value) && read.value.kind === "anchor" ? read.value.anchor : undefined;
+    if (anchor === undefined || typeof anchor.timestamp !== "bigint") return "source_time_unverified";
+    if (clockSkewed()) return "clock_check_failed";
+    let validAfter: bigint;
+    let validBefore: bigint;
+    try {
+      validAfter = BigInt(bound.validAfter);
+      validBefore = BigInt(bound.validBefore);
+    } catch {
+      return "approval_expired";
+    }
+    if (!(validAfter < anchor.timestamp)) return "approval_expired";
+    if (validBefore - anchor.timestamp < BigInt(Math.ceil((timing.settleWaitMs + timing.marginMs) / 1000))) return "approval_expired";
+    return undefined;
+  };
   /** 注文の時点の設定の指紋（印のある journal の配備でも同じ作り。印と署名者は、控えの行を読む所 `unpaidFieldsOf` が 1 か所で求める）。 */
   const termsFingerprintOf = (profile: HandoverProfile): string => fingerprintOf(handoverAuthoritativeTermsOf(profile, handover));
   /** 未払いの注文の控えの行を読む（印のある journal の配備は、印と署名者のある行だけ: 印の無い core が作った控えの注文は読めない注文）。 */
@@ -617,6 +762,9 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
         if (view.handover === undefined || view.handover.artifact !== "stored") return { kind: "handover_credential_expired", view };
         // 取り直し（設計 §6.3・§7）: 保管を読み、sha256 が記録と一致したときだけ値を返す。無い・壊れている → 固定の応答（再署名しない）。
         {
+          // 印のある journal の注文（設計 §2.4、タスク P-T6）: 発行の行が、journal の追記の失敗なく控えまで進んでいる時だけ公開する（失敗・遅れ・不確かな
+          // 控えの間は、保管を読まない）。再起動の後は、起動が控えを journal の最後まで進めるので公開できる。
+          if (store.marked && !store.markedIssuedRowSynced(intent.paymentId)) return { kind: "handover_credential_unavailable", view };
           const stored = readStored(intent);
           return stored === undefined ? { kind: "handover_credential_unavailable", view } : issuedResultOf(intent, stored.headerName, stored.headerValue, stored.expiresAtMs);
         }
@@ -736,13 +884,17 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
       if (!host.ok) return refuse({ kind: "rate_limited", reason: host.reason, retryAfterMs: retryAfterOf(host.reason, now()) });
       const read = await withLease(host.lease, async (): Promise<{ readonly offers: readonly DestinationOffer[]; readonly challenge: unknown } | undefined> => {
         await stop("order_before_discover");
-        try {
-          const found = await (mppRail === undefined ? outbound.discover(profile.profileId, { url: parsed.url, method: "GET" }) : mppRail.discover(profile.profileId, { url: parsed.url, method: "GET" }));
-          const discovered = found.offers;
-          return Array.isArray(discovered) ? { offers: discovered, challenge: found.challenge } : undefined;
-        } catch {
-          return undefined;
-        }
+        const discoverOnce = async (): Promise<{ readonly offers: readonly DestinationOffer[]; readonly challenge: unknown } | undefined> => {
+          try {
+            const found = await (mppRail === undefined ? outbound.discover(profile.profileId, { url: parsed.url, method: "GET" }) : mppRail.discover(profile.profileId, { url: parsed.url, method: "GET" }));
+            const discovered = found.offers;
+            return Array.isArray(discovered) ? { offers: discovered, challenge: found.challenge } : undefined;
+          } catch {
+            return undefined;
+          }
+        };
+        // 印のある journal の配備（設計 §3）: 最初の読み取りも、読み直しと同じ段の期限（`upstreamReadMs`、単調な時計）の内に戻った時だけ使う。
+        return evidence === undefined ? discoverOnce() : withinStage(responseTiming.upstreamReadMs, discoverOnce).then((answer) => (answer.kind === "on_time" ? answer.value : undefined));
       });
       if (read === undefined) return refuse({ kind: "upstream_failed", reason: "offer_unavailable" });
       const offers = read.offers;
@@ -1041,6 +1193,9 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
     if (preflight !== undefined) return refused(preflight);
     // (d) 受付の期限と設定の指紋。
     if (!(recorded.acceptBy > 0) || now() >= recorded.acceptBy) return refused("order_expired");
+    // 印のある journal の注文（設計 §3 の「購入を受ける」）: `acceptBy` までの残りが「決済の前の仕事」に足りなければ断る（何も動いていない）。
+    // 時計の差が許容を越えた後は、新しい決済を始めない。
+    if (timing !== undefined && (clockSkewed() || recorded.acceptBy - now() < preSettleWorkMsOf(timing))) return refused("order_expired");
     const profile = currentProfileOf(recorded);
     if (profile === undefined) return refused("quote_changed");
     return { ok: true, profile, validBefore };
@@ -1129,14 +1284,17 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
       return undelivered("offer_unavailable");
     }
     const target = { url: parsed.url, method: "GET" } as const;
-    const discovered = await withLease(host.lease, async (): Promise<PrivateDiscovery | undefined> => {
-      try {
-        const found = await (mppRail === undefined ? outbound.discover(profile.profileId, target) : mppRail.discover(profile.profileId, target));
-        return isRecord(found) && Array.isArray(found.offers) ? found : undefined;
-      } catch {
-        return undefined;
-      }
-    });
+    const rereadOnce = (): Promise<PrivateDiscovery | undefined> =>
+      withLease(host.lease, async (): Promise<PrivateDiscovery | undefined> => {
+        try {
+          const found = await (mppRail === undefined ? outbound.discover(profile.profileId, target) : mppRail.discover(profile.profileId, target));
+          return isRecord(found) && Array.isArray(found.offers) ? found : undefined;
+        } catch {
+          return undefined;
+        }
+      });
+    // 印のある journal の注文（設計 §3）: 読み直しの結果は、段の期限（`upstreamReadMs`、単調な時計）の内に戻った時だけ使う。
+    const discovered = evidence === undefined ? await rereadOnce() : await withinStage(responseTiming.upstreamReadMs, rereadOnce).then((answer) => (answer.kind === "on_time" ? answer.value : undefined));
     if (discovered === undefined) return undelivered("offer_unavailable");
     const approved = stableJson(recorded.upstreamOffer);
     if (!discovered.offers.some((candidate) => stableJson(candidate) === approved)) return undelivered("offer_changed");
@@ -1173,12 +1331,28 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
     if (source === undefined || typeof txRef !== "string" || txRef === "" || typeof eventId !== "string" || eventId === "") return undelivered("handover_inbound_identity_missing");
     // 印のある journal の注文: 発行の同一性は、束縛の行の authorization から作る鍵（取引の hash を含まない: 載り直しをまたいで 1 つ。
     // `docs/mainnet-public-i1-design.md` §2.5、タスク P-T4c）。束縛の記録が無ければ発行しない。testnet の journal は今までどおり。
-    const boundary = store.marked ? markedSigningBoundaryOf(store, paymentId) : undefined;
+    // 署名の段の期限（単調な時計）。鍵を呼ぶ時の検査（最後の守り）が読む。署名の口を組む前に、守りの列へ足す（タスク P-T4c の順）。
+    let signDeadline: number | undefined;
+    const timeGuard: SigningGuardCheck[] =
+      timing === undefined || evidence === undefined
+        ? []
+        : [
+            Object.freeze({
+              name: "issue_time",
+              // 設計 §3 の「鍵を呼ぶ」: この段の期限の内、`issueBy` の前、時計の差が許容の内。どれも同期に読む（待ちを挟まない）。
+              holds: (): boolean => signDeadline !== undefined && !clockSkewed() && !stageReached(signDeadline) && now() < recorded.issueBy,
+            }),
+          ];
+    const boundary = store.marked ? markedSigningBoundaryOf(store, paymentId, timeGuard) : undefined;
     const inboundIdentity = boundary === undefined ? `${profile.sourceRail}|${source.network}|${txRef}|${eventId}` : boundary.identity();
     if (inboundIdentity === undefined) return undelivered("handover_inbound_identity_missing");
 
     // 4. 発行の予約（注文ごと + 受信支払いごと。行を fsync してから署名へ）。ここから先の失敗は全て `unknown`。
-    const reserved = await store.reserveHandoverIssuance(paymentId, recorded.orderDigest, inboundIdentity);
+    // 印のある journal の注文（設計 §3 の「予約を書く」）: 予約の行を**書き始める直前**（store の列の順が来た時）に、`issueBy` までに署名の取り置きが
+    // 残っていること・時計の差が許容の内であること。満たさなければ予約しない（`paid_undelivered`）。書き始めた予約は見捨てない（結果は書かれた行に従う）。
+    const reserveOnTime = timing === undefined ? undefined : (): boolean => !clockSkewed() && recorded.issueBy - now() >= timing.signReserveMs;
+    const reserved = await store.reserveHandoverIssuance(paymentId, recorded.orderDigest, inboundIdentity, reserveOnTime);
+    if (reserved === "late") return undelivered("approval_expired");
     // 返金の保留（`docs/refund-design.md` §6.3）: 予約していない = 署名は作られていない。未発行の終端にする（`unknown` ではない）。
     if (reserved === "held") return undelivered("refund_hold");
     if (reserved === "collision") return unknown("handover_issuance_duplicate", "none");
@@ -1232,6 +1406,8 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
       }
       if (issued.expiresAtMs - now() < tempoLimits.minCredentialLifetimeMs) return unknown("handover_credential_lifetime");
     } else {
+      // 署名の段の期限は、署名の口を呼ぶ直前から（記録の書き込みの遅れも、この段に数える）。
+      if (evidence !== undefined && timing !== undefined) signDeadline = stageNow() + timing.signReserveMs;
       try {
         const outcome = await outbound.issueCredential({
           profileId: profile.profileId,
@@ -1287,10 +1463,26 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
     }
     await stop("issue_after_vault_put", paymentId);
     let written: "recorded" | "unavailable" | "uncertain";
-    try {
-      written = await store.recordHandoverIssued(paymentId, { headerName: issued.name, headerSha256: put.headerSha256, expiresAtMs: issued.expiresAtMs, storedBytes: put.storedBytes, ...(signingDigest === undefined ? {} : { signingDigest }) });
-    } catch {
-      written = "uncertain";
+    const issuedRow = { headerName: issued.name, headerSha256: put.headerSha256, expiresAtMs: issued.expiresAtMs, storedBytes: put.storedBytes, ...(signingDigest === undefined ? {} : { signingDigest }) };
+    if (evidence !== undefined) {
+      // 印のある journal の注文（設計 §2.4「書き込みの遅れ」）: 発行の行の書き込みを見捨てない（止めない）。待つのは取り置きの間だけで、過ぎたら
+      // 「不確か」として答える（保管のファイルは残す。書き込みが後で終われば、結果は書かれた行と控えに従う）。
+      const writing = store.recordHandoverIssued(paymentId, issuedRow).catch((): "uncertain" => "uncertain");
+      const answer = await withinStage(responseTiming.issueWriteReserveMs, () => writing);
+      written = answer.kind === "on_time" ? (answer.value ?? "uncertain") : "uncertain";
+      // 遅れて書き終わった行（取り置きを過ぎた）: 応答は「不確か」のまま。書けた時は、保管の期限の timer をここで立てる（取り直しや再起動を待たずに、
+      // 期限で保管から消える）。
+      if (answer.kind === "late") {
+        void writing.then((late) => {
+          if (late === "recorded") scheduleExpiry(paymentId, issued.expiresAtMs);
+        });
+      }
+    } else {
+      try {
+        written = await store.recordHandoverIssued(paymentId, issuedRow);
+      } catch {
+        written = "uncertain";
+      }
     }
     if (written === "uncertain") {
       // 行が disk に届いたかは分からない: **保管のファイルを消さない**。署名を返さず、実行を閉じる（帰結は再起動の照合が、残った行とファイルの組で決める）。
@@ -1315,6 +1507,13 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
     await reportComplete(paymentId);
     const issuedIntent = store.byPaymentId(paymentId);
     if (issuedIntent === undefined || issuedIntent.status !== "credential_issued") return { result: stateNow(paymentId), stored: true };
+    // 印のある journal の注文（設計 §2.4: 行の同期 → 控えの同期 → 戻れない動き）: credential の公開（この応答）は、公開の直前に、発行の行が journal の
+    // 追記の失敗なく控えまで進んでいる時だけ。届かなければ公開しない（保管のファイルは残す。帰結は控えと再起動の照合が決める）。
+    // （印のある journal の store は、証拠の道の無い core では購入を受けないので、ここに来るのは証拠の道のある core だけ。）
+    if (evidence !== undefined && !store.markedIssuedRowSynced(paymentId)) {
+      note?.(`handover issued row is not covered by the progress checkpoint (paymentId=${paymentId}); the credential is not published`);
+      return { result: unrecordedUnknown(paymentId, "handover_issue_record_unknown", "reserved"), stored: true };
+    }
     return { result: issuedResultOf(issuedIntent, issued.name, issued.value, issued.expiresAtMs), stored: true };
   }
 
@@ -1536,8 +1735,8 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
    * - 観測に使える時間（`budgetMs − searchReserveMs`）を過ぎたら、最初の hash が読めなくても探索へ進む（`search: "now"`）。
    * - **探索の取り分を守る**: 観測の段（`if_unrelated`）の確かめに渡す期限は、観測に使える時間の終わり（`observeUntil`）まで。全体の期限は渡さない
    *   （遅い読み取りが、探索の取り分を食わない）。観測の段の中の探索が、その期限に切られて不完全で終わった時は、探索の段（全体の期限）でやり直す。
-   *   期限を過ぎて返った**成功**の読み取りを捨てるのは読み手と応答の表の仕事（タスク P-T6）。ここは期限を渡すだけ。`search: "now"` の 1 回の確かめの中の
-   *   最初の観測には、別の期限を渡せない（確かめは 1 つの期限を取る）。
+   *   期限を過ぎて返った読み取り（成功を含む）は、読み手を包む `stageBoundReaderOf` が「まだ」に替える（タスク P-T6。結果を使う前の 1 か所）。
+   *   `search: "now"` の確かめの中の最初の観測は、観測に使える時間の終わり（`observeUntil`）までに縛る（`originalDeadlineAt`）。
    * - 全体の時間（`budgetMs`）が尽きても「まだ」なら、諦める（`recheck_pending`）。回数にも上限を置く（時計が進まなくても終わる）。
    * - 停止（X）を見たら、**何も待たずに**停止の柵を立てる（`store.raiseHaltBarrier`）。止める行の追記は呼ぶ側が続けて行う（`recordHalt`）が、その追記が
    *   列に並んでいる間に、別の注文の書きかけの行が書き終わって鍵へ進めるので、柵が先。
@@ -1549,8 +1748,8 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
    */
   async function displacementWithin(ref: OrderRef, recorded: MarkedInclusion, until?: number): Promise<"displaced" | "pending" | "halted"> {
     if (evidence === undefined) return "pending";
-    const { reader, settings, monotonicNow } = evidence;
-    const deadlineAt = Math.min(monotonicNow() + settings.budgetMs, until ?? Number.POSITIVE_INFINITY);
+    const { reader, settings } = evidence;
+    const deadlineAt = Math.min(stageNow() + settings.budgetMs, until ?? Number.POSITIVE_INFINITY);
     let outcome: Awaited<ReturnType<typeof confirmDisplacement>>;
     try {
       outcome = await confirmDisplacement(reader, settlementExpectationOf(ref, { confirmations: settings.confirmations, logWindowBlocks: settings.logWindowBlocks }), { transaction: recorded.txRef, blockNumber: BigInt(recorded.blockNumber), blockHash: recorded.blockHash }, deadlineAt);
@@ -1567,31 +1766,34 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
 
   async function confirmWithinBudget(ref: OrderRef, transaction: string, firstSearch: "if_unrelated" | "now", until?: number): Promise<Exclude<SettlementOutcome, { kind: "pending" }> | { readonly kind: "gave_up" } | undefined> {
     if (evidence === undefined) return undefined;
-    const { reader, settings, monotonicNow } = evidence;
-    const startedAt = monotonicNow();
+    const { reader, settings } = evidence;
+    const startedAt = stageNow();
     // `until`（見届けの注文ごとの期限。タスク P-T5c）があれば、その時刻で頭打ち（探索の取り置きも同じ幅だけ前へ）。
     const deadlineAt = Math.min(startedAt + settings.budgetMs, until ?? Number.POSITIVE_INFINITY);
     const observeUntil = deadlineAt - settings.searchReserveMs;
     if (deadlineAt <= startedAt) return { kind: "gave_up" };
     const maxAttempts = Math.ceil(settings.budgetMs / settings.pollMs) + 2;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      const search = firstSearch === "now" || monotonicNow() >= observeUntil ? "now" : "if_unrelated";
+      const search = firstSearch === "now" || stageReached(observeUntil) ? "now" : "if_unrelated";
       const until = search === "now" ? deadlineAt : observeUntil;
       let outcome: SettlementOutcome;
       try {
-        outcome = await confirmSettlement(reader, settlementExpectationOf(ref, { confirmations: settings.confirmations, logWindowBlocks: settings.logWindowBlocks }), { transaction, deadlineAt: until, search });
+        // 探索の段（`search: "now"`）でも、最初の hash の観測は観測の段の終わりまで（探索の取り分を食わない。P-T6 の段の期限）。観測の段が終わって
+        // いれば、最初の hash を観測せずに探索から始める。
+        const original = search === "now" && stageReached(observeUntil) ? "skip" : "observe";
+        outcome = await confirmSettlement(reader, settlementExpectationOf(ref, { confirmations: settings.confirmations, logWindowBlocks: settings.logWindowBlocks }), { transaction, deadlineAt: until, search, originalDeadlineAt: observeUntil, original });
       } catch {
         return undefined;
       }
       if (outcome.kind === "halt") store.raiseHaltBarrier();
       // 観測の段の期限に切られた探索（不完全）は、結果にしない: 探索の段でやり直す。
-      const cutByPhase = search !== "now" && outcome.kind === "unresolved" && outcome.code === "search_incomplete" && monotonicNow() >= observeUntil;
+      const cutByPhase = search !== "now" && outcome.kind === "unresolved" && outcome.code === "search_incomplete" && stageReached(observeUntil);
       if (outcome.kind !== "pending" && !cutByPhase) return outcome;
-      const at = monotonicNow();
-      if (at >= deadlineAt) return { kind: "gave_up" };
+      const at = stageNow();
+      if (stageReached(deadlineAt)) return { kind: "gave_up" };
       await sleep(Math.max(1, Math.min(settings.pollMs, (search === "now" ? deadlineAt : observeUntil) - at)));
       // 待った後に時間が残っていなければ、読みに行かない（期限の切れた読み取りの「読めない」を、探索の不完全と取り違えない）。
-      if (monotonicNow() >= deadlineAt) return { kind: "gave_up" };
+      if (stageReached(deadlineAt)) return { kind: "gave_up" };
     }
     return { kind: "gave_up" };
   }
@@ -1640,9 +1842,22 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
       // （`recheck_pending` は証拠の core が返す符号ではない: 上の `gave_up` の時に、ここが使う。）
       return outcome.code === "search_incomplete" || outcome.code === "search_candidate_pending" ? unfinished(outcome.code) : unresolvedWith(outcome.code);
     }
+    // 購入の流れ（設計 §3 の「`source_settled` を書く」）: **書き始める直前**（store の列の順が来た時）に、発行までの取り置き（読み直し・発行の書き込み・
+    // 署名）が `issueBy` までに残っていて、時計の差が許容の内であること。満たさなければ書かない（注文は `source_acknowledged` のまま = 未解決。決着は
+    // 見届けが証拠から決める）。
+    const settledPayload = settledPayloadOf(outcome.evidence, ref);
     try {
-      await write("source_settled", settledPayloadOf(outcome.evidence, ref));
+      if (mode === "purchase" && timing !== undefined) {
+        const issueBy = store.byPaymentId(paymentId)?.handover?.issueBy;
+        await store.append(paymentId, "source_settled", settledPayload, () => !clockSkewed() && typeof issueBy === "number" && issueBy - now() >= issueReserveMsOf(timing));
+      } else {
+        await write("source_settled", settledPayload);
+      }
     } catch (error) {
+      if (error instanceof StageDeadlineError) {
+        note?.(`source_settled was not written: no issuance reserve is left (paymentId=${paymentId}); answering unresolved`);
+        return false;
+      }
       if (error instanceof MarkedRowRefusedError) {
         // 1 バイトも書いていない。発行してよい条件が止めた（別の注文が見た停止・返金の保留など）か、行が記録と合わない。
         return stopWith({ outcome: "unknown", reason: error.violation === "issuance_blocked" ? (store.markedHalted ? "source_evidence_assumption" : "handover_issuance_blocked") : "source_evidence_refused" });
@@ -1784,7 +1999,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
         if (limit !== undefined) {
           if (examined >= limit) break;
           const waiting = witnessBackoff.get(paymentId);
-          if (waiting !== undefined && waiting.nextAt > evidence.monotonicNow()) continue;
+          if (waiting !== undefined && !stageReached(waiting.nextAt)) continue;
         }
         const orderDigest = store.byPaymentId(paymentId)?.handover?.orderDigest;
         if (orderDigest === undefined) continue;
@@ -1821,7 +2036,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
         );
         // 巡回の中: 済まなかった注文は、見届けと同じ後回しに入れる（済んだ注文は後回しから外す）。
         if (limit !== undefined) {
-          if (store.openObservations.includes(paymentId)) noteWitness(paymentId, witnessed?.progressed === true ? witnessed : { progressed: false, halted: false, escalated: witnessed?.escalated === true, recheckComplete: false, observed: false, journalFailed: false }, evidence.monotonicNow());
+          if (store.openObservations.includes(paymentId)) noteWitness(paymentId, witnessed?.progressed === true ? witnessed : { progressed: false, halted: false, escalated: witnessed?.escalated === true, recheckComplete: false, observed: false, journalFailed: false }, stageNow());
           else witnessBackoff.delete(paymentId);
         }
       }
@@ -1845,6 +2060,22 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
    * （読んだ値は、その場の 1 回の行の書き込みにだけ使う）。
    */
   const witnessBackoff = new Map<string, { readonly failures: number; readonly nextAt: number }>();
+  /**
+   * 共通の決着の読みの、壁の時計に頼らない下限（タスク P-T5c の持ち越し。P-T6 で閉じる）。壁の時計の `validBefore` は前の絞り込みでしかなく、決めるのは
+   * 確定の anchor の時刻（`witnessReconciliation` の `not_due`）。壁の時計が後ろへ跳んでも、`validBefore` の前と見える注文を、単調な時計で
+   * `maxBackoffMs` ごとに 1 度は読む（初めて見た時から数える）。プロセスの記憶（再起動で空から）。
+   */
+  const witnessChainCheckAt = new Map<string, number>();
+  const chainCheckDue = (paymentId: string): boolean => {
+    const last = witnessChainCheckAt.get(paymentId);
+    if (last === undefined) {
+      witnessChainCheckAt.set(paymentId, stageNow());
+      return false;
+    }
+    return stageReached(last + witnessSettings.maxBackoffMs);
+  };
+  /** 共通の決着を読みに行ってよいか（壁の時計の前の絞り込み、または上の下限）。 */
+  const reconciliationDue = (paymentId: string): boolean => validBeforePassed(paymentId) || chainCheckDue(paymentId);
 
   interface WitnessStep {
     /** 行を 1 つ以上書いた。 */
@@ -1893,7 +2124,8 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
   function witnessDue(paymentId: string): boolean {
     const order = store.markedOrderOf(paymentId);
     if (order === undefined || order.bound === undefined) return false;
-    if (order.reconciled === undefined && (order.rows.includes("source_settled") || validBeforePassed(paymentId))) return true;
+    if (order.reconciled !== undefined) witnessChainCheckAt.delete(paymentId);
+    if (order.reconciled === undefined && (order.rows.includes("source_settled") || reconciliationDue(paymentId))) return true;
     return closingReasonOf(paymentId) !== undefined;
   }
 
@@ -1917,12 +2149,12 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
     const step = (halted = false): WitnessStep => ({ progressed, halted, escalated, recheckComplete, observed, journalFailed });
     const ref = orderRefOf(paymentId);
     if (closed || evidence === undefined || ref === undefined) return step();
-    const { reader, settings, monotonicNow } = evidence;
+    const { reader, settings } = evidence;
     const expectation = settlementExpectationOf(ref, { confirmations: settings.confirmations, logWindowBlocks: settings.logWindowBlocks });
     // 注文ごとの全体の期限（1 つの注文の見届けは、確定の確かめ・取り込みの見直し・共通の決着を合わせて `budgetMs` まで）。過ぎたら chain を読まない
     // （「まだ」: 何も書かない。行だけで決まる閉じる行は書く）。
-    const orderDeadline = monotonicNow() + settings.budgetMs;
-    const timeLeft = (): boolean => monotonicNow() < orderDeadline;
+    const orderDeadline = stageNow() + settings.budgetMs;
+    const timeLeft = (): boolean => !stageReached(orderDeadline);
     const halt = async (seen: AssumptionHalt): Promise<WitnessStep> => {
       // 柵が先（何も待たずに）。止める行は store の 1 つの操作（柵 → 印 → 行）。
       store.raiseHaltBarrier();
@@ -1978,7 +2210,8 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
     order = store.markedOrderOf(paymentId);
     // `force`: 回復の柵の (c) の確かめ直し。壁の時計が `validBefore` の前でも 1 度だけ読む（確定の anchor の状態の読み取りが、実装の確かめを含む。
     // 前のプロセスの観測が見たかもしれない崩れを、ここで見直す。期限の前なら `not_due` で何も書かない）。
-    if (order !== undefined && order.reconciled === undefined && (validBeforePassed(paymentId) || hint !== undefined || force || inclusionRecovery) && timeLeft()) {
+    if (order !== undefined && order.reconciled === undefined && (reconciliationDue(paymentId) || hint !== undefined || force || inclusionRecovery) && timeLeft()) {
+      witnessChainCheckAt.set(paymentId, stageNow());
       const known = [...new Set([...(hint === undefined ? [] : [hint]), ...(order.alias === undefined ? [] : [order.alias.txRef]), ...order.aliases, ...order.identities])];
       let seen: Awaited<ReturnType<typeof witnessReconciliation>>;
       try {
@@ -2094,7 +2327,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
       const ordinaryDue = (paymentId: string): boolean => {
         if (store.openObservations.includes(paymentId)) return false;
         const waiting = witnessBackoff.get(paymentId);
-        return !(waiting !== undefined && waiting.nextAt > evidence.monotonicNow()) && witnessDue(paymentId);
+        return !(waiting !== undefined && !stageReached(waiting.nextAt)) && witnessDue(paymentId);
       };
       // 公平さ: ふつうの列に見てよい注文があれば、巡回の上限の半分（切り上げ）をふつうの列に取っておく。上限が 1 の時は、確かめ直しとふつうの列を
       // 巡回ごとに交互にする（どちらも飢えない）。ふつうの列が空なら、確かめ直しが上限まで使う。
@@ -2115,7 +2348,7 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
         if (!ordinaryDue(paymentId)) continue;
         examined += 1;
         const seen = await witnessOrder(paymentId);
-        noteWitness(paymentId, seen, evidence.monotonicNow());
+        noteWitness(paymentId, seen, stageNow());
         if (seen?.progressed === true) progressed += 1;
         // 前提の崩れを見たら、この巡回はここまで（同じ崩れを注文ごとに読み直さない）。
         if (seen?.halted === true) break;
@@ -2173,9 +2406,9 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
     if (typeof network !== "string" || typeof inboundKey !== "string" || !inboundKey.startsWith(`${network}|`)) return { ok: false, code: "malformed" };
     const transaction = inboundKey.slice(network.length + 1);
     if (inboundKeyOf(network, transaction) !== inboundKey) return { ok: false, code: "malformed" };
-    const { reader, settings, monotonicNow, deploymentId } = evidence;
+    const { reader, settings, deploymentId } = evidence;
     if (reader.identity.network !== network) return { ok: false, code: "out_of_scope" };
-    const deadlineAt = monotonicNow() + settings.budgetMs;
+    const deadlineAt = stageNow() + settings.budgetMs;
     const halted = async (paymentId: string, seen: AssumptionHalt): Promise<{ readonly ok: false; readonly code: "halted" }> => {
       store.raiseHaltBarrier();
       await recordHalt(paymentId, seen);
@@ -2296,15 +2529,18 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
     }
     const mppRail = profile.rail === "mpp" ? deps.outboundMpp : undefined;
     if (profile.rail === "mpp" && (mppRail === undefined || handover.tempo === undefined)) return notSent("offer_unavailable");
-    const read = await withLease(host.lease, async (): Promise<{ readonly offers: readonly DestinationOffer[]; readonly challenge: unknown } | undefined> => {
-      try {
-        const found = await (mppRail === undefined ? outbound.discover(profile.profileId, { url: parsed.url, method: "GET" }) : mppRail.discover(profile.profileId, { url: parsed.url, method: "GET" }));
-        const discovered = found.offers;
-        return Array.isArray(discovered) ? { offers: discovered, challenge: found.challenge } : undefined;
-      } catch {
-        return undefined;
-      }
-    });
+    const rereadOnce = (): Promise<{ readonly offers: readonly DestinationOffer[]; readonly challenge: unknown } | undefined> =>
+      withLease(host.lease, async (): Promise<{ readonly offers: readonly DestinationOffer[]; readonly challenge: unknown } | undefined> => {
+        try {
+          const found = await (mppRail === undefined ? outbound.discover(profile.profileId, { url: parsed.url, method: "GET" }) : mppRail.discover(profile.profileId, { url: parsed.url, method: "GET" }));
+          const discovered = found.offers;
+          return Array.isArray(discovered) ? { offers: discovered, challenge: found.challenge } : undefined;
+        } catch {
+          return undefined;
+        }
+      });
+    // 印のある journal の注文（設計 §3）: 読み直しの結果は、段の期限（`upstreamReadMs`、単調な時計）の内に戻った時だけ使う。
+    const read = evidence === undefined ? await rereadOnce() : await withinStage(responseTiming.upstreamReadMs, rereadOnce).then((answer) => (answer.kind === "on_time" ? answer.value : undefined));
     if (read === undefined) return notSent("offer_unavailable");
     const approved = stableJson(recorded.upstreamOffer);
     if (!read.offers.some((candidate) => stableJson(candidate) === approved)) return notSent("offer_changed");
@@ -2347,11 +2583,31 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
     const beforeVerify = settlementStop("continuation");
     if (beforeVerify !== undefined) return notSent(beforeVerify);
     let verified: InboundVerifyResult;
-    try {
-      verified = await inbound.rail.verify(offer, credential, { routeId: intent.routeId });
-    } catch {
-      await journalAppend(paymentId, "unknown", { outcome: "none", reason: "source_verify_unavailable", ...windowPatch });
-      return done();
+    // 印のある journal の注文（証拠を要る注文）: 応答の決まり（版 1）の口で verify し、P-T1 の表（`readVerifyReply`）のとおりに読む。照らす値（払った者・
+    // network）は束縛の行から取る（応答の値を同一性の出どころにしない）。期限（単調な時計）を過ぎて戻った応答は、応答が無いのと同じ。
+    const bound = evidence === undefined ? undefined : store.markedOrderOf(paymentId)?.bound;
+    const exchange = evidence === undefined ? undefined : inbound.rail.profile;
+    if (evidence !== undefined) {
+      const verifyUnavailable = async (): Promise<{ readonly result: HandoverPurchaseResult; readonly stored: boolean }> => {
+        await journalAppend(paymentId, "source_failed", { settleStarted: false, outcome: "not_sent", reason: "source_verify_unavailable", ...windowPatch });
+        return done();
+      };
+      // 束縛の行が無い・口が無い・版が違う rail では、決済を始めない。
+      if (bound === undefined || exchange === undefined || exchange.version !== 1) return verifyUnavailable();
+      const answer = await withinStage(responseTiming.verifyMs, () => exchange.verify(offer, credential, { routeId: intent.routeId }));
+      const reading = readVerifyReply(answer.kind === "on_time" ? answer.value : undefined, { network: bound.network, payer: bound.from });
+      if (reading.kind === "unavailable") {
+        note?.(`handover verify answered no usable result (paymentId=${paymentId}, ${answer.kind === "late" ? "late" : reading.diagnostic})`);
+        return verifyUnavailable();
+      }
+      verified = reading.kind === "valid" ? { isValid: true } : { isValid: false };
+    } else {
+      try {
+        verified = await inbound.rail.verify(offer, credential, { routeId: intent.routeId });
+      } catch {
+        await journalAppend(paymentId, "unknown", { outcome: "none", reason: "source_verify_unavailable", ...windowPatch });
+        return done();
+      }
     }
     // 手元の検査の後の正確な上限。adapter が返さなければ注文のときの上限。
     const preciseRaw = isRecord(verified) ? verified["mayStillSettleUntil"] : undefined;
@@ -2406,6 +2662,49 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
     // 印のある journal の注文: settle を呼ぶ直前に、決済の述語（続き）をもう一度見る（買い手の資金を、発行できない配備へ動かさない）。
     const beforeSettle = settlementStop("continuation");
     if (beforeSettle !== undefined) return stoppedBeforeSettle(beforeSettle);
+    if (evidence !== undefined) {
+      // 印のある journal の注文: 応答の決まり（版 1）の口で settle し、P-T1 の表（`readSettleReply`）のとおりに読む。
+      if (bound === undefined || exchange === undefined) return stoppedBeforeSettle("source_verify_unavailable");
+      // settle を呼ぶ直前の時刻の検査（設計 §3 の「settle を呼ぶ」）: 新しい anchor の chain の時刻で `validAfter < 時刻`（等しいは不可）、
+      // `validBefore − 時刻 ≥ settle の待ち + 余裕`。壁の時計の期限（`acceptBy`・offer の期限）は上で見た。時計の差。満たさなければ `not_sent`。
+      if (timing !== undefined) {
+        const refusal = await settleTimeRefusalOf(bound);
+        if (refusal !== undefined) return stoppedBeforeSettle(refusal);
+        // anchor を読む間に期限・述語が変わったかもしれない: もう一度（待ちを挟まずに settle へ）。
+        if (pastSettleDeadline()) return stoppedBeforeSettle("approval_expired");
+        const stillAllowed = settlementStop("continuation");
+        if (stillAllowed !== undefined) return stoppedBeforeSettle(stillAllowed);
+      }
+      const answer = await withinStage(responseTiming.settleWaitMs, () => exchange.settle(offer, credential, { routeId: intent.routeId }));
+      const reading = readSettleReply(answer.kind === "on_time" ? answer.value : undefined, { network: bound.network, payer: bound.from });
+      if (reading.kind === "refused") {
+        // 「この呼び出しは新しい送信を始めなかった」まで（前の呼び出し・ほかの誰かの実行は言わない）。発行の道には入らない。支払いが実は載っていれば、
+        // 見届け（P-T5c）が束縛の行から見つける。理由は固定の語（facilitator の言葉を写さない）。
+        await journalAppend(paymentId, "source_failed", { outcome: "rejected", reason: "source_rejected", ...precisePatch });
+        return done();
+      }
+      if (reading.kind === "unknown") {
+        note?.(`handover settle answered no usable result (paymentId=${paymentId}, ${answer.kind === "late" ? "late" : reading.diagnostic})`);
+        await journalAppend(paymentId, "unknown", { outcome: "none", reason: "source_settle_unknown", ...precisePatch });
+        return done();
+      }
+      /*
+       * 成功の応答（設計 §2.3・§2.4、タスク P-T5b）は **証拠ではない**。成功の応答だけを `source_acknowledged` に書き、chain の証拠を確かめてから
+       * `source_settled rv:3` を書く。応答の後に facilitator が落ちても、決済はもう一度試みない（この関数は settle を 1 回だけ呼ぶ）。発行は証拠だけが決める。
+       */
+      const ackTxRef = reading.transaction;
+      try {
+        await store.append(paymentId, SOURCE_ACKNOWLEDGED_EVENT, { ackTxRef, kind: "success" });
+      } catch {
+        // 成功の応答を記録できなかった。別の行を書こうとせず、先へ進まない（帰結は再起動の後、残った行で決まる）。
+        note?.(`source_acknowledged could not be journaled (paymentId=${paymentId}); answering unresolved`);
+        return done();
+      }
+      await stop("purchase_after_acknowledged", paymentId);
+      if (!(await confirmAndRecordSettlement(paymentId, ackTxRef, precisePatch))) return done();
+      await stop("purchase_after_settle", paymentId);
+      return issue(paymentId, recorded, profile, inbound);
+    }
     let settled: unknown;
     try {
       settled = await inbound.rail.settle(offer, credential, { routeId: intent.routeId });
@@ -2423,35 +2722,6 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
     }
     const txRef = isRecord(settled) ? settled["txRef"] : undefined;
     const eventId = isRecord(settled) ? settled["eventId"] : undefined;
-    if (evidence !== undefined) {
-      /*
-       * 印のある journal の注文（設計 §2.3・§2.4、タスク P-T5b）: facilitator の成功の応答は **証拠ではない**。成功の応答だけを `source_acknowledged` に書き、
-       * chain の証拠を確かめてから `source_settled rv:3` を書く。
-       *
-       * P-T6 の継ぎ目: facilitator の応答の表（成功・拒否・不明の全ての形と、その扱い）は P-T6 が決める。ここが成功として受ける形は 1 つだけ
-       *（`outcome` が `settled` で、取引の hash が小文字の 32 バイトの hex）。それ以外の形は、知らない形として `unknown` のまま（発行に進まない）。
-       *
-       * **P-T6 までの一時の例外（そのまま書く）**: (1) 上の `outcome === "rejected"` は、応答の表に照らさずに `source_failed {rejected}` にする
-       *（「支払いは起きなかった」を facilitator の言葉だけで書く。発行には進まないが、実際には載っていた支払いの見届けは P-T5c・表は P-T6）。
-       * (2) 今の受信の adapter は、表に合わない応答を成功の形に直して返すことがある（この core からは見分けられない）。どちらの場合も、発行は
-       * chain の証拠だけが決める（成功の形でも、証拠が通らなければ `source_settled` を書かない）。mainnet の本番の入口は P-T13 まで閉じている。
-       */
-      if (!(outcome === "settled" && typeof txRef === "string" && ACK_TX_HASH.test(txRef))) {
-        await journalAppend(paymentId, "unknown", { outcome: "none", reason: "source_settle_unknown", ...precisePatch });
-        return done();
-      }
-      try {
-        await store.append(paymentId, SOURCE_ACKNOWLEDGED_EVENT, { ackTxRef: txRef, kind: "success" });
-      } catch {
-        // 成功の応答を記録できなかった。別の行を書こうとせず、先へ進まない（帰結は再起動の後、残った行で決まる）。
-        note?.(`source_acknowledged could not be journaled (paymentId=${paymentId}); answering unresolved`);
-        return done();
-      }
-      await stop("purchase_after_acknowledged", paymentId);
-      if (!(await confirmAndRecordSettlement(paymentId, txRef, precisePatch))) return done();
-      await stop("purchase_after_settle", paymentId);
-      return issue(paymentId, recorded, profile, inbound);
-    }
     if (outcome === "settled" && typeof txRef === "string" && txRef !== "") {
       try {
         await store.append(paymentId, "source_settled", { txRef, ...(typeof eventId === "string" && eventId !== "" ? { eventId } : {}), ...refundSettlePatch(settled) });

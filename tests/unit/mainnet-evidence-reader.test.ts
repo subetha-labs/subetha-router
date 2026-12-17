@@ -1367,6 +1367,30 @@ describe("R-c 5 遅れた結果を捨てる（設計 §3）", () => {
     expect(await reader.searchAuthorizationEvents({ binding: BINDING, deadlineAt: 500 })).toMatchObject({ complete: false, reason: "budget_exhausted" });
   });
 
+  it("R-c 5 clock regression: 操作の中で単調な時計が戻った（10,000 → 9,000）→ 使わない（観測は「まだ」、起動の検査は答え無し）。以後も同じ", async () => {
+    for (const which of ["observe", "startup"] as const) {
+      const setup = honest();
+      const clock = { t: 10_000 };
+      let done = false;
+      setup.stub.override((call) => {
+        if (!done && call.method === (which === "observe" ? "eth_call" : "eth_getBlockByHash")) {
+          done = true;
+          clock.t = 9_000;
+        }
+        return undefined;
+      });
+      const reader = readerFor(setup.stub, {}, { now: () => clock.t });
+      if (which === "observe") {
+        expect((await reader.observeTransaction({ transaction: setup.tx.hash, binding: BINDING, anchor: "latest", deadlineAt: 20_000 })).kind).toBe("not_yet");
+      } else {
+        expect(await reader.startupCheck(20_000)).toEqual({ ok: false, refusal: "no_answer" });
+      }
+      // 後戻りは固定（再び進んでも、作り直すまで使わない）。
+      clock.t = 30_000;
+      expect((await reader.readAnchor("latest", 40_000)).kind).toBe("not_yet");
+    }
+  });
+
   it("R-c 5 late result does not move the head mark: 遅れた操作の頭は覚えない", async () => {
     const setup = honest();
     const { clock, reader } = clocked(setup, (c) => c.method === "eth_call", 900);

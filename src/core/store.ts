@@ -1320,6 +1320,15 @@ const PRIVATE_INTERRUPTED_REASONS: Partial<Record<InternalStatus, string>> = {
  * 印のある journal の行を、記録の全体の reducer（`reduceMarkedRow`）が受けない（`docs/mainnet-public-i1-design.md` §2.4、タスク P-T4b）。
  * 走っている間は 1 バイトも書かずに断り、再生では起動しない（行を飛ばさない）。文に値は出さない（理由と行の名前だけ）。
  */
+/** 期限のある行を、列の順が来た時に境を過ぎていたので書かなかった（1 バイトも書いていない。設計 §3）。文は行の名前だけ。 */
+export class StageDeadlineError extends Error {
+  readonly code = "stage_deadline";
+  constructor(event: string) {
+    super(`row not written: its stage deadline passed before the write started (${/^[a-z_@]{1,64}$/.test(event) ? event : "unlisted event"})`);
+    this.name = "StageDeadlineError";
+  }
+}
+
 export class MarkedRowRefusedError extends Error {
   readonly code = "marked_row_refused";
   readonly violation: MarkedViolation;
@@ -2039,12 +2048,35 @@ export class IntentStore {
       Object.freeze({
         name: "checkpoint_synced",
         holds: (): boolean => {
-          const journal = this.#journal;
           const record = recorded();
-          return record !== undefined && isMainnetJournal(journal) && journal.appendFailure() === undefined && journal.syncedCheckpoint().seq >= record.seq;
+          return record !== undefined && this.#rowCovered(record.seq);
         },
       }),
     ]);
+  }
+
+  /**
+   * 行が戻れない動きの前提を満たすか（設計 §2.4: 行の同期 → 控えの同期 → 戻れない動き）。署名の前の記録（鍵の呼び出し）と発行の記録（credential の公開）が
+   * 同じこの 1 つの決まりを使う: 印のある journal で、追記が失敗しておらず（書き込みの失敗・控えの同期の失敗 = 「行は書けたかもしれない」も含む）、
+   * 控えがその行の `seq` まで進んでいる。同期に読む（待ちを挟まない）。
+   */
+  #rowCovered(seq: number): boolean {
+    const journal = this.#journal;
+    return isMainnetJournal(journal) && journal.appendFailure() === undefined && journal.syncedCheckpoint().seq >= seq;
+  }
+
+  /**
+   * credential の公開の前の検査（印のある journal の注文だけ。タスク P-T6）: この注文の発行の行（`handover_issued`）が journal にあり、`#rowCovered` を満たす。
+   * 行が無い・追記が失敗した・控えが届いていない（遅れ・不確か）時は偽（公開しない）。再起動の後は、起動が控えを journal の最後まで進める。
+   */
+  markedIssuedRowSynced(paymentId: string): boolean {
+    if (this.#marked === undefined) return false;
+    const records = this.#journal.records;
+    for (let index = records.length - 1; index >= 0; index -= 1) {
+      const record = records[index]!;
+      if (record.paymentId === paymentId && record.event === HANDOVER_ISSUED_EVENT) return this.#rowCovered(record.seq);
+    }
+    return false;
   }
 
   /**
@@ -2940,13 +2972,17 @@ export class IntentStore {
    * 同一性検査と append を不可分にし、メモリへ反映するのは**永続化された行そのもの**
    * （呼び出し側が持つ可変オブジェクトではない）。
    */
-  append(paymentId: string, event: string, patch: Patch): Promise<void> {
-    return this.#enqueueAppend(paymentId, event, patch, undefined);
+  append(paymentId: string, event: string, patch: Patch, onTime?: () => boolean): Promise<void> {
+    return this.#enqueueAppend(paymentId, event, patch, undefined, onTime);
   }
 
-  /** `append` の中身。`recoveryToken` は、確かめ直しの口（`runObservationRecovery` の `write`）だけが渡す。 */
-  #enqueueAppend(paymentId: string, event: string, patch: Patch, recoveryToken: object | undefined): Promise<void> {
-    const appended = this.#queue.then(() => this.#appendLocked(paymentId, event, patch, recoveryToken));
+  /**
+   * `append` の中身。`recoveryToken` は、確かめ直しの口（`runObservationRecovery` の `write`）だけが渡す。`onTime`（印のある journal の、期限の
+   * ある行だけ。設計 §3）は、列の順が来て**書き始める直前**に同期に確かめる。偽なら 1 バイトも書かずに `StageDeadlineError`（ほかの注文の書き込みの
+   * 遅れが、検査の後に取り置きを食った時に、境を過ぎて書かない）。
+   */
+  #enqueueAppend(paymentId: string, event: string, patch: Patch, recoveryToken: object | undefined, onTime?: () => boolean): Promise<void> {
+    const appended = this.#queue.then(() => this.#appendLocked(paymentId, event, patch, recoveryToken, onTime));
     this.#queue = appended.then(
       () => undefined,
       () => undefined,
@@ -2954,7 +2990,7 @@ export class IntentStore {
     return appended;
   }
 
-  async #appendLocked(paymentId: string, event: string, patch: Patch, recoveryToken?: object): Promise<void> {
+  async #appendLocked(paymentId: string, event: string, patch: Patch, recoveryToken?: object, onTime?: () => boolean): Promise<void> {
     // 衝突する `created` は 1 バイトも書かずに拒否する。
     if (event === "created") {
       this.#assertFreshIdentity(paymentId, asString(patch["quoteId"]));
@@ -2986,6 +3022,8 @@ export class IntentStore {
       // （`runObservationRecovery`）だけが書く。ほかの所が書けると、確かめずに柵が下りる。保管の期限の行と返金の行は対象でない（`isMarkedObservationRow`）。
       if (this.#recoveryKindOf(paymentId) !== undefined && !this.#ownedByRecovery(paymentId, recoveryToken) && isMarkedObservationRow(event)) throw new MarkedRowRefusedError("recovery_owned", event, prepared.record.seq);
       const next = this.#stagedTransition(prepared.record);
+      // 期限のある行（設計 §3）: 書き始める直前の、境の検査（列の待ちの後）。
+      if (onTime !== undefined && !onTime()) throw new StageDeadlineError(event);
       await journal.appendPrepared(prepared);
       this.#installRowState(next);
       return;
@@ -3068,8 +3106,8 @@ export class IntentStore {
    * どちらかが使用済みなら `collision`。journal に書けなければ `unavailable`（集合には入れない。呼び出し側は `unknown` に写す）。
    * 対象の intent が `source_settled` でこの注文の `handover` 欄を持つのでなければ `unavailable`。
    */
-  reserveHandoverIssuance(paymentId: string, orderDigest: string, inboundIdentity: string): Promise<MessageReservation | "held"> {
-    return this.#locked(() => this.#reserveHandoverLocked(paymentId, orderDigest, inboundIdentity));
+  reserveHandoverIssuance(paymentId: string, orderDigest: string, inboundIdentity: string, onTime?: () => boolean): Promise<MessageReservation | "held" | "late"> {
+    return this.#locked(() => this.#reserveHandoverLocked(paymentId, orderDigest, inboundIdentity, onTime));
   }
 
   /** その購入の受信の支払いが返金の保留に入っているか（同じ queue の中で読む）。 */
@@ -3096,7 +3134,8 @@ export class IntentStore {
     return this.#heldPayment(paymentId);
   }
 
-  async #reserveHandoverLocked(paymentId: string, orderDigest: string, inboundIdentity: string): Promise<MessageReservation | "held"> {
+  /** `onTime`（印のある journal の注文。設計 §3 の「予約を書く」）が偽なら、1 バイトも書かずに `late`。 */
+  async #reserveHandoverLocked(paymentId: string, orderDigest: string, inboundIdentity: string, onTime?: () => boolean): Promise<MessageReservation | "held" | "late"> {
     if (!HEX64.test(orderDigest) || inboundIdentity === "") return "unavailable";
     const intent = this.#intents.get(paymentId);
     if (intent === undefined || intent.status !== "source_settled" || intent.handover === undefined || intent.handover.orderDigest !== orderDigest) return "unavailable";
@@ -3105,9 +3144,9 @@ export class IntentStore {
     if (this.#heldPayment(paymentId)) return "held";
     if (this.#issuedOrders.has(orderDigest) || this.#consumedInbound.has(inboundIdentity)) return "collision";
     try {
-      await this.#appendLocked(paymentId, HANDOVER_RESERVED_EVENT, { orderDigest, inboundIdentity });
-    } catch {
-      return "unavailable";
+      await this.#appendLocked(paymentId, HANDOVER_RESERVED_EVENT, { orderDigest, inboundIdentity }, undefined, onTime);
+    } catch (error) {
+      return error instanceof StageDeadlineError ? "late" : "unavailable";
     }
     return "reserved";
   }

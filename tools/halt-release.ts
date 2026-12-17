@@ -19,6 +19,8 @@ import { pathToFileURL } from "node:url";
 import { ConfigError, KNOWN_NETWORKS } from "../src/config.js";
 import { assertMainnetConfigMatchesConstants, loadMainnetRuntimeConfig, mainnetJournalIdentityOf, resolvedMainnetManagedStorageOf, type MainnetRuntimeConfig } from "../src/config-mainnet.js";
 import { HaltReleaseRefusedError, JournalLockedError, MainnetJournalRefusedError, releaseMainnetDeploymentHalt, type DurableFs, type ReleaseDeploymentHaltResult } from "../src/core/journal.js";
+import { stageBoundReaderOf } from "../src/core/handover.js";
+import { trackedMonotonicClockOf } from "../src/shared/monotonic-clock.js";
 import { IntentStore } from "../src/core/store.js";
 import { PRODUCTION_DEPLOYMENT_CONSTANTS, type DeploymentConstants } from "../src/deployment-constants.js";
 import type { EvidenceReader } from "../src/ports/evidence.js";
@@ -77,9 +79,18 @@ export async function releaseHalt(
       IntentStore.replayMarked(records);
     },
     verifyImplementation: async () => {
-      const startup = await evidence.reader.startupCheck(evidence.monotonicNow() + budgetMs);
+      // 期限を過ぎて届いた答え・単調な時計が戻った間の答えは、成功でも使わない（core と同じ包み。後戻りを見張る時計は、2 つの確かめで 1 つ。
+      // 設計 §3）。遅れ・後戻りなら解かず、何も書かない。
+      const clock = trackedMonotonicClockOf(() => evidence.monotonicNow());
+      const reader = stageBoundReaderOf(evidence.reader, clock);
+      const startedAt = clock.read();
+      if (startedAt === undefined) return undefined;
+      const startup = await reader.startupCheck(startedAt + budgetMs);
       if (!startup.ok) return undefined;
-      const read = await evidence.reader.readImplementation({ anchor: "finalized", deadlineAt: evidence.monotonicNow() + budgetMs });
+      const readAt = clock.read();
+      if (readAt === undefined) return undefined;
+      const read = await reader.readImplementation({ anchor: "finalized", deadlineAt: readAt + budgetMs });
+      if (clock.broken) return undefined;
       if (read.kind !== "observed" || read.implementationVerified !== true || read.anchor.kind !== "finalized") return undefined;
       return { number: read.anchor.number, hash: read.anchor.hash };
     },

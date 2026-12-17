@@ -57,15 +57,18 @@ import {
   type RouteConfig,
   type RouterConfig,
   type RuntimeConfig,
-  usesGasIndexedFee, MPP_SOLANA_SCHEME, evmTestnetDeadlinesOf, EVM_TESTNET_NETWORKS, tlsModeOf } from "./config.js";
-import { assertMainnetConfigMatchesConstants, checkMainnetHandoverRecipients, deploymentRuntimeConfigOfDocument, handoverLedgerDirOf, mainnetJournalIdentityOf, mainnetUnacceptedPayToOf, resolvedMainnetManagedStorageOf, type MainnetRuntimeConfig } from "./config-mainnet.js";
+  usesGasIndexedFee, MPP_SOLANA_SCHEME, evmTestnetDeadlinesOf, EVM_TESTNET_NETWORKS, tlsModeOf,
+  HANDOVER_WIRE_TIMEOUT_SECONDS, MAINNET_STAGE_TIMING } from "./config.js";
+import { assertMainnetConfigMatchesConstants, assertMainnetTiming, checkMainnetHandoverRecipients, deploymentRuntimeConfigOfDocument, handoverLedgerDirOf, mainnetJournalIdentityOf, mainnetUnacceptedPayToOf, resolvedMainnetManagedStorageOf, type MainnetRuntimeConfig } from "./config-mainnet.js";
 import { PRODUCTION_DEPLOYMENT_CONSTANTS, type DeploymentConstants } from "./deployment-constants.js";
 import { getBase58Encoder } from "@solana/kit";
 import { tempo as tempoMainnet, tempoModerato } from "viem/tempo/chains";
 
 import { DynamicGate } from "./core/dynamic-gate.js";
 import { Budget } from "./core/budget.js";
-import { createHandoverCore } from "./core/handover.js";
+import { createHandoverCore, stageBoundReaderOf } from "./core/handover.js";
+import { trackedMonotonicClockOf } from "./shared/monotonic-clock.js";
+import { EvmEvidenceReader } from "./adapters/chain/evm-evidence-reader.js";
 import type { HandoverCore, HandoverEvidenceDeps, HandoverHooksForTest, HandoverInbound } from "./core/handover-types.js";
 import type { EvidenceReader } from "./ports/evidence.js";
 import { createHandoverVault, type HandoverVault } from "./core/handover-vault.js";
@@ -1156,7 +1159,7 @@ export function composeHandover(config: Pick<RuntimeConfig, "router">, deps: Han
 }
 
 /** この口の USDC の受信（kind `x402`）の wire の `maxTimeoutSeconds`（`ROUTER_X402_INBOUND_OFFER_SECONDS` が無いとき。x402 の受信 adapter の既定と同じ）。 */
-export const HANDOVER_X402_WIRE_TIMEOUT_SECONDS = 120;
+export const HANDOVER_X402_WIRE_TIMEOUT_SECONDS = HANDOVER_WIRE_TIMEOUT_SECONDS;
 
 /** この口の未払いの注文の控えのディレクトリ名（journal と同じ階層。動的の `dynamic-quotes` の隣）。値は `quote-ledger.ts` の 1 か所。 */
 export { HANDOVER_LEDGER_DIR };
@@ -2306,6 +2309,13 @@ export function composeMainnet(
   for (const name of MAINNET_FORBIDDEN_CAPABILITIES) {
     if (capabilities[name] !== undefined) throw new ConfigError(`mainnet shape: the Router capability ${name} is not part of the mainnet shape`);
   }
+  // 時間の関係（設計 §3 の G0〜G3 と facilitator の期限）。設定の解析と同じ関数。
+  assertMainnetTiming(config);
+  // 受信の facilitator の token（束の env の名前。値は設定に写さない）。無い・短い時は起動しない（設定の解析と同じ下限）。
+  const facilitatorToken = env[config.inboundFacilitator.tokenEnv] ?? "";
+  if (Buffer.byteLength(facilitatorToken, "utf8") < REFUND_OPERATOR_TOKEN_MIN_BYTES) {
+    throw new ConfigError(`mainnet shape requires ${config.inboundFacilitator.tokenEnv} (at least ${String(REFUND_OPERATOR_TOKEN_MIN_BYTES)} bytes)`);
+  }
   const report = diagnosticReportOf(reportToOperator, capabilities.diagnostics);
   // 組み立てに使うのは、検査した唯一のプロファイル（`handover.profiles[0]`。`router.profile` は同じ object）。
   const profile = config.router.handover.profiles[0]!;
@@ -2367,6 +2377,12 @@ export function composeMainnet(
           // EIP-3009 の domain は表の値（設計 §1.3。設定の検査が束と表の一致を確かめた）。
           assetDomain: { name: config.router.inboundDomain.name, version: config.router.inboundDomain.version },
           ...(capabilities.diagnostics === undefined ? {} : { diagnostics: capabilities.diagnostics }),
+          // 応答の決まり（版 1。設計 §5.4）と token（束が示す 1 つの origin の verify と settle にだけ付く）。期限は段の時間（設計 §3）。
+          profile: {
+            bearerToken: facilitatorToken,
+            verifyTimeoutMs: MAINNET_STAGE_TIMING.verifyMs,
+            settleTimeoutMs: MAINNET_STAGE_TIMING.facilitatorDeadlineMs + MAINNET_STAGE_TIMING.transportMarginMs,
+          },
         }),
         maxTimeoutSeconds: HANDOVER_X402_WIRE_TIMEOUT_SECONDS,
       };
@@ -2438,7 +2454,14 @@ export async function openMainnetRouter(
     if (identity.expectedImplementation !== config.inboundEvidence.expectedImplementation.toLowerCase()) {
       throw new ConfigError("mainnet shape: the evidence reader verifies a different implementation than the checked config approves");
     }
-    const startup = await injected.reader.startupCheck(injected.monotonicNow() + config.inboundEvidence.budgetMs);
+    // 読み手の中の単調な時計の後戻り（読み手は以後の読み取りを止める）を、運用者へ固定の文で知らせる（値・path は出さない）。
+    if (injected.reader instanceof EvmEvidenceReader) {
+      injected.reader.watchClockBreak(() => note("evidence reader clock check: the monotonic clock went backwards; evidence reads are stopped and a restart is required"));
+    }
+    // 期限を過ぎて届いた答え・単調な時計が戻った間の答えは、成功でも答え無し（core と同じ包みと、この検査だけの後戻りを見張る時計。設計 §3）。
+    const startupClock = trackedMonotonicClockOf(() => injected.monotonicNow());
+    const startupReader = stageBoundReaderOf(injected.reader, startupClock);
+    const startup = await startupReader.startupCheck((startupClock.read() ?? Number.NEGATIVE_INFINITY) + config.inboundEvidence.budgetMs);
     if (!startup.ok) throw new ConfigError(`mainnet shape: the evidence reader failed its startup check (${/^[a-z_]{1,64}$/.test(String(startup.refusal)) ? String(startup.refusal) : "refused"})`);
     const e = config.inboundEvidence;
     evidence = {
@@ -2448,6 +2471,8 @@ export async function openMainnetRouter(
       monotonicNow: injected.monotonicNow,
       ...(injected.sleep === undefined ? {} : { sleep: injected.sleep }),
       ...(injected.witness === undefined ? {} : { witness: injected.witness }),
+      // 各境の時刻の検査（設計 §3）。合成は必ず渡す（起動の検査を通った同じ段の時間）。
+      timing: MAINNET_STAGE_TIMING,
     };
   }
   let handoverCore: HandoverCore | undefined;

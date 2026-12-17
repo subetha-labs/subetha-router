@@ -488,11 +488,14 @@ async function recheckAndConfirm(reader: EvidenceReader, expectation: Settlement
  * または運用者が示した hash。どれも手がかりとしてだけ使う）。
  * - 最初の hash が b → 受け入れ候補 / X → 停止 / a → `evidence_conflict` / c → 探索 / d → `pending`（`search: "now"` なら探索）。
  * - 受け入れ候補は、ここで新しく観測し直して比べ、通った時だけ `confirmed`。
+ * - 段の期限（設計 §3 の「探索の取り分」）: `search: "now"` の時、最初の hash の観測は `originalDeadlineAt`（あれば。観測に使える時間の終わり）までに
+ *   縛る（探索と確かめ直しの取り分を食わない）。観測の段が終わっている時（呼ぶ側が `original: "skip"` を渡す）は、最初の hash を観測せずに探索から始める
+ *   （最初の hash は手がかりとして `observed` に残る。取り込みが窓の内なら、探索がその取引を候補として観測する）。
  */
 export async function confirmSettlement(
   reader: EvidenceReader,
   expectation: SettlementExpectation,
-  request: { readonly transaction: string; readonly deadlineAt: number; readonly search?: "if_unrelated" | "now" },
+  request: { readonly transaction: string; readonly deadlineAt: number; readonly search?: "if_unrelated" | "now"; readonly originalDeadlineAt?: number; readonly original?: "observe" | "skip" },
 ): Promise<SettlementOutcome> {
   assertExpectation(expectation);
   const { transaction, deadlineAt } = request;
@@ -500,7 +503,12 @@ export async function confirmSettlement(
   if (typeof transaction !== "string" || !HASH32.test(transaction)) throw new RangeError("transaction must be a lowercase 32-byte hex");
   if (mode !== "if_unrelated" && mode !== "now") throw new RangeError("search must be if_unrelated or now");
   assertReaderServes(reader, expectation);
-  const original = await observeLatest(reader, transaction, expectation, deadlineAt);
+  if (mode === "now" && request.original === "skip") {
+    const searched = await searchAndDecide(reader, expectation, transaction, deadlineAt);
+    return searched.kind !== "accept" ? searched : recheckAndConfirm(reader, expectation, searched, deadlineAt);
+  }
+  const originalDeadlineAt = mode === "now" && request.originalDeadlineAt !== undefined ? Math.min(request.originalDeadlineAt, deadlineAt) : deadlineAt;
+  const original = await observeLatest(reader, transaction, expectation, originalDeadlineAt);
   if (original.class === "X") return halted(original);
   if (original.class === "a") return unresolved("evidence_conflict", { conflict: original.conflict });
   if (original.class === "b") return recheckAndConfirm(reader, expectation, Object.freeze({ kind: "accept", accepted: original.accepted, observed: Object.freeze([]) }), deadlineAt);

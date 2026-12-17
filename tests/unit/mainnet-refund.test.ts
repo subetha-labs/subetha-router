@@ -23,7 +23,7 @@ vi.mock("../../src/adapters/outbound/x402-issue.js", async (importOriginal) => {
 
 import { EvmEvidenceReader } from "../../src/adapters/chain/evm-evidence-reader.js";
 import { createHandoverX402Rail } from "../../src/adapters/outbound/x402-issue.js";
-import type { RouterConfig } from "../../src/config.js";
+import { MAINNET_STAGE_TIMING, type RouterConfig } from "../../src/config.js";
 import { handoverLedgerDirOf, mainnetJournalIdentityOf, resolvedMainnetManagedStorageOf, type MainnetRuntimeConfig } from "../../src/config-mainnet.js";
 import { Budget } from "../../src/core/budget.js";
 import { DynamicGate } from "../../src/core/dynamic-gate.js";
@@ -47,6 +47,7 @@ import { eip3009SigningDigestOf, type Eip3009Statement } from "../../src/shared/
 import { ChainRpcStub, StubChain, authorizationTx, canceledLog, fillerTx, hashOf, transferLog, type StubTx } from "../fixtures/chain-rpc.js";
 import { MAINNET_NETWORK, MAINNET_USDC, TEST_HANDOVER_RECIPIENT, TEST_MAINNET_SHAPE_CONSTANTS } from "../fixtures/mainnet-shape-config.js";
 import { presentedFor } from "./handover-core-helpers.js";
+import { profileExchangeOf } from "./mainnet-profile-fake.js";
 import {
   NET,
   UPSTREAM,
@@ -89,11 +90,20 @@ function settleTags(chain: StubChain): void {
   chain.tags.finalized = chain.head().number - 10n;
 }
 
+/**
+ * この組み立ての段の時間（タスク P-T6）。偽の単調な時計（`clock`）と壁の時計（`wall`）は別々に動かすので、時計の差の許容だけをこの組み立てに
+ * 合わせて広げる（差の検査そのものは残る。差の検査は `mainnet-timing.test.ts` が見る）。ほかは合成と同じ値。
+ */
+const RIG_TIMING = Object.freeze({ ...MAINNET_STAGE_TIMING, clockSkewToleranceMs: Number.MAX_SAFE_INTEGER });
+/** chain の最初の block の時刻を、壁の時計からどれだけ前にするか（秒）。settle の直前の検査は authorization の有効期間を chain の時刻と比べる。 */
+const CHAIN_LEAD_SECONDS = 1_000n;
+
 function newWorld(kit: SigningKit = createSigningKit()): World {
-  const chain = new StubChain();
+  const wall = Date.now();
+  const chain = new StubChain({ firstTimestamp: BigInt(Math.floor(wall / 1000)) - CHAIN_LEAD_SECONDS });
   chain.mineMany(30);
   settleTags(chain);
-  return { chain, stub: new ChainRpcStub(chain), clock: { ms: 1_000 }, wall: { ms: Date.now() }, kit };
+  return { chain, stub: new ChainRpcStub(chain), clock: { ms: 1_000 }, wall: { ms: wall }, kit };
 }
 
 function include(world: World, tx: StubTx, after = 25): void {
@@ -117,6 +127,8 @@ const bundleTx = (label: string, parts: readonly StubTx[]): StubTx => ({ hash: h
 
 class FakeFacilitator implements InboundRail {
   settleCalls = 0;
+  /** 応答の決まり（版 1）の口（タスク P-T6）。下の `verify`・`settle` の結果を表の応答に写す。 */
+  readonly profile = profileExchangeOf(this);
   readonly #world: World;
   constructor(world: World) {
     this.#world = world;
@@ -290,6 +302,7 @@ async function build(world: World, config: MainnetRuntimeConfig, journal: Mainne
         world.clock.ms += ms;
       },
       witness: { scheduler: new FakeScheduler(), intervalMs: 1_000, maxBackoffMs: 8_000, escalatedIntervalMs: 60_000 },
+      timing: RIG_TIMING,
     },
   }) as HandoverCore & HandoverInclusionWitness;
   await core.reconcile();
@@ -355,8 +368,21 @@ async function purchaseUntil(rig: Rig, n: number, point?: HandoverStopPoint, fro
 }
 
 /** 壁の時計を `validBefore`・`acceptBy`・受信の offer の期限の後へ進める（合成の chain の時刻は既に `validBefore` の後）。 */
+/**
+ * 壁の時計を期限の後へ進める。chain の時刻も、壁の時計との間を保ったまま進める（chain は壁の時計より前から始まる: P-T6。前の期限はどれも
+ * 過ぎる。時刻の飛んだ block の上に、確定の印が届くだけの block を積む）。
+ */
 function pastDeadlines(world: World): void {
   world.wall.ms += 3_600_000;
+  ageChain(world);
+}
+
+/** chain の時刻を、壁の時計より `CHAIN_LEAD_SECONDS` 前（`at` があればその秒）まで進める（既に後ろなら何もしない）。 */
+function ageChain(world: World, at: bigint = BigInt(Math.floor(world.wall.ms / 1000)) - CHAIN_LEAD_SECONDS): void {
+  if (world.chain.head().timestamp >= at) return;
+  world.chain.mine({ timestamp: at });
+  world.chain.mineMany(15);
+  settleTags(world.chain);
 }
 
 const recordsOf = (rig: Rig, paymentId?: string): JournalRecord[] => rig.journal.records.filter((record) => paymentId === undefined || record.paymentId === paymentId);
@@ -683,6 +709,8 @@ describe("受信の側は Router が読む（要求の中の同一性・根拠�
     rig.world.chain.reorg(at, (number) => (number === at ? { txs: [fillerTx(moved.hash), moved] } : {}));
     rig.world.chain.mineMany(25);
     settleTags(rig.world.chain);
+    // chain の時刻を、上流用の署名の期限の後へ（chain は壁の時計より前から始まる: P-T6）。
+    ageChain(rig.world, BigInt(Math.floor(rig.world.wall.ms / 1000)) + 3_600n);
     expect(rig.world.chain.findTx(settledTx)).toBeUndefined();
     expect(rig.store.paymentsOfInbound(settledInboundKeyOf(MAINNET_NETWORK, moved.hash)!)).toEqual([]);
     // 要求は同一性を省く（申告だけの支払いのふり）。受取先は Router の今の受取先なので、持ち主を引かなければ申告として通ってしまう。

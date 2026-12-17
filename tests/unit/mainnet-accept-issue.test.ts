@@ -11,6 +11,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { MAINNET_STAGE_TIMING } from "../../src/config.js";
 
 // 上流の未払いの読み取りだけを偽物にする（署名の口 `issueCredential` は本物のまま）。合成（`openMainnetRouter`）が作る rail にも同じものが掛かる。
 const upstream = vi.hoisted(() => ({ offers: [] as unknown[] }));
@@ -45,6 +46,7 @@ import type { GuardedTransport } from "../../src/net/guarded-fetch.js";
 import { ChainRpcStub, StubChain, addressOf, authorizationTx, fillerTx, hashOf, transferLog, type StubTx } from "../fixtures/chain-rpc.js";
 import { TEST_HANDOVER_RECIPIENT, TEST_MAINNET_SHAPE_CONSTANTS } from "../fixtures/mainnet-shape-config.js";
 import { makeWorkDir, openHarness, presentedFor, removeWorkDir } from "./handover-core-helpers.js";
+import { profileExchangeOf } from "./mainnet-profile-fake.js";
 import { HAPPY, UPSTREAM, UPSTREAM_PAY_TO, URL_A, bytesOf, createSigningKit, createWorkspace, fromOf, headerOf, hex, nonceOf, signUpstream, type SigningKit } from "./mainnet-signing-helpers.js";
 
 const SHAPE = TEST_MAINNET_SHAPE_CONSTANTS.mainnetShape!;
@@ -75,8 +77,17 @@ function settleTags(chain: StubChain): void {
   chain.tags.finalized = chain.head().number - 10n;
 }
 
+/**
+ * この組み立ての段の時間（タスク P-T6）。偽の単調な時計は core の待ちでだけ進み、壁の時計（`Date.now`）とは別に動くので、時計の差の許容だけを
+ * この組み立てに合わせて広げる（差の検査そのものは残る）。ほかは合成と同じ値。時計の差の検査は `mainnet-timing.test.ts` が見る。
+ */
+const RIG_TIMING = Object.freeze({ ...MAINNET_STAGE_TIMING, clockSkewToleranceMs: Number.MAX_SAFE_INTEGER });
+/** chain の最初の block の時刻を、壁の時計からどれだけ前にするか（秒）。 */
+const CHAIN_LEAD_SECONDS = 1_000n;
+
 function newWorld(): World {
-  const chain = new StubChain();
+  // chain の時刻は壁の時計より前から始める（settle の直前の検査は、authorization の有効期間を chain の時刻と比べる。タスク P-T6）。
+  const chain = new StubChain({ firstTimestamp: BigInt(Math.floor(Date.now() / 1000)) - CHAIN_LEAD_SECONDS });
   chain.mineMany(30);
   settleTags(chain);
   return { chain, stub: new ChainRpcStub(chain), clock: { ms: 1_000 }, kit: createSigningKit() };
@@ -108,6 +119,8 @@ function include(world: World, tx: StubTx, after = 25): void {
 class FakeFacilitator implements InboundRail {
   verifyCalls = 0;
   settleCalls = 0;
+  /** 応答の決まり（版 1）の口（タスク P-T6）。下の `verify`・`settle` の結果を表の応答に写す。 */
+  readonly profile = profileExchangeOf(this);
   readonly #world: World;
   /** 既定は正直な facilitator: 取引を chain に載せ（十分な深さ）、その hash を成功として返す。 */
   settleImpl: (offer: InboundOffer, credential: PaymentCredential) => Promise<unknown>;
@@ -339,6 +352,7 @@ async function build(world: World, config: MainnetRuntimeConfig, journal: Mainne
               world.clock.ms += ms;
               await probes.onSleep?.();
             },
+            timing: RIG_TIMING,
           },
         }),
   });
@@ -723,11 +737,16 @@ describe("証拠の無い成功の応答では進まない", () => {
       [5, undefined],
     ] as const) {
       const rig = await start();
-      rig.facilitator.settleImpl = async () => answer;
+      // settle の直前の時刻の検査（P-T6）は anchor を読む。証拠（settle の後の読み取り）は読まない。
+      let atSettle = -1;
+      rig.facilitator.settleImpl = async () => {
+        atSettle = rig.world.stub.calls.length;
+        return answer;
+      };
       const { created } = await buy(rig, n);
       expect(eventsOf(rig, created.paymentId)).toEqual(["created", "source_credential_bound", "source_pending", "handover_budget_reserved", "unknown"]);
       expect(rowOf(rig, created.paymentId, "unknown")).toMatchObject({ reason: "source_settle_unknown" });
-      expect(rig.world.stub.calls.length).toBe(0);
+      expect(rig.world.stub.calls.length).toBe(atSettle);
       expect(counted(rig)).toMatchObject({ reservations: 0, key: 0 });
     }
   });
@@ -838,6 +857,10 @@ describe("時間の決まり: 「まだ」は待って確かめ直す。観測�
     // 1 回目の観測は読める。確かめ直し（偶数回目）だけが読めない。
     rig.probes.beforeObserve = (_transaction, nth) => {
       failing = nth % 2 === 0;
+    };
+    // 探索は読める（観測の段が終わった後の確かめは、最初の hash を観測せずに探索から始める: P-T6）。
+    rig.probes.beforeSearch = () => {
+      failing = false;
     };
     const startedAt = world.clock.ms;
     const { created } = await buy(rig, 1);
@@ -1246,10 +1269,14 @@ describe("署名者の入れ替えと、証拠の道の無い core", () => {
     const created = await openOrder(rig, 1);
     const presented = credentialFor(created, 1);
     await rig.core.purchase({ ...orderInput(1), presented }).catch(() => undefined);
+    // chain の時刻を `validBefore` の後へ進める（確定の anchor の時刻で期限を過ぎた状態。chain は壁の時計より前から始まる: P-T6）。
+    rig.world.chain.mine({ timestamp: BigInt(presented.authorization.validBefore) + 1n });
+    rig.world.chain.mineMany(15);
+    settleTags(rig.world.chain);
     const again = await restart(rig, { kit: createSigningKit() });
     await again.core.purchase({ ...orderInput(1), presented });
     // 再起動の確かめ直し（回復の柵の (c)。P-T5c のレビュー）が、確定の anchor で束縛の authorization を読み、使われずに期限を過ぎていれば決着させて
-    // 閉じる（合成の chain の時刻は `validBefore` の後）。決済の続きの行（`source_pending` など）は無い。
+    // 閉じる（chain の時刻は `validBefore` の後）。決済の続きの行（`source_pending` など）は無い。
     expect(eventsOf(again, created.paymentId)).toEqual(["created", "source_credential_bound", "source_reconciled", "handover_closed"]);
     expect(rowOf(again, created.paymentId, "source_reconciled")).toMatchObject({ outcome: "unused_after_expiry" });
     expect(counted(again)).toMatchObject({ verify: 0, settle: 0, reservations: 0 });
@@ -1315,7 +1342,7 @@ describe("署名者の入れ替えと、証拠の道の無い core", () => {
     try {
       const plainHarness = await openHarness(workDir);
       const marked = await start();
-      const evidence = { reader: readerOf(marked.world), deploymentId: marked.config.router.deploymentId, settings: { ...evidenceConfigOf(marked.config) }, monotonicNow: () => 0 };
+      const evidence = { reader: readerOf(marked.world), deploymentId: marked.config.router.deploymentId, settings: { ...evidenceConfigOf(marked.config) }, monotonicNow: () => 0, timing: MAINNET_STAGE_TIMING };
       expect(() => createHandoverCore({ ...plainHarness.deps, evidence })).toThrow(/marked journal/);
       await plainHarness.close();
     } finally {
@@ -1921,10 +1948,12 @@ describe("探索の取り分を守る（観測の段の読み取りに、全体�
 });
 
 describe("残りの枝: facilitator の応答の一時の例外、`source_settled` が拒まれた時の理由、決着した注文、束縛の前の署名者の入れ替え", () => {
-  test("P-T6 までの一時の例外: facilitator の明示の拒否は、応答の表に照らさずに `source_failed {rejected}`（支払いが実は載っていても、発行には進まない）", async () => {
+  test("core に届いた明示の拒否（応答の表は adapter が P-T6 で照らし済み）は `source_failed {rejected}`（支払いが実は載っていても、発行には進まない）", async () => {
     const rig = await start();
     const { world } = rig;
+    let atSettle = -1;
     rig.facilitator.settleImpl = async (_offer, credential) => {
+      atSettle = world.stub.calls.length;
       // 拒否と答えたが、取引は載っている（表に合わない応答）。
       include(world, paymentTx(authorizationOf(credential), "rejected-but-included"));
       return { outcome: "rejected", reason: "anything the facilitator says" };
@@ -1933,12 +1962,12 @@ describe("残りの枝: facilitator の応答の一時の例外、`source_settle
     const id = created.paymentId;
     expect(eventsOf(rig, id)).toEqual(["created", "source_credential_bound", "source_pending", "handover_budget_reserved", "source_failed"]);
     expect(rowOf(rig, id, "source_failed")).toMatchObject({ outcome: "rejected", reason: "source_rejected" });
-    // 証拠は読んでいない（この注文の支払いの見届けは P-T5c、応答の表は P-T6）。
-    expect(world.stub.calls.length).toBe(0);
+    // 拒否の後は証拠を読まない（応答の表は adapter の側で照らす）。読むのは settle の直前の時刻の検査の anchor だけ。
+    expect(world.stub.calls.length).toBe(atSettle);
     expect(counted(rig)).toEqual({ verify: 1, settle: 1, reservations: 0, key: 0, refunds: 0 });
   });
 
-  test("P-T6 までの一時の例外: adapter が成功の形に直した応答でも、発行は chain の証拠だけが決める（別の支払いの取引では進まない）", async () => {
+  test("adapter が成功の形に直した応答でも、発行は chain の証拠だけが決める（別の支払いの取引では進まない）", async () => {
     const rig = await start();
     const { world } = rig;
     // 成功の形だが、hash は別の authorization の取引（表に合わない応答を成功に直したのと同じ）。
@@ -2785,7 +2814,7 @@ describe("回復の柵（取り込みの見直し）: 決済が済んで決着�
 });
 
 describe("合成（`openMainnetRouter`）", () => {
-  const ENV ={ ROUTER_REFUND_OPERATOR_TOKEN: "test-refund-operator-token-0123456789abcdef", ROUTER_INBOUND_EVIDENCE_RPC_URL: "https://evidence-rpc.example/v1/test-key" };
+  const ENV ={ ROUTER_REFUND_OPERATOR_TOKEN: "test-refund-operator-token-0123456789abcdef", ROUTER_INBOUND_EVIDENCE_RPC_URL: "https://evidence-rpc.example/v1/test-key", ROUTER_INBOUND_FACILITATOR_TOKEN: "test-inbound-facilitator-token-0123456789abcdef" };
 
   /** 本物の読み手を、そのまま呼ぶだけの写し（口を 1 つだけ差し替えるため）。 */
   const wrapped = (real: EvmEvidenceReader): EvidenceReader => ({
@@ -2865,6 +2894,60 @@ describe("合成（`openMainnetRouter`）", () => {
     const third = await files(world);
     const otherImplementation: EvidenceReader = { ...wrapped(real), identity: { ...real.identity, expectedImplementation: OTHER_IMPLEMENTATION.toLowerCase() } };
     await expect(openMainnetRouter(third, TEST_MAINNET_SHAPE_CONSTANTS, { evmSigning: world.kit.capability, mainnetEvidence: { reader: otherImplementation, monotonicNow: () => world.clock.ms } }, ENV, () => {})).rejects.toThrow(/verifies a different implementation/);
+  });
+
+  test("起動時の検査が成功で答えても、期限を過ぎて届いたなら答え無し（`no_answer`）として起動しない（P-T6 の 2 回目のレビュー）", async () => {
+    const world = newWorld();
+    const config = await files(world);
+    const real = readerOf(world);
+    const before = bytesOf(config);
+    const late: EvidenceReader = {
+      ...wrapped(real),
+      startupCheck: async (deadlineAt: number) => {
+        const answer = await real.startupCheck(deadlineAt);
+        expect(answer.ok).toBe(true);
+        world.clock.ms = deadlineAt + 1;
+        return answer;
+      },
+    };
+    await expect(openMainnetRouter(config, TEST_MAINNET_SHAPE_CONSTANTS, { evmSigning: world.kit.capability, mainnetEvidence: { reader: late, monotonicNow: () => world.clock.ms } }, ENV, () => {})).rejects.toThrow(/startup check \(no_answer\)/);
+    expect(bytesOf(config)).toBe(before);
+  });
+
+  test("起動時の検査の間に単調な時計が戻った（期限の内に見えても）→ 答え無しとして起動しない（P-T6 の 3 回目のレビュー）", async () => {
+    const world = newWorld();
+    const config = await files(world);
+    const real = readerOf(world);
+    const before = bytesOf(config);
+    world.clock.ms = 10_000;
+    const regressed: EvidenceReader = {
+      ...wrapped(real),
+      startupCheck: async (deadlineAt: number) => {
+        const answer = await real.startupCheck(deadlineAt);
+        expect(answer.ok).toBe(true);
+        world.clock.ms = 9_000;
+        return answer;
+      },
+    };
+    await expect(openMainnetRouter(config, TEST_MAINNET_SHAPE_CONSTANTS, { evmSigning: world.kit.capability, mainnetEvidence: { reader: regressed, monotonicNow: () => world.clock.ms } }, ENV, () => {})).rejects.toThrow(/startup check \(no_answer\)/);
+    expect(bytesOf(config)).toBe(before);
+  });
+
+  test("読み手の中だけで単調な時計が戻った → 合成が運用者へ固定の警告を出す（値・path は出さない。P-T6 の 4 回目のレビュー）", async () => {
+    const world = newWorld();
+    const config = await files(world);
+    const reader = readerOf(world);
+    const notes: string[] = [];
+    const router = await openMainnetRouter(config, TEST_MAINNET_SHAPE_CONSTANTS, { evmSigning: world.kit.capability, mainnetEvidence: { reader, monotonicNow: () => world.clock.ms } }, ENV, (line) => notes.push(line));
+    closers.push(() => router.close());
+    const warning = (line: string): boolean => line.includes("evidence reader clock check");
+    expect(notes.some(warning)).toBe(false);
+    // core を通さず、読み手だけが読む間に戻る。
+    world.clock.ms -= 1;
+    expect((await reader.readAnchor("latest", world.clock.ms + 10_000)).kind).toBe("not_yet");
+    const warned = notes.filter(warning);
+    expect(warned).toEqual(["evidence reader clock check: the monotonic clock went backwards; evidence reads are stopped and a restart is required"]);
+    expect(notes.some((line) => line.includes("handover clock check"))).toBe(false);
   });
 
   /** 確かめの途中で落ちた注文が 1 つ残る journal（閉じてある）。 */

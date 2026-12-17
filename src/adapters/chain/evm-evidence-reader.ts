@@ -26,6 +26,7 @@ import type { InboundEvidenceConfig } from "../../config-mainnet.js";
 import type { MainnetShapeConstants } from "../../deployment-constants.js";
 import type { TransportContext } from "../../net/guarded-fetch.js";
 import { readBoundedBody } from "../../net/bounded-body.js";
+import { trackedMonotonicClockOf } from "../../shared/monotonic-clock.js";
 import type {
   AnchorBlock,
   AnchorKind,
@@ -770,7 +771,24 @@ export class EvmEvidenceReader implements EvidenceReader {
   readonly #expectedDomainSeparator: string;
   readonly #rpc: RpcCaller;
   readonly #now: () => number;
+  #clockBroken = false;
+  readonly #clockBreakListeners: (() => void)[] = [];
   readonly #wallClockMs: () => number;
+
+  /**
+   * 単調な時計の後戻りを見た時に 1 度だけ呼ぶ（合成が運用者への警告に繋ぐ）。既に見ていれば、すぐに呼ぶ。呼ぶ側の例外は読み手に持ち込まない。
+   */
+  watchClockBreak(listener: () => void): void {
+    if (this.#clockBroken) {
+      try {
+        listener();
+      } catch {
+        // 警告の失敗は読み手の結果に関わらない。
+      }
+      return;
+    }
+    this.#clockBreakListeners.push(listener);
+  }
   readonly #maxHistoryHops: number;
   readonly #maxSearchHints: number;
   /** 使える結果を返した操作が読んだ `latest` の最大の番号（頭の後戻りを「まだ」にする。決まりは口の説明）。 */
@@ -827,7 +845,20 @@ export class EvmEvidenceReader implements EvidenceReader {
     this.#expectedDomainSeparator = domainSeparator({
       domain: { name: shape.domainName, version: shape.domainVersion, chainId: shape.chainId, verifyingContract: shape.asset as `0x${string}` },
     }).toLowerCase();
-    this.#now = chosen.now ?? (() => performance.now());
+    // 単調な時計は後戻りを見張る（設計 §3、タスク P-T6）。1 つの読み手の全ての操作と RPC で 1 つ。戻ったのを見たら、以後の期限は全て過ぎた扱い
+    // （+∞: RPC は送らず、使える結果も「まだ」・答え無しに替わる）。解くのは作り直し（再起動）。
+    const rawNow = chosen.now ?? (() => performance.now());
+    const clock = trackedMonotonicClockOf(rawNow, () => {
+      this.#clockBroken = true;
+      for (const listener of this.#clockBreakListeners.splice(0)) {
+        try {
+          listener();
+        } catch {
+          // 警告の失敗は読み手の結果に関わらない。
+        }
+      }
+    });
+    this.#now = () => clock.read() ?? Number.POSITIVE_INFINITY;
     this.#wallClockMs = chosen.wallClockMs ?? Date.now;
     this.#maxHistoryHops = chosen.maxHistoryHops ?? DEFAULT_MAX_HISTORY_HOPS;
     this.#maxSearchHints = chosen.maxSearchHints ?? DEFAULT_MAX_SEARCH_HINTS;

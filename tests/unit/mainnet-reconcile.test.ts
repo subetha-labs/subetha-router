@@ -10,6 +10,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { MAINNET_STAGE_TIMING } from "../../src/config.js";
 
 const upstream = vi.hoisted(() => ({ offers: [] as unknown[] }));
 vi.mock("../../src/adapters/outbound/x402-issue.js", async (importOriginal) => {
@@ -48,6 +49,7 @@ import { handoverResponseOf } from "../../src/http/handover-entry.js";
 import { HANDOVER_RECONCILE_PATH, startRefundOperator, type RefundOperatorOptions } from "../../src/http/refund-operator.js";
 import { main as refundsMain, type RefundsIo } from "../../tools/refunds.js";
 import { presentedFor } from "./handover-core-helpers.js";
+import { profileExchangeOf } from "./mainnet-profile-fake.js";
 import { HAPPY, UPSTREAM, URL_A, createSigningKit, createWorkspace, fromOf, hex, nonceOf, type SigningKit } from "./mainnet-signing-helpers.js";
 
 const SHAPE = TEST_MAINNET_SHAPE_CONSTANTS.mainnetShape!;
@@ -64,6 +66,11 @@ interface World {
   /** 壁の時計（core の `now`: `validBefore`・`acceptBy` の前の絞り込み）。 */
   readonly wall: { ms: number };
   readonly kit: SigningKit;
+  /**
+   * 読み手の壁の時計の出どころ（頭の新しさの検査）。既定は chain の頭の時刻（頭はいつも新しい）。`"wall"` は合成の既定（`Date.now`）と同じく
+   * `wall` を読む（壁の時計が跳べば、頭は古く・未来に見える）。
+   */
+  readerWall?: "chain" | "wall";
 }
 
 function settleTags(chain: StubChain): void {
@@ -71,11 +78,20 @@ function settleTags(chain: StubChain): void {
   chain.tags.finalized = chain.head().number - 10n;
 }
 
+/**
+ * この組み立ての段の時間（タスク P-T6）。偽の単調な時計（`clock`）と壁の時計（`wall`）は別々に動かすので、時計の差の許容だけをこの組み立てに
+ * 合わせて広げる（差の検査そのものは残る。差の検査は `mainnet-timing.test.ts` が見る）。ほかは合成と同じ値。
+ */
+const RIG_TIMING = Object.freeze({ ...MAINNET_STAGE_TIMING, clockSkewToleranceMs: Number.MAX_SAFE_INTEGER });
+/** chain の最初の block の時刻を、壁の時計からどれだけ前にするか（秒）。settle の直前の検査は authorization の有効期間を chain の時刻と比べる。 */
+const CHAIN_LEAD_SECONDS = 1_000n;
+
 function newWorld(): World {
-  const chain = new StubChain();
+  const wall = Date.now();
+  const chain = new StubChain({ firstTimestamp: BigInt(Math.floor(wall / 1000)) - CHAIN_LEAD_SECONDS });
   chain.mineMany(30);
   settleTags(chain);
-  return { chain, stub: new ChainRpcStub(chain), clock: { ms: 1_000 }, wall: { ms: Date.now() }, kit: createSigningKit() };
+  return { chain, stub: new ChainRpcStub(chain), clock: { ms: 1_000 }, wall: { ms: wall }, kit: createSigningKit() };
 }
 
 function include(world: World, tx: StubTx, after = 25): void {
@@ -99,6 +115,8 @@ const cancelTx = (a: Authorization, label: string): StubTx => ({ hash: hashOf(`t
 class FakeFacilitator implements InboundRail {
   settleCalls = 0;
   verifyCalls = 0;
+  /** 応答の決まり（版 1）の口（タスク P-T6）。下の `verify`・`settle` の結果を表の応答に写す。 */
+  readonly profile = profileExchangeOf(this);
   readonly #world: World;
   constructor(world: World) {
     this.#world = world;
@@ -209,7 +227,7 @@ async function build(world: World, config: MainnetRuntimeConfig, journal: Mainne
   const notes: string[] = [];
   const probes: Probes = { ...initial };
   const stateReads = { count: 0 };
-  const real = new EvmEvidenceReader({ config: evidenceConfigOf(config), shape: SHAPE, transport: world.stub.transport(), now: () => world.clock.ms, wallClockMs: () => Number(world.chain.head().timestamp) * 1000 });
+  const real = new EvmEvidenceReader({ config: evidenceConfigOf(config), shape: SHAPE, transport: world.stub.transport(), now: () => world.clock.ms, wallClockMs: () => (world.readerWall === "wall" ? world.wall.ms : Number(world.chain.head().timestamp) * 1000) });
   const reader: EvidenceReader = {
     identity: real.identity,
     startupCheck: (deadlineAt) => real.startupCheck(deadlineAt),
@@ -250,6 +268,7 @@ async function build(world: World, config: MainnetRuntimeConfig, journal: Mainne
         world.clock.ms += ms;
       },
       witness: { scheduler, intervalMs: 1_000, maxBackoffMs: 8_000, escalatedIntervalMs: 60_000, ...witness },
+      timing: RIG_TIMING,
     },
   }) as HandoverCore & HandoverInclusionWitness;
   await core.reconcile();
@@ -329,9 +348,21 @@ function emptySearchAt(rig: Rig): (request: Parameters<EvidenceReader["searchAut
   };
 }
 
-/** 壁の時計を `validBefore`・`acceptBy`・受信の offer の期限の後へ進める（合成の chain の時刻は既に `validBefore` の後）。 */
+/**
+ * 壁の時計を `validBefore`・`acceptBy`・受信の offer の期限の後へ進める。chain の時刻も、壁の時計との間を保ったまま進める（chain は壁の時計より
+ * 前から始まる: P-T6。前の期限はどれも過ぎる。時刻の飛んだ block の上に、確定の印が届くだけの block を積む）。
+ */
 function pastDeadlines(world: World): void {
   world.wall.ms += 3_600_000;
+  ageChain(world);
+}
+
+/** chain の時刻を、壁の時計より `CHAIN_LEAD_SECONDS` 前（`at` があればその秒）まで進める（既に後ろなら何もしない）。 */
+function ageChain(world: World, at: bigint = BigInt(Math.floor(world.wall.ms / 1000)) - CHAIN_LEAD_SECONDS): void {
+  if (world.chain.head().timestamp >= at) return;
+  world.chain.mine({ timestamp: at });
+  world.chain.mineMany(15);
+  settleTags(world.chain);
 }
 
 const recordsOf = (rig: Rig, paymentId?: string): JournalRecord[] => rig.journal.records.filter((record) => paymentId === undefined || record.paymentId === paymentId);
@@ -932,6 +963,8 @@ describe("古い取り込みの決まり（外れた注文の確定）", () => {
     const third = await restart(again, { observeInstead: () => ({ kind: "not_yet", reason: "rpc_timeout" }), stateInstead: unreadableState });
     expect(eventsOf(third, paymentId).slice(HAPPY.length)).toEqual([]);
     expect(third.store.recoveryPending).toBe(true);
+    // chain の時刻を `validBefore` の後へ（chain は壁の時計より前から始まる: P-T6）。
+    ageChain(third.world, BigInt(rowOf(third, paymentId, "source_credential_bound")!["validBefore"] as number) + 1n);
     // 状態が読めれば（確定の anchor の時刻は `validBefore` の後・使われていない）、探索が不完全なままでも、回復の共通の決着が
     // unused_after_expiry を書いて柵が下りる（外れの行は書かない: 外れの証拠は揃っていない）。
     const fourth = await restart(third, { searchInstead: () => ({ kind: "search", complete: false, reason: "range_refused", hints: [] }) });
@@ -1054,6 +1087,8 @@ describe("古い取り込みの決まり（外れた注文の確定）", () => {
   test("取り消しが確定したが外れの証拠が揃わない（高さの block を読めない）→ 回復が同じ操作で共通の決着を走らせ canceled、柵は下りる", async () => {
     const { rig, paymentId, presented } = await settledThenLost();
     include(rig.world, cancelTx(authorizationOfPresented(presented), "cancel-unproven"));
+    // chain の時刻を `validBefore` の後へ（chain は壁の時計より前から始まる: P-T6）。
+    ageChain(rig.world, BigInt(presented.authorization.validBefore) + 1n);
     const again = await restart(rig, { canonicalInstead: () => ({ kind: "not_yet", reason: "rpc_timeout" }) });
     expect(eventsOf(again, paymentId).slice(HAPPY.length)).toEqual(["source_reconciled"]);
     expect(rowOf(again, paymentId, "source_reconciled")).toMatchObject({ outcome: "canceled" });
@@ -1082,6 +1117,8 @@ describe("古い取り込みの決まり（外れた注文の確定）", () => {
     const { rig, paymentId, presented } = await settledThenLost();
     const used = paymentTx(authorizationOfPresented(presented), "replacement-unproven");
     include(rig.world, used);
+    // chain の時刻を `validBefore` の後へ（chain は壁の時計より前から始まる: P-T6）。
+    ageChain(rig.world, BigInt(presented.authorization.validBefore) + 1n);
     const again = await restart(rig, {
       canonicalInstead: () => ({ kind: "not_yet", reason: "rpc_timeout" }),
       searchInstead: (request) => (request.pin === undefined ? ({ kind: "search", complete: false, reason: "range_refused", hints: [] } as unknown as SearchResult) : undefined),
@@ -1389,6 +1426,48 @@ describe("回復の柵の (c): 見届けの観測の途中で落ちた（崩れ�
     void paymentId;
   });
 
+  test("壁の時計が後ろへ跳んでも、見届けは止まり続けない: 間隔の上限ごとに確定の anchor を読み、決めるのは chain の時刻（P-T5c の持ち越し）", async () => {
+    const rig = await start();
+    const { paymentId } = await boundAndAbandoned(rig, 1);
+    const validBefore = BigInt(rig.store.markedOrderOf(paymentId)!.bound!.validBefore);
+    ageChain(rig.world, validBefore + 1n);
+    // 壁の時計だけが大きく後ろへ（`validBefore` より前）。単調な時計は進む。
+    rig.world.wall.ms -= 30 * 86_400_000;
+    for (let pass = 0; pass < 3 && rig.store.markedOrderOf(paymentId)?.reconciled === undefined; pass += 1) {
+      await rig.core.witnessPass();
+      rig.world.clock.ms += 900_000;
+    }
+    expect(rig.stateReads.count).toBeGreaterThan(0);
+    expect(rowOf(rig, paymentId, "source_reconciled")).toMatchObject({ outcome: "unused_after_expiry" });
+  });
+
+  test("同じ跳びを、読み手の壁の時計も合成の既定（`Date.now` と同じ）で: 間隔の上限ごとに読みに行くが、頭が古く見える間は決着しない。時計が戻れば決着する", async () => {
+    const rig = await start();
+    const { paymentId } = await boundAndAbandoned(rig, 1);
+    const validBefore = BigInt(rig.store.markedOrderOf(paymentId)!.bound!.validBefore);
+    ageChain(rig.world, validBefore + 1n);
+    const restored = rig.world.wall.ms;
+    rig.world.wall.ms -= 30 * 86_400_000;
+    rig.world.readerWall = "wall";
+    const reads = rig.stateReads.count;
+    for (let pass = 0; pass < 3; pass += 1) {
+      await rig.core.witnessPass();
+      rig.world.clock.ms += 900_000;
+    }
+    // 読みに行った（止まり続けない）が、頭の新しさの検査が通らないので決着しない（何も書かない）。
+    expect(rig.stateReads.count).toBeGreaterThan(reads);
+    expect(rig.store.markedOrderOf(paymentId)?.reconciled).toBeUndefined();
+    expect(rowOf(rig, paymentId, "source_reconciled")).toBeUndefined();
+    // 壁の時計が chain の時刻に追いつけば（頭が新しく見える）、決着する。
+    rig.world.wall.ms = Math.max(restored, Number(rig.world.chain.head().timestamp) * 1000);
+    expect(BigInt(Math.floor(rig.world.wall.ms / 1000)) >= validBefore).toBe(true);
+    for (let pass = 0; pass < 3 && rig.store.markedOrderOf(paymentId)?.reconciled === undefined; pass += 1) {
+      await rig.core.witnessPass();
+      rig.world.clock.ms += 900_000;
+    }
+    expect(rowOf(rig, paymentId, "source_reconciled")).toMatchObject({ outcome: "unused_after_expiry" });
+  });
+
   test("決着した注文だけの journal は、柵なしで起動する（確かめ直しは chain を読まない）", async () => {
     const rig = await start();
     const { paymentId } = await bought(rig, 1);
@@ -1588,6 +1667,57 @@ describe("停止の解除の道具（lock → 印 → 道具だけの開き方 �
     });
     await releaseHalt(config, TEST_MAINNET_SHAPE_CONSTANTS, { reason: "checked" }, spied);
     expect(anchors).toEqual(["finalized"]);
+  });
+
+  test("期限を過ぎて届いた成功（起動の検査・実装の読み取りのどちらでも）では解かない: 何も書かず、印も残す（P-T6 の 2 回目のレビュー）", async () => {
+    const { world, config } = await haltedWithRow();
+    const before = bytes(config);
+    for (const which of ["startup", "implementation"] as const) {
+      const base = evidenceFor(world, config);
+      const real = base.reader;
+      const reader: EvidenceReader = {
+        ...base.reader,
+        startupCheck: async (deadlineAt) => {
+          const answer = await real.startupCheck(deadlineAt);
+          expect(answer.ok).toBe(true);
+          if (which === "startup") world.clock.ms = deadlineAt + 1;
+          return answer;
+        },
+        readImplementation: async (request) => {
+          const answer = await real.readImplementation(request);
+          expect(answer.kind).toBe("observed");
+          if (which === "implementation") world.clock.ms = request.deadlineAt + 1;
+          return answer;
+        },
+      };
+      await expect(releaseHalt(config, TEST_MAINNET_SHAPE_CONSTANTS, { reason: "checked" }, { ...base, reader })).rejects.toMatchObject({ reason: "implementation_unverified" });
+      expect(bytes(config)).toEqual(before);
+    }
+  });
+
+  test("確かめの間に単調な時計が戻った（起動の検査・実装の読み取りのどちらでも。期限の内に見えても）: 解かず、何も書かない（P-T6 の 3 回目のレビュー）", async () => {
+    const { world, config } = await haltedWithRow();
+    const before = bytes(config);
+    for (const which of ["startup", "implementation"] as const) {
+      const base = evidenceFor(world, config);
+      const real = base.reader;
+      const reader: EvidenceReader = {
+        ...base.reader,
+        startupCheck: async (deadlineAt) => {
+          const answer = await real.startupCheck(deadlineAt);
+          if (which === "startup") world.clock.ms -= 1_000;
+          return answer;
+        },
+        readImplementation: async (request) => {
+          const answer = await real.readImplementation(request);
+          if (which === "implementation") world.clock.ms -= 1_000;
+          return answer;
+        },
+      };
+      await expect(releaseHalt(config, TEST_MAINNET_SHAPE_CONSTANTS, { reason: "checked" }, { ...base, reader })).rejects.toMatchObject({ reason: "implementation_unverified" });
+      expect(bytes(config)).toEqual(before);
+      world.clock.ms += 10_000;
+    }
   });
 
   test("読み手が別の実装（B）を承認する形で作られている（設定は A）: 読む前に拒み、何も書かない", async () => {

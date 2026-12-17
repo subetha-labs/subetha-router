@@ -16,6 +16,10 @@ import {
   ConfigError,
   KNOWN_NETWORKS,
   MAX_TIMER_DURATION_MS,
+  HANDOVER_WIRE_TIMEOUT_SECONDS,
+  MAINNET_STAGE_TIMING,
+  mainnetTimingProblemOf,
+  type MainnetTimingInputs,
   assertAbsoluteHttpUrl,
   parseHandover,
   parsePort,
@@ -36,6 +40,8 @@ import {
   type RuntimeConfigOptions,
 } from "./config.js";
 import { nodeDurableFs, resolvedParentPathOf, type DurableFs } from "./core/journal.js";
+import { DEFAULT_X402_PROXY_LIMITS } from "./mcp/x402-proxy.js";
+import { DRAIN_TIMEOUT_MS } from "./shared/drain.js";
 import { mainnetJournalPathsProblemOf, managedStorageOverlapProblemOf, managedStorageProblemOf, type JournalIdentity, type ManagedStorage } from "./core/mainnet-records.js";
 import { HANDOVER_LEDGER_DIR } from "./core/quote-ledger.js";
 import { PRODUCTION_DEPLOYMENT_CONSTANTS, type DeploymentConstants, type MainnetShapeConstants } from "./deployment-constants.js";
@@ -64,6 +70,8 @@ export interface MainnetRouterConfig {
   readonly deploymentId: string;
   /** 受信の資産の EIP-3009 domain（設計 §1.3。表が権威）。 */
   readonly inboundDomain: Eip3009Domain;
+  /** 時間（設計 §3）。買い手に示す待ち時間（ms。入口の説明に書く値）。段の時間は固定の値（`MAINNET_STAGE_TIMING`）。 */
+  readonly timing: { readonly buyerWaitMs: number };
 }
 
 /** `x402.inboundEvidence["<network>"]`（設計 §2.2）。 */
@@ -212,7 +220,7 @@ export function mainnetJournalIdentityOf(config: MainnetRuntimeConfig): JournalI
 export const MAINNET_CANONICAL_BASE_URL_ENV = "ROUTER_CANONICAL_BASE_URL";
 
 /** mainnet の形の `router` が持てる欄。 */
-const MAINNET_ROUTER_KEYS: readonly string[] = Object.freeze(["environment", "routes", "handover", "refunds", "deploymentId"]);
+const MAINNET_ROUTER_KEYS: readonly string[] = Object.freeze(["environment", "routes", "handover", "refunds", "deploymentId", "timing"]);
 /** mainnet の形の `router` に書いてはいけない欄（設計 §1.1 の表の 1 行目）。 */
 const MAINNET_FORBIDDEN_ROUTER_KEYS: readonly string[] = Object.freeze(["dynamic", "private", "budget", "approvalTtlMs"]);
 /** 文書の節のうち mainnet の形で使わないもの。 */
@@ -398,6 +406,15 @@ function mainnetRouterConfigOf(raw: unknown, shape: MainnetShapeConstants, const
   if (typeof deploymentId !== "string" || !DEPLOYMENT_ID_PATTERN.test(deploymentId)) {
     throw new ConfigError("mainnet shape requires router.deploymentId (32 lowercase hex characters)");
   }
+  // 時間（設計 §3）: 買い手に示す待ち時間は設定に持つ（必須。関係の検査は env と証拠の節を読んだ後、`mainnetTimingProblemOf`）。
+  const timing = raw["timing"];
+  if (!isRecord(timing) || Object.keys(timing).length !== 1 || !Object.hasOwn(timing, "buyerWaitMs")) {
+    throw new ConfigError("mainnet shape requires router.timing with exactly buyerWaitMs");
+  }
+  const buyerWaitMs = timing["buyerWaitMs"];
+  if (typeof buyerWaitMs !== "number" || !Number.isSafeInteger(buyerWaitMs) || buyerWaitMs < 1 || buyerWaitMs > MAX_TIMER_DURATION_MS) {
+    throw new ConfigError("mainnet shape: router.timing.buyerWaitMs must be a positive integer");
+  }
   return {
     environment: "mainnet",
     constantsId,
@@ -406,7 +423,29 @@ function mainnetRouterConfigOf(raw: unknown, shape: MainnetShapeConstants, const
     refunds: { policy: "manual", contact: refunds.contact },
     deploymentId,
     inboundDomain,
+    timing: { buyerWaitMs },
   };
+}
+
+/** 起動時の時間の検査の入力（設定の値と、Router の固定の値）。設定の解析と合成が同じこの関数を使う。 */
+export function mainnetTimingInputsOf(config: Pick<MainnetRuntimeConfig, "router" | "inboundEvidence">): MainnetTimingInputs {
+  return {
+    acceptSeconds: config.router.handover.acceptSeconds,
+    issueGraceMs: config.router.handover.issueGraceMs,
+    maxTimeoutSeconds: HANDOVER_WIRE_TIMEOUT_SECONDS,
+    budgetMs: config.inboundEvidence.budgetMs,
+    searchReserveMs: config.inboundEvidence.searchReserveMs,
+    buyerWaitMs: config.router.timing?.buyerWaitMs,
+    proxyWaitMs: DEFAULT_X402_PROXY_LIMITS.upstreamTimeoutMs,
+    drainMs: DRAIN_TIMEOUT_MS,
+    stage: MAINNET_STAGE_TIMING,
+  } as MainnetTimingInputs;
+}
+
+/** 時間の関係（設計 §3 の G0〜G3 と facilitator の期限）を確かめる。破れていれば起動しない（固定の名前だけを出す）。 */
+export function assertMainnetTiming(config: Pick<MainnetRuntimeConfig, "router" | "inboundEvidence">): void {
+  const problem = mainnetTimingProblemOf(mainnetTimingInputsOf(config));
+  if (problem !== undefined) throw new ConfigError(`mainnet shape: the timing relation ${problem} does not hold`);
 }
 
 /** 受信の facilitator（設計 §1.1 の表の最後の行、§5）: ちょうど 1 つ、束の loopback の origin、URL に秘密なし。 */
@@ -623,6 +662,8 @@ export function mainnetRuntimeConfigOfDocument(
   if (storageProblem !== undefined) throw new ConfigError(`mainnet shape: ${storageProblem}`);
   // 合成と同じ検査（束と実際に使う値の組）。行ごとの検査が先に通っていれば、ここで落ちることは無い（食い違いの見張り）。
   assertMainnetConfigMatchesConstants(config, constants, networks);
+  // 時間の関係（設計 §3。合成も同じ関数で確かめる）。
+  assertMainnetTiming(config);
   refuseNotYetSupported();
   return config;
 }
