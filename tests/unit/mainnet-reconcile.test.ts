@@ -653,6 +653,42 @@ describe("(B) 束縛だけの注文の見届け", () => {
     expectRuntimeEqualsReplay(rig);
   });
 
+  // R-k must-fix 1（§8 A50）: 拒否の応答に、実は支払いだった取引の hash が付いて来た（食い違う応答）。
+  test("拒否の応答に本物の支払いの hash（食い違い）→ `unknown`。確定の後の見届けで `paid_finalized`。発行も 2 回目の settle も無い（出し直しても）", async () => {
+    const rig = await start();
+    const created = await openOrder(rig, 1);
+    const presented = credentialFor(rig, created, 1);
+    let paidHash = "";
+    const original = rig.facilitator.profile;
+    (rig.facilitator as unknown as { profile: unknown }).profile = Object.freeze({
+      version: 1 as const,
+      verify: original.verify,
+      async settle(offer: InboundOffer, credential: PaymentCredential) {
+        rig.facilitator.settleCalls += 1;
+        const tx = paymentTx(credential.payload["authorization"] as Authorization, "rejected-but-paid");
+        include(rig.world, tx);
+        paidHash = tx.hash;
+        // 一覧の拒否の理由（400）だが、送った取引の hash が付いている: 表の「失敗の応答に hash」→ 不明。
+        return { status: 400, body: { success: false, errorReason: "invalid_payment", network: offer.network, transaction: tx.hash, payer: (credential.payload["authorization"] as Authorization).from } };
+      },
+    });
+    const keyCallsBefore = rig.world.kit.calls();
+    expect((await rig.core.purchase({ ...orderInput(1), presented })).kind).not.toBe("issued");
+    expect(rowOf(rig, created.paymentId, "unknown")).toMatchObject({ outcome: "none", reason: "source_settle_unknown" });
+    expect(eventsOf(rig, created.paymentId)).not.toContain("source_failed");
+    expect(paidHash).not.toBe("");
+    pastDeadlines(rig.world);
+    await rig.core.witnessPass();
+    expect(rowOf(rig, created.paymentId, "source_reconciled")).toMatchObject({ outcome: "paid_finalized", inclusion: { txRef: paidHash } });
+    expect(rig.store.issuanceBlockersFor(created.paymentId)).toContain("reconciled_paid_finalized");
+    // 出し直し: 決済も署名もしない。
+    expect((await rig.core.purchase({ ...orderInput(1), presented })).kind).not.toBe("issued");
+    expect(rig.facilitator.settleCalls).toBe(1);
+    expect(rig.world.kit.calls()).toBe(keyCallsBefore);
+    expect(eventsOf(rig, created.paymentId).filter((event) => event.startsWith("handover_issu") || event === "handover_authorization")).toEqual([]);
+    expectRuntimeEqualsReplay(rig);
+  });
+
   test("探索の窓より古い取り込み（窓の外で使われた）: 完全な探索で見つからず、状態は使われた → 格上げ（paid_finalized にも期限切れにもしない）", async () => {
     const rig = await start();
     const { paymentId, presented } = await boundAndAbandoned(rig, 1);

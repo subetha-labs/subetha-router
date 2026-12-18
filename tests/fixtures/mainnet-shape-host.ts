@@ -9,6 +9,9 @@
  * - process の harness（このファイルを直接起動した時だけ）: 起動側の env（`SUBETHA_MAINNET_*` の試験の値）から計画を作り、journal を初期化して、
  *   `startMainnetShapeHostForTest`（本番と同じ組み立て）で、試験の Router の子（`mainnet-shape-router-process.ts`）と facilitator の子
  *   （`mainnet-shape-facilitator-process.ts`）を起動する。listen したら `{"event":"listening",...}` を 1 行出す。
+ * - P-T12: `MAINNET_SHAPE_TEST_BUNDLE=8453` なら Base mainnet の試験の束（`baseMainnetShapeConstantsOf`。本番の表の 8453 の行をそのまま使う）。
+ *   `MAINNET_SHAPE_TEST_FACILITATOR=real` なら facilitator の子は本物の facilitator の試験の入口（`mainnet-shape-real-facilitator-process.ts`。
+ *   本物の核は 8453 だけを受ける）。どちらも無ければ P-T11 のまま（84532 の束・偽物の facilitator）。
  *
  * **本物の RPC への transport・本物の鍵・送信はどこにも無い**（P-T11 と P-T12 は本物の送信ができない。84532 の本物の transport に結び付けるのは P-T14 の
  * 承認の後の別の入口）。`src/`・`tools/` はこの module を import しない（試験で固定する）。
@@ -80,7 +83,36 @@ export const MAINNET_SHAPE_TEST_ENV = Object.freeze({
   caPath: "SUBETHA_TEST_CA_PATH",
   /** Router の子の見届けの間隔（ms。背景の見届けの試験だけが短くする。無ければ入口の生成の値）。 */
   witnessIntervalMs: "MAINNET_SHAPE_TEST_WITNESS_INTERVAL_MS",
+  /** 束の選択（P-T12）: 無い・`84532` = 84532 の試験の束（P-T11 のまま）、`8453` = Base mainnet の試験の束（本物の facilitator の核は 8453 だけを受ける）。 */
+  bundle: "MAINNET_SHAPE_TEST_BUNDLE",
+  /** facilitator の子の選択（P-T12）: 無い・`fake` = 偽物（P-T11 のまま）、`real` = 本物の facilitator の試験の入口（`mainnet-shape-real-facilitator-process.ts`）。 */
+  facilitator: "MAINNET_SHAPE_TEST_FACILITATOR",
+  /** 本物の facilitator の送信の口（合成の chain の別の port。無ければ `chainUrl`）。 */
+  sendChainUrl: "MAINNET_SHAPE_TEST_SEND_CHAIN_URL",
+  /** 子の pid を書くファイル（`router <pid>`。SIGKILL の試験だけ）。 */
+  pids: "MAINNET_SHAPE_TEST_PIDS",
 });
+
+/** Base mainnet の試験の束（P-T12。承認した値に、試験の facilitator の port と返金の連絡先だけを足す。名前は本番の束と違う）。 */
+export const MAINNET_SHAPE_8453_BUNDLE_ID = "test-only-mainnet-shape-8453";
+export function baseMainnetShapeConstantsOf(facilitatorPort: number): DeploymentConstants {
+  return Object.freeze({
+    id: MAINNET_SHAPE_8453_BUNDLE_ID,
+    mainnetShape: Object.freeze({
+      ...STAGE_A_APPROVED,
+      inboundFacilitator: Object.freeze({ ...STAGE_A_APPROVED.inboundFacilitator, origin: `http://127.0.0.1:${String(facilitatorPort)}` }),
+      refunds: Object.freeze({ ...STAGE_A_APPROVED.refunds, contact: TEST_REFUND_CONTACT }),
+    }),
+  });
+}
+
+/** env の選択から、試験の束と表（8453 は本番の表のまま）。 */
+export function shapeBundleOf(env: Readonly<Record<string, string | undefined>>, facilitatorPort: number): { readonly constants: DeploymentConstants; readonly networks: readonly KnownNetwork[] } {
+  const choice = env[MAINNET_SHAPE_TEST_ENV.bundle];
+  if (choice === "8453") return { constants: baseMainnetShapeConstantsOf(facilitatorPort), networks: KNOWN_NETWORKS };
+  if (choice === undefined || choice === "" || choice === "84532") return { constants: baseSepoliaShapeConstantsOf(facilitatorPort), networks: TEST_BASE_SEPOLIA_SHAPE_NETWORKS };
+  throw new Error(`unknown ${MAINNET_SHAPE_TEST_ENV.bundle}`);
+}
 
 /** 合成の chain の URL が loopback の合成のサーバでない時の固定の文（fixture の子は、これを出して 2 で終わる）。 */
 export const SYNTHETIC_CHAIN_URL_REFUSAL = "synthetic chain URL refused: only http://127.0.0.1:<port> (the test's own synthetic chain) is allowed";
@@ -149,19 +181,19 @@ function required(name: string): string {
 }
 
 /** 試験の起動側の選択肢（harness と、計画を前もって組む試験が同じものを使う）。 */
-export function mainnetShapeHostOptionsOf(input: { readonly facilitatorPort: number; readonly entryPort: number; readonly journalPath: string }): HostOptions {
+export function mainnetShapeHostOptionsOf(input: { readonly facilitatorPort: number; readonly entryPort: number; readonly journalPath: string; readonly constants?: DeploymentConstants }): HostOptions {
   return {
     activation: RAILS_NONE,
     bind: "127.0.0.1",
     port: input.entryPort,
     journalPath: input.journalPath,
     mainnetPublic: true,
-    deploymentConstantsForTest: baseSepoliaShapeConstantsOf(input.facilitatorPort),
+    deploymentConstantsForTest: input.constants ?? baseSepoliaShapeConstantsOf(input.facilitatorPort),
   };
 }
 
 /** journal が無ければ初期化する（本番の初期化の道具と同じ読み取り・同じ検査。束と表は試験のもの）。 */
-export async function initMainnetShapeJournal(options: HostOptions, env: Readonly<Record<string, string | undefined>>): Promise<void> {
+export async function initMainnetShapeJournal(options: HostOptions, env: Readonly<Record<string, string | undefined>>, networks: readonly KnownNetwork[] = TEST_BASE_SEPOLIA_SHAPE_NETWORKS): Promise<void> {
   const plan = hostPlanOf(options, env);
   if (existsSync(options.journalPath)) return;
   const dir = mkdtempSync(path.join(tmpdir(), "mainnet-shape-init-"));
@@ -169,22 +201,25 @@ export async function initMainnetShapeJournal(options: HostOptions, env: Readonl
   writeFileSync(configPath, JSON.stringify(plan.config), { mode: 0o600 });
   const config = loadMainnetRuntimeConfig({ ...plan.mainnet!.journalInit.env, ROUTER_CONFIG_PATH: configPath }, (file) => readFileSync(file, "utf8"), {
     constants: options.deploymentConstantsForTest!,
-    networks: TEST_BASE_SEPOLIA_SHAPE_NETWORKS,
+    networks,
   });
-  await initMainnetJournal(config, options.deploymentConstantsForTest!, { networks: TEST_BASE_SEPOLIA_SHAPE_NETWORKS });
+  await initMainnetJournal(config, options.deploymentConstantsForTest!, { networks });
 }
 
 async function main(): Promise<void> {
   const E = MAINNET_SHAPE_TEST_ENV;
-  const testOptions = mainnetShapeHostOptionsOf({ facilitatorPort: Number(required(E.facilitatorPort)), entryPort: Number(required(E.entryPort)), journalPath: required(E.journal) });
+  const facilitatorPort = Number(required(E.facilitatorPort));
+  const bundle = shapeBundleOf(process.env, facilitatorPort);
+  const testOptions = mainnetShapeHostOptionsOf({ facilitatorPort, entryPort: Number(required(E.entryPort)), journalPath: required(E.journal), constants: bundle.constants });
   const productionProbe = process.env[E.productionBundle] === "1";
   const options: HostOptions = productionProbe ? { ...testOptions, deploymentConstantsForTest: PRODUCTION_DEPLOYMENT_CONSTANTS } : testOptions;
-  if (!productionProbe) await initMainnetShapeJournal(options, process.env);
+  if (!productionProbe) await initMainnetShapeJournal(options, process.env, bundle.networks);
   const extra = testEnvOf(process.env);
+  const real = process.env[E.facilitator] === "real";
   const running = await startMainnetShapeHostForTest(options, {
     childScriptForTest: "tests/fixtures/mainnet-shape-router-process.ts",
     childEnvExtraForTest: extra,
-    facilitatorScriptForTest: "tests/fixtures/mainnet-shape-facilitator-process.ts",
+    facilitatorScriptForTest: real ? "tests/fixtures/mainnet-shape-real-facilitator-process.ts" : "tests/fixtures/mainnet-shape-facilitator-process.ts",
     facilitatorEnvExtraForTest: extra,
     ...(process.env[E.restartMs] === undefined ? {} : { facilitatorRestartMsForTest: Number(process.env[E.restartMs]) }),
     ...(process.env[E.drainMs] === undefined ? {} : { drainTimeoutMsForTest: Number(process.env[E.drainMs]) }),

@@ -1070,6 +1070,27 @@ describe("額の上限 103,000（`approvedHandoverLimitsOf` から。新しい l
   });
 });
 
+// P-T12（実プロセスの通しで見つけた食い違い）: Router の印のある offer（署名を返す形の入口）は `extra.entry = "handover"` を持ち、Router は
+// それを requirements と accepted の両方にそのまま写す。mainnet の形の枠はこの 1 つの鍵と値だけを足して受ける（ほかの鍵・値は今までどおり拒む）。
+describe("Router の印のある offer の extra（`entry: \"handover\"`）", () => {
+  const routerExtra = { name: "USD Coin", version: "2", challengeNonce: `0x${"ab".repeat(32)}`, expiresAt: NOW_S + 600, routeBinding: "handover|usdc-base|x", fundsMoveOnCredential: false, entry: "handover" };
+  test("mainnet の枠: Router が送る形の extra（`entry: \"handover\"` を含む）で verify は 200 の有効、settle も条件の検査を通る", async () => {
+    const f = await frame({ ready: true });
+    expect(await f.verify(body({ domain: routerExtra as never, nonce: nonceOf(7) }))).toEqual({ status: 200, body: { isValid: true, payer: FROM } });
+    // settle: 条件の検査で `unexpected_extra_key` にならない（その先の送る道の答えはこの試験の外。R-k nit 1）。
+    const settled = await f.settle(body({ domain: routerExtra as never, nonce: nonceOf(12) }));
+    expect((settled.body as Record<string, unknown>)["errorReason"]).not.toBe("unexpected_extra_key");
+  });
+  test.each([
+    ["`entry` の値が違う", { ...routerExtra, entry: "usdc" }],
+    ["知らない鍵", { ...routerExtra, other: "x" }],
+  ])("mainnet の枠: %s → verify も settle も 400 `unexpected_extra_key`", async (_label, extra) => {
+    const f = await frame({ ready: true });
+    expect(await f.verify(body({ domain: extra as never, nonce: nonceOf(8) }))).toEqual({ status: 400, body: { isValid: false, invalidReason: "unexpected_extra_key" } });
+    expect(await f.settle(body({ domain: extra as never, nonce: nonceOf(13) }))).toEqual({ status: 400, body: { success: false, errorReason: "unexpected_extra_key", network: NETWORK } });
+  });
+});
+
 // P-T9c（Codex 6）: SDK の verify の答えは欄を読む前に確かめる。無い・形が違う → 読めない時と同じ 502（internal_error にしない）。
 describe("SDK の verify の答えの確かめ", () => {
   test.each([

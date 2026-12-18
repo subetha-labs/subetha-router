@@ -394,6 +394,234 @@ P-T5c で決めたこと:
 - **P-T13**: 停止を解く道具と運用者の解決の口に、本物の読み取りの部品を渡す（今は渡されなければ断る）。
 - **文書**: 設計書と記録の文書に、`halt_unrecorded`・`recovery_owned`・回復中の止め・停止の印・`journal_failed` を書き足す（オーナーの了承の後）。
 
+P-T12 で触ったファイル: 新規 `tests/wire/mainnet-shape-flow.test.ts`・`tests/wire/mainnet-shape-restart.test.ts`、新規 `tests/fixtures/mainnet-shape-real-facilitator-process.ts`（本物の facilitator の試験の入口）・`tests/fixtures/mainnet-shape-chain-server.ts`（合成の chain。証拠の口と送信の口）・`tests/fixtures/mainnet-shape-flow-harness.ts`、`tests/fixtures/mainnet-shape-host.ts`・`tests/fixtures/mainnet-shape-router-process.ts`（P-T11 の部品に 8453 の試験の束と本物の facilitator の選択を足した。既定は P-T11 のまま）、`tools/evm-facilitator.ts`（下の食い違いの直し）、`tests/unit/evm-facilitator-mainnet-frame.test.ts`・`tests/unit/evm-facilitator.test.ts`（その試験を足した）、`src/shared/payment-reasons.ts`（行の番号の固定だけ。動いた 8 行の除外: `accepted`・`eip3009`・`host`・`network`・`origin`・`settle`・`utf8`・`verify`）。R-k の直しで足したもの: 新規 `tests/unit/mainnet-shape-chain-server.test.ts`、`tests/unit/mainnet-reconcile.test.ts`・`tests/unit/mainnet-accept-issue.test.ts`（試験を 1 つずつ足した）。書き手は Opus。既存の試験の期待は変えていない。
+
+P-T12 の通しで見つけて直した食い違い（試験を先に書いた）: Router の印のある offer は `extra.entry = "handover"` を持ち、Router はそれを requirements と accepted にそのまま写す。本物の facilitator の条件の検査（`checkBinding`）はその鍵を知らず、全ての購入が 400 `unexpected_extra_key` → Router の `verify_failed` になっていた（偽物の facilitator では見えない）。mainnet の形の枠だけ、この 1 つの鍵と値を受けるようにした（値が違う・ほかの鍵は今までどおり拒む）。testnet は前のまま（`tests/unit/evm-facilitator.test.ts` の「testnet: extra の `entry`…は今までどおり 400 `unexpected_extra_key`」で固定）。本物の SDK の verify がこの鍵を受けるかは、合成の chain では確かめていない（P-T14 の 84532 の実測で見る）。
+
+P-T12 の本物の facilitator と偽物の使い分け:
+
+| 段 | 使ったもの |
+|---|---|
+| 起動の確かめ（chain id・頭の新しさ・実装と EIP-1967 の slot・`DOMAIN_SEPARATOR`・手数料の形・最初の入金）、journal の印と控え、lock、送る順（意図 → 控え → 確かめ直し → 1 回の `eth_sendRawTransaction` → `submitted` → receipt の結び付け → `settled`）、費用、起動の復旧、drain | 本物（`startMainnetFacilitatorForTest`。送る側の transport は合成の chain の送信の口） |
+| settle の読み取り（`chainIoOf`: `authorizationState`・log・receipt・手数料の見積もり） | 試験の小さな JSON-RPC の読み手（合成の chain へ。値の確かめは本物の核の `strictReaderOf`） |
+| SDK の verify | 手元の EIP-712 の署名の確かめ（本物の SDK は合成の chain に無い contract の simulate を要る） |
+| 準備の口 | 常に準備あり（gas・残高・上限の条件は本物の核が足す） |
+| 回復だけの状態（下の表の A115〜A118 と A49 の 3 つ目） | P-T11 の偽物の facilitator（84532 の束。上限を使い切った・nonce が止まった状態を作るため） |
+
+P-T12 で測った待ち時間（実プロセス、合成の chain。中央値。買い手に示す値 `buyerWaitMs` は 150,000 ms）: challenge（402）まで 20〜25 ms、支払いから発行まで 216〜255 ms（最大 277 ms）、取り直し 2〜3 ms、支払いから見届けの決着（`finalized`）まで 854〜896 ms（3 回の走らせの範囲）（見届けの間隔を 1 秒にした試験の値）。合成の chain は送るたびに確認の数の block をすぐに掘るので、本物の Base の block の間隔は入っていない。Router と facilitator の手間の分の値。P-T1 の実測（上の (3): block の間隔 0.2 秒、`finalized` は約 914 秒・約 4,570 block 遅れ）に従えば、確認 20 は約 4 秒で、観測の窓（`budgetMs` 30 秒 − `searchReserveMs` 8 秒 = 約 22 秒）に収まる（R-k should-fix 4 で、前の「確認 20 で 40 秒ほど」を直した。これは P-T1 の実測と合わない誤り）。値の出し直しは P-T13 の実測の門のまま（本番の値は変えていない）。
+
+**P-T13 で必ず決着させる食い違い**（R-k should-fix 4 の確認で見つけた。値は変えていない）: block の時刻は整数の秒で、facilitator の核の `chronological`（`tools/evm-facilitator.ts`）は 番号 N < M の 2 つの block に 時刻(M) ≥ 時刻(N) + (M − N) を求める（1 block に 1 秒以上）。block の間隔が本当に 0.2 秒なら、続く block が同じ時刻を持ち、この検査が本物の Base の block の組を「順が合わない」と拒む。逆に検査の前提（1 秒以上、たとえば 2 秒）が正しいなら、確認 20 は 40 秒ほどになり、観測の窓（約 22 秒）を越えて、普通の成功した支払いがいつも `unknown` になる。どちらかが誤り。P-T13 の実測で、block の番号と時刻の組（連続する block の時刻の差）を取り、検査と窓（`confirmations`・`budgetMs`・`searchReserveMs`）の組を出し直す。探索の範囲（`logWindowBlocks` 2,000）は、0.2 秒なら約 400 秒で、`finalized` の遅れ（約 914 秒 ≒ 4,570 block）より短い。見届けは確定の block が期限を過ぎた最初の回（間隔 60 秒）で探すので、取引は確定の block より「取り込みから期限までの残り + 見届けの間隔」の分だけ前にあり、0.2 秒なら普通は 1,000 block 前後で範囲の中だが、Router が長く止まっていれば範囲の外になり、格上げ（運用者）になる。これも P-T13 で間隔と一緒に出し直す。
+
+**P-T13 の公開の条件（時刻の順と証拠の窓の両立。R-k の 2 回目のレビューで決めた）**: 次を全て満たすまで、本番の拒否を外さない（今の本番の値は変えていない）。
+
+1. 続いた正規の block の番号と時刻を実測する。
+2. 同じ時刻の続く block が正当（Base の決まりのとおり）なら、高さ 1 つに 1 秒の規則（時刻(M) ≥ 時刻(N) + (M − N)）を「時刻は減らない」に置き換える。同じ高さの block の一致、隣り合う block の親の hash、authorization の有効な時間、正規であることの検査は残す。
+3. そうでなければ時刻の順の規則は残し、証拠の予算（`budgetMs`・`searchReserveMs`）と、それに依る時間の関係を出し直す。
+4. 確認の深さ（`confirmations` 20）は残す。変えるのはオーナーの別の承認があった時だけ。
+5. 確定の後の探索の範囲（`logWindowBlocks`）は、確定の anchor と、見込まれる見届けの遅れに合わせて決める。
+
+P-T12 で決めたこと:
+
+- **段階 A の束を運用者の道具（`runMainnetToolCli`）に渡すことは、しなかった**（未実施）。入口が段階 A の束を使えば、facilitator の本番の拒否（`FACILITATOR_MAINNET_REFUSAL`）が道具の側で外れる。本番の 3 つの拒否は P-T13 まで残すので、P-T13 で拒否と一緒に外す。入口が `deps` を渡さず本番の束を使うことは、`tests/wire/mainnet-shape-flow.test.ts` の静的な試験で固定した。試験の束での道具の動きは P-T11 の `tests/unit/evm-facilitator-mainnet-cli.test.ts` のまま。
+- **8453 の試験の束**: 本物の核は 8453 だけを受ける（84532 の束では動かない）ので、P-T12 の通しは Base mainnet の試験の束（`STAGE_A_APPROVED` と loopback の origin の port。試験の入口だけが差し込める）で Router の子と facilitator の両方を動かす。束・合成の chain・harness・本物の facilitator の試験の入口は `src/`・`tools/` から参照されない（静的な試験）。本物の facilitator の試験の入口に本番の束を渡すと、env を読む前に本番の拒否で止まる（journal を作らない・listen しない）。
+- **合成の chain の時刻**: 頭は今より 20 秒前に置き、送るたびに 21 block を掘る（Router の証拠の読み手の許し ±30 秒、facilitator の ±60 秒）。1 つの chain で続けて送るのは 2 回までなので、試験ごとに chain を立てる。
+- **送った直後の SIGKILL**: 立て直した facilitator は起動の復旧で自分の取引を `settled` に結び付ける（送り直さない。facilitator の復旧だけでは発行しない）。Router の注文は「決済の答えが無い」（`unknown`）のまま発行しない。運用者の手がかり無しに、確定の block の時刻が期限を過ぎた後の見届けが探索で取引を見つけて `paid_finalized`（restart の 1a。格上げの行は無い）。探索で本当に見つからない取引（node の log の探索に出ない。restart の 1b）だけ、見届けは格上げで止まり、運用者が取引の hash を示して `paid_finalized`（P-T11 と同じ口）。運用者の hash も、block の log に出ない間は `pending` のまま（receipt だけでは決着させない）。R-k should-fix 3 の前は、運用者の口だけで決着させていた（自動の見届けを確かめていなかった）。
+- **送ったが chain に届かない間の SIGKILL**: 立て直した facilitator は送り直さない。注文は未決着のまま（払っていないとは言わない）。
+- **restart の 3 が負荷の下で落ちた原因（試験の側。製品の不具合ではない）**: 試験が facilitator の `settled` を見た直後に Router を止めていたので、負荷の下では Router の `source_acknowledged` より前に止まることがあった。その場合、注文は `source_pending` から再起動で `unknown`（`interrupted_at_restart`）になり、確定の block の時刻が `validBefore` を過ぎてから決着する（試験の待ち 120 秒の直後だった）。試験は Router 自身の `source_acknowledged` を待ってから止めるように直した（待ち時間は変えていない）。他の wire の試験 8 ファイルと同時に走らせて、restart のファイルは 4 件全てが通った。
+- **知っておく動き（P-T13 で確かめる）**: 再起動の後に決着を待つ注文の見届けは、期限の前の回数を数えて倍に延ばす。そのため、上の早い停止の場合は、期限の後の決着が試験で最大 128 秒、本番で最大 `maxBackoffMs`（15 分）遅れうる（書き手のコードの読みで、最後まで走らせてはいない）。買い手への待ちの示し方と運用の手順書に関わるので、P-T13 の実測と一緒に見る。
+
+**規則からの逸れ**（記録する規則違反）: 最初の回で、試験の部品の 2 か所（`tests/fixtures/mainnet-shape-real-facilitator-process.ts` の 1 回、`tests/wire/mainnet-shape-flow.test.ts` の 1 回）を、Edit/Write ではなく `python3` の置き換えで書き換えた。ファイルの編集は Edit/Write だけ、という指示に反する（どちらも試験の部品）。R-k の直しの回では interpreter で編集していない（Edit/Write だけ）。
+
+**R-k（REVISE）の直し**（書き手は Opus。試験を先に書き、落ちることを見てから直した）:
+
+- must-fix 1（A50）: `tests/unit/mainnet-reconcile.test.ts` に組み合わせの試験を足した（一覧の拒否の理由に、実際に載った取引の hash を付けた settle の応答 → `unknown` → 確定の後の見届けで `paid_finalized`、発行なし、出し直しでも settle は 1 回のまま）。
+- must-fix 2（A131）: `tests/wire/mainnet-shape-flow.test.ts` に、形は正しくほかは全て正しい credential を、別の chain（84532）・別の contract に向けて署名した 2 つの場合を足した（発行なし、送信 0 回、facilitator の journal は `gas_cap_init` だけ）。harness の `openOrder` に署名の domain だけを変える選択を足した。
+- must-fix 3（自動の見届け）: `tests/wire/mainnet-shape-restart.test.ts` の 1 を 1a（運用者の口を呼ばず、見届けが自分で `paid_finalized`。決着の時刻は期限の後、格上げなし）と 1b（合成の chain の `hideFromLogSearch` で取引の log を block の log の答えに出さない → 格上げ 1 度・決着なし。その間に運用者が hash を示しても、receipt と block の log が合わないので `pending` のまま決着しない。索引が追いついた後に運用者の hash で `paid_finalized`）に分けた。実プロセスで自動の見届けは働いた（1a が通る）。探索の範囲を短くする形は、読み手の設定だけを変えると core の期待する範囲（設定の文書の値）と食い違い、探索が「不完全」のまま格上げに進まないので使わなかった（設定は本番の生成の値のまま）。
+- should-fix 4: 上の待ち時間の段を直し、食い違いを P-T13 の課題として書いた。
+- should-fix 5: 合成の chain の送信の口が、取引の chain id と nonce（違えば JSON-RPC の error で断る）、authorization の EIP-712 の署名・有効な時間・使用済み（違えば失敗の receipt、log なし）を確かめる。新規 `tests/unit/mainnet-shape-chain-server.test.ts`。
+- should-fix 6: A119・A120 の wire の対応を外した（下の表）。
+- should-fix 7（A138）: `tests/unit/mainnet-accept-issue.test.ts` に、署名の前の記録の直後・鍵の前に同じ注文の格上げの行が入る試験を足した（鍵 0 回、発行なし）。
+- nit: frame の試験は settle も呼ぶ（Router の印は settle でも `unexpected_extra_key` にならない、違う値・知らない鍵は verify も settle も 400）。FR-P35 は、この機械の loopback でない IPv4 の住所でも運用者の口に届かないことを見る（対照として 0.0.0.0 に立てた口には届くことも見る。機械の外へは出ない）。A6・A8 は部品の能力と本番の読み手の当てはまりを分けて書いた。
+
+### P-T12: 設計 §8 の各場合と試験の対応
+
+ファイル名は `tests/unit/` を省く（`tests/wire/` は書く）。`%s` の題は `test.each` で、[ ] にその行を書く。題は頭の部分だけを写したものがある。wire の行は facilitator が本物か偽物かを書く。P-T12 の新しい試験と、ここに挙げた試験のファイルは全て手元で通した（`mainnet-*`・`evm-facilitator*`・`payment-reasons-pin`・`chain-rpc-fixture`・`config-golden`・`network-table`・`refund-operator`・`handover-config`・`tests/wire/entry-drain`・`tests/wire/mainnet-recovery-only`）。
+
+| # | §8 の項 | 場合 | 試験のファイル | 試験の題 |
+|---|---|---|---|---|
+| A1 | chain の fixture | block の列と親の hash | chain-rpc-fixture; mainnet-evidence-reader | 「block の hash は中身に依る…」、「着いた block の番号の違い: 辿った block の番号がちょうど 1 減らない」 |
+| A2 | 〃 | receipt | mainnet-evidence-reader | 「null receipt is not yet…」、「receipt の欄の欠け・型の違い・長さの違い・知らない status は「まだ」（malformed_response）」 |
+| A3 | 〃 | log | mainnet-evidence-reader | 「正直な取り込み: anchor の祖先、実装の確かめ、一致する AuthorizationUsed と直後の Transfer、hash に固定した authorizationState」 |
+| A4 | 〃 | `authorizationState` | chain-rpc-fixture; mainnet-evidence-reader | 「authorizationState の calldata は長さがちょうどの時だけ答える」、「一致する log はあるが、anchor での authorizationState が偽」 |
+| A5 | 〃 | 実装の slot と `Upgraded` | mainnet-evidence-reader | 「implementation changed: 動いている間の実装の変更は X…」、「同じ block の中で変えて戻す…」 |
+| A6 | 〃 | `safe`／`finalized` | mainnet-evidence-reader | `finalized`: 「finalized が読めない・頭より新しければ起動しない」、「R-c 4 same height…」。**`safe` は本番の読み手には当てはまらない**: 読み手は `finalized` だけを読み、`safe` を読む道が無い。試験の部品（`tests/fixtures/chain-rpc.ts` と P-T12 の合成の chain）は `safe` の tag も答えられるが、それは部品の能力で、読み手の試験の対象ではない |
+| A7 | 〃 | 載り直し | chain-rpc-fixture; mainnet-evidence-reader | 「requireCanonical: 既定の node は正規でない block を断り…」、「書く直前に正規でなくなる…」 |
+| A8 | 〃 | 複数の node の食い違い（batch を含む） | mainnet-evidence-reader | 「複数の node の食い違い: anchor より先の node が receipt を答える」、「複数の node の食い違い: 呼び出しごとに node が替わり…」。**batch の中の食い違いは本番の読み手には当てはまらない**（試験の部品が batch を答えられるかとは別）: 読み手は batch を送らず（「only allowed methods, only hash-pinned reads…batch なし」）、batch の答えは拒む（「壊れた JSON-RPC の封筒（…batch の配列…）」） |
+| A9 | 〃 | 答えない・遅い・壊れた応答 | mainnet-evidence-reader | 「timeouts: 答えない node は rpcTimeoutMs で見捨てる（「まだ」）」、「遅い応答も期限の内なら受ける」、「壊れた JSON-RPC の封筒…」 |
+| A10 | 〃 | `eth_getLogs` の範囲の拒否と打ち切り | mainnet-evidence-reader | 「探索の拒否: どれかの範囲が error なら不完全」、「打ち切り: 結果が多すぎるという error、途中で切れた応答は不完全」 |
+| A11 | 証拠 | §2.3 の分類の全ての行 | mainnet-evidence-classify | 「b: 成功の receipt・状態が真…」、「c: 失敗の receipt で一致する event が無い…」、「d: receipt が無い…」、「X: 取り込みの block に proxy の Upgraded がある…」 |
+| A12 | 〃 | すり替え | mainnet-evidence-reader; mainnet-evidence-classify | 「すり替え: 一致する AuthorizationUsed の直後の Transfer が別の受取先・別の額」、「正しい受取先への Transfer でも…」 |
+| A13 | 〃 | 複数の authorization の取引 | mainnet-evidence-reader | 「複数の authorization の入った取引: それぞれの AuthorizationUsed を自分の直後の Transfer と組にし…」 |
+| A14 | 〃 | 一致する log が 2 つ | mainnet-evidence-reader | 「一致する log が 2 つ」 |
+| A15 | 〃 | 実装のアドレスの log | mainnet-evidence-reader | 「実装のアドレスの log は数えない（発行元は承認した proxy だけ）」 |
+| A16 | 〃 | topics・data・詰め物の崩れ | mainnet-evidence-reader | 「log の形の崩れ: %s」 |
+| A17 | 〃 | `removed` の log | mainnet-evidence-reader | 「removed log: receipt の removed が true の log は形の崩れ（食い違い）」、「removed の欄が無い log も受けない」 |
+| A18 | 〃 | 取り消し | mainnet-evidence-reader | 「取り消し: 一致する AuthorizationCanceled を返す」 |
+| A19 | 〃 | 一致する log を持つ失敗の receipt | mainnet-evidence-reader; mainnet-evidence-classify | 「一致する log を持つ失敗の receipt: 失敗と log の両方を事実として返す…」、「failed receipt with matching log…→ a…」 |
+| A20 | 〃 | receipt の hash の食い違い | mainnet-evidence-reader | 「receipt の hash の食い違い: 別の取引の receipt が返る」 |
+| A21 | 〃 | 遅れて現れる receipt | mainnet-evidence-reader | 「遅れて現れる receipt: 最初は「まだ」、後で観測できる」 |
+| A22 | 〃 | 頭の後戻り | mainnet-evidence-reader | 「head going backwards: 頭の後戻りは「まだ」」 |
+| A23 | 〃 | fork をまたぐ応答 | mainnet-evidence-reader | 「fork をまたぐ応答…」、「foreign fork…」 |
+| A24 | 〃 | 辿れない祖先 | mainnet-evidence-reader | 「辿れない祖先: 途中の block が返らない」 |
+| A25 | 〃 | 着いた block の番号の違い | mainnet-evidence-reader | 「着いた block の番号の違い: 辿った block の番号がちょうど 1 減らない」 |
+| A26 | 〃 | 探索の拒否・打ち切り・重複 | mainnet-evidence-reader | 「探索の拒否…」、「打ち切り…」、「重複: 同じ (blockHash, logIndex) で全ての欄が同じなら 1 つにまとめる」 |
+| A27 | 〃 | 探索で食い違う候補 | mainnet-evidence-reader; mainnet-evidence-classify | 「探索で食い違う候補: 別々の取引の手がかりを全て返す…」、「食い違う候補: 受け入れ候補が 2 つ → search_candidates_conflict…」 |
+| A28 | 〃 | 書く直前に正規でなくなる | mainnet-evidence-classify; mainnet-accept-issue | 「書く直前に正規でなくなる（…）→ 食い違い（recheck_conflict）」、「non-canonical before commit…」 |
+| A29 | 〃 | 2 回目の読み取りで log が変わる | mainnet-evidence-classify; mainnet-accept-issue | 「2 回目の読み取りで log が変わる・取り込みの番号・hash・位置が変わる…」、「2 回目の読み取りで log が変わる: 確かめ直しの log が 1 回目と違えば `source_settled` を書かない」 |
+| A30 | 〃 | 動いている間の実装の変更 | mainnet-evidence-reader; mainnet-accept-issue | 「implementation changed…」、「動いている間の実装の変更: 止める行を先に書き、その注文は `unknown`…」 |
+| A31 | 〃 | 同じ block の中で変えて戻す | mainnet-evidence-reader | 「同じ block の中で変えて戻す: slot は承認した値のままでも、取り込みの block の Upgraded の log で X」 |
+| A32 | 記録 | 鎖の違反: 欠け | mainnet-record-reducer | 「欠け: 束縛の無い pending、予約の無い署名の前の記録、署名の前の記録の無い発行」 |
+| A33 | 〃 | 鎖の違反: 順序 | mainnet-record-reducer | 「settled before acknowledged」 |
+| A34 | 〃 | 鎖の違反: 重複 | mainnet-record-reducer | 「重複: 1 度だけの行の 2 つ目、同じ注文の 2 つ目の created」 |
+| A35 | 〃 | 鎖の違反: 版 | mainnet-record-reducer | 「版: rv が 3 でない source_settled」 |
+| A36 | 〃 | 印の欠けた `created` | mainnet-record-reducer | 「印の欠けた created（無い・1 でない・文字列）と、印はあるが読めない created」 |
+| A37 | 〃 | 前の行の無い決着 | mainnet-record-reducer | 「前の行の無い決着・格上げ・閉じる行（束縛の前）」 |
+| A38 | 〃 | 保管のファイルが消えた後のすり替えた nonce | mainnet-signing-boundary | 「vault のファイルが無くなった後も、journal の行だけから確かめられる…」 |
+| A39 | 〃 | credential と `signingDigest` の違い | mainnet-signing-boundary; mainnet-identity | 「digest mismatch: credential の中の authorization の欄が…」、「digest mismatch: `signingDigest` が…違えば拒む」 |
+| A40 | 〃 | 各境での再起動 | mainnet-record-reducer; mainnet-accept-issue; tests/wire/mainnet-shape-restart（本物） | 「%s の後で落ちた注文: 設計 §2.4 の再起動の表のとおり…」、「段の間で止まる（%s）…」、「3. Router の子を決済の後・発行の前に SIGKILL…」 |
+| A41 | 〃 | 決着の後の再起動 | mainnet-record-reducer | 「決着の後の再起動（発行済み・未発行・発行しない決着）」 |
+| A42 | 〃 | 署名の前の記録を書く間の載り直し | mainnet-record-reducer; mainnet-accept-issue | 「署名の前の記録は、述語が偽なら書かない（外れている間）」、「外れただけ（付け替えの確かめがまだ）の注文は、発行しない…」 |
+| A43 | 〃 | 遅れて終わる書き込み（予約） | mainnet-timing | 「予約: 別の注文の控えが止まっている間に取り置きが尽きた…」、「late result never reaches signer…」 |
+| A44 | 〃 | 遅れて終わる書き込み（発行） | mainnet-timing | 「遅れて終わる発行の書き込み…」、「止まっている間に「不確か」と答え、取り直しにも出さない…」 |
+| A45 | 〃 | 証拠の無い構成での起動の拒否 | mainnet-accept-issue; mainnet-config | 「証拠の読み手の無い合成は、注文の作成も購入も受けない」、「6. 受信の証拠の設定は必須」 |
+| A46 | 〃 | journal が無い・空・`deploymentId` の違い | mainnet-journal-init | 「journal が無い: 拒む…」、「空の journal: 拒む」、「wrong deployment…」 |
+| A47 | 同一性 | 同じ authorization を 2 つの注文に同時に | mainnet-identity; mainnet-accept-issue | 「same authorization two orders: 印のある journal は 2 つ目の束縛を拒む…testnet の journal は今までどおり受ける」、「concurrent orders…」、「同時の要求…」 |
+| A48 | 見届け | 束縛の直後に落ちて買い手が戻らない | mainnet-reconcile | 「bound and abandoned…」 |
+| A49 | 〃 | 受け付けの後に落ちた注文が確定の後に `paid_finalized` | mainnet-reconcile; tests/wire/mainnet-recovery-only（偽物）; tests/wire/mainnet-shape-restart（本物） | 「受け付けの hash T が載らず…→ T′ から paid_finalized…」、「背景の見届けだけで決着する…」、「1a. facilitator を送った直後（載ったが答えの前）に SIGKILL → 立て直し、送り直さない。運用者の手がかり無しに…見届けが自分で `paid_finalized`…」、「1b. 同じ SIGKILL で、取引の log が node の探索に出ず本当に見つからない → 格上げ…運用者が取引の hash を示すと `paid_finalized`」 |
+| A50 | 〃 | 拒否の応答の hash が実は支払いだった | mainnet-reconcile（組み合わせ）; mainnet-accept-issue; mainnet-facilitator-contract | 「拒否の応答に本物の支払いの hash（食い違い）→ `unknown`。確定の後の見届けで `paid_finalized`。発行も 2 回目の settle も無い（出し直しても）」（R-k must-fix 1 で足した 1 つの試験: 応答は一覧の拒否の理由に、実際に載った取引の hash を付ける）。部分: 「core に届いた明示の拒否…」、「失敗の応答に hash（食い違い）→ 不明…」 |
+| A51 | 〃 | 独立に実行された authorization | mainnet-reconcile | 「拒まれた支払い…第三者が authorization を使った…」、「別の使用 T′ が確定した（再起動をはさむ）…」 |
+| A52 | 〃 | `unused_after_expiry` | mainnet-reconcile | 「使われずに期限が切れた → unused_after_expiry → 閉じる…」 |
+| A53 | 〃 | `canceled` | mainnet-reconcile | 「取り消された（AuthorizationCanceled だけの取引）→ canceled」 |
+| A54 | 〃 | 格上げ | mainnet-reconcile; mainnet-evidence-classify | 「状態は使われたのに取引が見つからない → 格上げは 1 度だけ…」、「使用と取り消しの一意さは全体で…」 |
+| A55 | 〃 | 探索の範囲の外の取引を運用者が示す | mainnet-evidence-reader; mainnet-reconcile | 「探索の範囲の外の確定した取引を運用者が示す…」、「探索の窓より古い取り込み…→ 格上げ…」 |
+| A56 | 返金 | 見つかっていない載り直しの hash での申告 | mainnet-refund | 「見つかっていない載り直しの hash での申告…」 |
+| A57 | 〃 | 要求が同一性を省く・すり替える | mainnet-refund | 「要求が同一性を省く → Router が持ち主を決める。すり替える（別の注文）→ identity_mismatch」 |
+| A58 | 〃 | 複数の authorization の取引 | mainnet-refund | 「複数の authorization の入った取引: Router の対象が 2 つ → 予定を作らない…」 |
+| A59 | 〃 | 決着の前の予定の拒否 | mainnet-refund | 「決着の前の予定は断る（見届けが決着していない）。決着の後は通る」 |
+| A60 | 〃 | 受取先を入れ替えた後の前の受取先への支払い | mainnet-refund | 「受取先を入れ替えた後の、前の受取先への支払い…」 |
+| A61 | 〃 | 「使われていない」という申告だけでは放さない | mainnet-refund | 「unused claim alone…」（2 つ） |
+| A62 | 〃 | 集合の保留 | mainnet-refund | 「hold set…」、「集合の保留は、取引の無関係の authorization にも効く…」 |
+| A63 | 〃 | 署名の許しの後・送ったか不確かな記録との衝突 | mainnet-refund | 「署名の許しの後の記録との衝突…」 |
+| A64 | 〃 | 実行済みの送金の記録 | mainnet-refund | 「paid_finalized の注文: 予定は chain から作り…」、「全ての接頭辞が再生でき…」 |
+| A65 | 〃 | 版 3 | mainnet-refund | 「版: 印のある journal の版 3 だけが返金の記録の版…」、「版 3 は旧い例外を通らない…」 |
+| A66 | 時間 | §3 の各境の「満たさない時」 | mainnet-timing | 「残りが「決済の前の仕事」に足りなければ断る…」、「`validBefore − anchor の時刻` が settle の待ち + 余裕に足りない → `not_sent`…」ほか 2 つ |
+| A67 | 〃 | 遅れて戻った結果が鍵に届かない | mainnet-timing | 「settle の成功が settle の待ちを過ぎて戻る → `unknown`…」、「late evidence never reaches source_settled…」、「late result never reaches signer…」 |
+| A68 | 〃 | verify の間に切れる authorization | mainnet-timing | 「verify の間に切れる authorization（chain の時刻が進んだ）→ `not_sent`」 |
+| A69 | 〃 | `validAfter` が anchor の時刻と等しい | mainnet-timing | 「`validAfter` が anchor の時刻と等しい → `not_sent`（settle 0 回）。1 秒前なら通る」 |
+| A70 | 〃 | 時計の進み・戻り | mainnet-timing; mainnet-evidence-reader | 「前に読んだ値より小さい…」、「verify の間に時計が食い違った…」、「R-c 5 clock regression…」 |
+| A71 | 〃 | proxy の切断と drain | tests/wire/mainnet-shape-flow（本物）; tests/wire/entry-drain | 「proxy の切断: 買い手が支払いの途中で切っても Router は注文を進め、同じ credential の出し直しは同じ署名で、送り直さない」、「drain: 進行中の購入があっても、止める合図の後は新しい支払いを受けず…drain: complete」、「進行中の要求が終わるまで子は止まらず…」 |
+| A72 | 〃 | 起動時の時計の差 | mainnet-evidence-reader | 「起動時の時計の差: 頭の時刻と時計の差が許容を越えれば起動しない（進み・遅れとも）」 |
+| A73 | 配備 | §1.1 の表の各行の違反 | mainnet-config | 「1. router.routes は空」〜「11. 受信の facilitator は必須（無い）」 |
+| A74 | 〃 | Router を直接起動するすり抜け | mainnet-compose; evm-facilitator-mainnet-frame | 「直接の起動は mainnet の形を拒む…」、「設定の印が mainnet、送信の network が表で mainnet…→ 拒む…」 |
+| A75 | 〃 | ほかの branch の env との同時の指定 | mainnet-entry-config | 「other branch env…」（2 つ） |
+| A76 | 〃 | token が無い・短い | mainnet-config; mainnet-facilitator-contract | 「8. 返金の運用者の口の token は必須（32 バイト以上）」、「11. 受信の facilitator の token の env は必須」、「token の env が無い・短い合成は起動しない…」 |
+| A77 | 〃 | 運用者の port の衝突 | mainnet-entry-config | 「運用者の port の衝突（公開の入口・facilitator・範囲の外）は計画を作らない」、「port collision…」 |
+| A78 | 〃 | A で Tempo の依存が無い | mainnet-entry-config; mainnet-config | 「A の子の env と能力に Tempo・MPP・Solana・多レールが無い」、「2. 与えてはいけない process の入力: SUBETHA_TEMPO_RPC_URL（Tempo の RPC）」 |
+| A79 | 〃 | 見積もり・購入・秘匿・MCP の口が 404 | mainnet-compose; mainnet-entry-config | 「quote route absent…」、「運用者の口・見積もり・購入・状態・秘匿・標準の入口・入口 usdc-mpp は公開の入口から届かない…」 |
+| A80 | 上流の範囲 | 許可の外の資源に読み取り 0 回 | mainnet-upstreams | 「許可の外の資源（%s）には、読み取りの要求が 0 回」、「一覧の外の資源…」 |
+| A81 | 〃 | 許可の外の受取先で決済と署名 0 回 | mainnet-upstreams | 「payTo not allowed…」、「発行の署名の口に渡る守りの列に `upstream_approved` がある…」 |
+| A82 | 〃 | 符号化と正規化のすり抜け | mainnet-upstreams | 「すり抜けを拒む: %s」、「IDN…」 |
+| A83 | 〃 | 検査の間の一覧の変更 | mainnet-upstreams | 「注文を作る途中…に %s が変わっても…」、「照合は全ての境で呼ばれ…」、「鍵を呼ぶ直前（署名の前の記録の後）…」 |
+| A84 | 〃 | 古い注文 | mainnet-upstreams | 「stale order after allowlist change…」 |
+| A85 | facilitator と Router の間 | §5.4 の 2 つの表の全ての行 | mainnet-facilitator-profile; mainnet-facilitator-contract | verify の 1〜4 の行、settle の「2: 200、`success: true`…」、「unknown stays unknown…」、「%s → 不明（`unknown`、`source_settle_unknown`）。発行しない」 |
+| A86 | 〃 | 状態と body の食い違う組 | mainnet-facilitator-profile; mainnet-facilitator-contract | 「3 の一覧は状態と組…」、「%s → 不明…」[状態と本文の食い違い] |
+| A87 | 〃 | 認証を付ける先の違い | mainnet-facilitator-contract | 「認証を付ける先の違い…」、「ほかの要求には付けない…」 |
+| A88 | 〃 | 成功の応答で hash が空 | mainnet-facilitator-contract; mainnet-facilitator-profile | 「%s → 不明…」[成功の応答で hash が空]、「1: 形が崩れている・欄が食い違う・network が無い／違う → 不明」 |
+| A89 | 自前の facilitator | testnet の network との混在の拒否 | evm-facilitator-mainnet-frame | 「mixed with testnet: 核（frame）も、mainnet の network だけを受ける…」 |
+| A90 | 〃 | testnet の形での 8453 の拒否 | evm-facilitator-mainnet-frame | 「testnet の形は 8453 を拒む（核の組み立て: testnet の集合に無い network）」 |
+| A91 | 〃 | 額 103,000 と 103,001 | evm-facilitator-mainnet-frame | 「103001: verify と settle は 103,001 を 400 `amount_out_of_range` で拒み、103,000 は条件の検査を通る」 |
+| A92 | 〃 | path の token の拒否 | evm-facilitator-mainnet-frame | 「token in path…」（2 つ） |
+| A93 | 〃 | header の token | evm-facilitator-mainnet-frame | 「header の形: 無い・空・`bearer`（小文字）・違う token・余分な空白は 403」、「verify・settle は運用の token だけ…」 |
+| A94 | 〃 | `0.0.0.0` の拒否 | evm-facilitator-mainnet-frame | 「listen: mainnet の核は…0.0.0.0・127.0.0.1 のどちらにも bind しない…」、「bind は 127.0.0.1 だけ…」 |
+| A95 | 〃 | chain id・実装・署名者・domain の違いで起動しない | evm-facilitator-mainnet-frame | 「%s → 固定の文、listen 0 回」[listen before preflight: chain id differs／implementation differs／expected signer differs／the token domain differs] |
+| A96 | 〃 | gas の鍵が testnet の署名者と同じ | evm-facilitator-mainnet-frame | 同じ「%s → 固定の文、listen 0 回」[signer equals a testnet address] |
+| A97 | 〃 | 送る直前で落とす | evm-facilitator-mainnet-recovery | 「%s: 起動は通り network は保留、settle は 503 `network_held`…」[送る直前で止まった（期限の内）] |
+| A98 | 〃 | 送った直後で落とす | evm-facilitator-mainnet-recovery; tests/wire/mainnet-shape-restart（本物） | 「%s: finalized の receipt…→ 記録した hash の `settled`…」[送った直後]、「1a. facilitator を送った直後（載ったが答えの前）に SIGKILL…」・「1b. …」 |
+| A99 | 〃 | receipt の後で記録の前に落とす | evm-facilitator-mainnet-recovery | 同じ `test.each` [receipt の後、記録の前] |
+| A100 | 〃 | nonce が進んでいるのに receipt が無い | evm-facilitator-mainnet-send; evm-facilitator-mainnet-recovery | 「chain の nonce が進んでいる（自分の receipt の無い取引）→ 送信 0…」、「署名者の nonce が、自分の receipt 無しに進んだ → 起動しない…」 |
+| A101 | 〃 | ほかの誰かが先に実行して自分の取引が失敗 | evm-facilitator-mainnet-recovery; evm-facilitator-mainnet-send | 「ほかの誰かが先に authorization を使い…→ `reverted`…」、「自分の取引が revert…」 |
+| A102 | 〃 | L1 の欄が無い receipt | evm-facilitator-mainnet-gas | 「missing l1 fee…」（2 つ） |
+| A103 | 〃 | 予約を超える実費 | evm-facilitator-mainnet-gas | 「予約を超える実費 → 止める（`cost_above_reservation`）…」 |
+| A104 | 〃 | gas の値段の上限 | evm-facilitator-mainnet-gas | 「zero broadcasts when expensive: 見積もりの `maxFeePerGas` が 0.02 gwei を 1 wei 超える…」 |
+| A105 | 〃 | 累計の上限 | evm-facilitator-mainnet-gas | 「累計の上限…」 |
+| A106 | 〃 | 残高の不足 | evm-facilitator-mainnet-gas | 「残高の不足…」 |
+| A107 | 〃 | 上限に達した後の再起動 | evm-facilitator-mainnet-gas | 「上限に達した後の再起動…」 |
+| A108 | 〃 | 行の境で切れた journal と控えの不一致 | evm-facilitator-mainnet-recovery | 「行の境目で切り詰めた journal…」、「同じ長さで中身を巻き戻した journal…」 |
+| A109 | 〃 | 費用の記録に鍵・署名・token が無い | evm-facilitator-mainnet-gas; evm-facilitator-mainnet-send | 「費用の記録に鍵・署名・token・RPC の URL を入れない…」、「費用の記録: 決まった欄だけを log に出す…」 |
+| A110 | 分離 | gas の鍵が Router の子に無い | mainnet-entry-config | 「gas key not in router env…」 |
+| A111 | 〃 | Router の鍵が facilitator の子に無い | mainnet-entry-config | 「router key not in facilitator env…」 |
+| A112 | 〃 | 期待する署名者と違う鍵・Router と同じ鍵 | mainnet-entry-config; evm-facilitator-mainnet-frame | 「鍵が同じ・gas の署名者のアドレスが鍵と違う・Router のアドレスや受取先と同じ gas の署名者は計画を作らない」、「%s → 固定の文、listen 0 回」[expected signer differs ほか] |
+| A113 | 〃 | 送信と証拠の RPC が同じ host | mainnet-entry-config | 「same rpc host…」、「facilitator unavailable でも、食い違う構成は拒む…」 |
+| A114 | 〃 | 準備の token で verify・settle が通らない | mainnet-entry-config; evm-facilitator-mainnet-frame | 「readiness token not for settle…」、「verify・settle は運用の token だけ…」 |
+| A115 | 回復だけの状態 | gas の上限を使い切った | tests/wire/mainnet-recovery-only（偽物） | 「%s: 発行済みの署名は 1 バイトも違わずに取り直せ、残った注文は `paid_finalized`、送り直さない」[cap exhausted] |
+| A116 | 〃 | facilitator が居ない | tests/wire/mainnet-recovery-only（偽物） | 同じ [absent]、「gas の鍵が無い計画（Router だけ）でも立ち…」、「router survives facilitator exit」 |
+| A117 | 〃 | 署名者の nonce が止まっている | tests/wire/mainnet-recovery-only（偽物） | 同じ [nonce blocked] |
+| A118 | 〃 | listen の前に落ちる | tests/wire/mainnet-recovery-only（偽物） | 「starts without facilitator」、同じ [pre-listen failure] |
+| A119 | 成功の応答の後に facilitator が落ちる | 証拠が足りれば 1 回だけ発行 | mainnet-facilitator-contract | 「証拠が足りる: ちょうど 1 回だけ発行し、決済をもう一度試みない（再起動の後も）」。**wire には無い**（R-k should-fix 6 で前の対応を直した）: restart の 3 は Router を落とし、2 は成功の応答の前に facilitator を落とすので、この場合ではない |
+| A120 | 〃 | 証拠が足りなければ発行しない | mainnet-facilitator-contract | 「証拠が足りない（hash の取引が chain に無い）: 発行しない…」。**wire には無い**（A119 と同じ理由） |
+| A121 | facilitator の復旧 | 送る直前・直後に落として「未解決」のまま | evm-facilitator-mainnet-recovery; evm-facilitator-mainnet-send; tests/wire/mainnet-shape-restart（本物） | 「%s: 起動は通り network は保留…」、「送った後（`submitted`）で receipt が無い・nonce が進んでいない → 未解決のまま」、「receipt が期限の内に来ない…」、「2. facilitator を、送った取引が chain に届かず…」 |
+| A122 | 〃 | 期限の後に取り込まれて失敗 | evm-facilitator-mainnet-recovery | 「期限の後に載って失敗した → 実費の `reverted`…」 |
+| A123 | 〃 | 意図の行と控えの間で落とす | evm-facilitator-mainnet-recovery | 「意図の行と控えの間で止まった（控えが 1 行遅れ）…」 |
+| A124 | 〃 | 控えと送信の間で落とす | evm-facilitator-mainnet-recovery | 「%s: 起動は通り network は保留…」[送る直前で止まった] |
+| A125 | 〃 | 控えの書き込みの失敗で送らない | evm-facilitator-mainnet-send | 「控えが書けない → 送信 0…」、「控えが遅い…→ 送信 0」 |
+| A126 | 〃 | gas が高い間の送信 0 件 | evm-facilitator-mainnet-gas | 「zero broadcasts when expensive…」（2 つ） |
+| A127 | 〃 | 枠を超える補充の後の起動 | evm-facilitator-mainnet-gas | 「最初の起動: 上限の初期の行に…」、「説明のつかない残高での起動…」、「journal の入れた額が枠を超える…」 |
+| A128 | testnet の facilitator | 既存の試験が期待を変えずに通る | evm-facilitator; evm-facilitator-base | ファイルの全体（P-T12 は期待を変えていない。足したのは testnet の `entry` の拒否を固定する 1 つ） |
+| A129 | 上限 | 200 件目と 201 件目（再起動をまたぐ） | mainnet-limits | 「201st after restart…」（2 つ） |
+| A130 | 〃 | 形の違う予約の行 | mainnet-limits | 「再生も追記も拒む: %s」、「形の違う予約の行が journal にあれば、起動しない…」 |
+| A131 | D-R4 | Base mainnet の domain の正誤（chain・contract 違い）を受信と送信で | 受信: tests/wire/mainnet-shape-flow（本物）; mainnet-config; evm-facilitator-mainnet-frame; mainnet-identity。送信: tests/wire/mainnet-shape-flow（本物） | 受信（R-k must-fix 2 で足した）: 「D-R4: 受信の authorization の domain の誤り…」の「別の chain（84532）に向けて署名した authorization → 発行しない。chain への送信は 0 回…」・「別の contract（84532 の USDC）に向けて署名…」（形は正しく、ほかは全て正しい credential）。部分（domain の名前・束の domain の違い）: 「8453 の USDC は表の USD Coin／2…」、「DOMAIN_SEPARATOR が束の domain…と違えば起動しない」、「domain の違い・103,001 も、照合より先に 400」、「宛先・額・資産・domain は、記録した上流の offer と同じ…」、「上流の offer が %s → 支払いの challenge を出さない。facilitator の送信・verify は 0 回」[chain 違い（84532）／contract 違い／名前違い] |
+| A132 | 〃 | 上流の読み取りが不正な時に決済 0 回（FR-P5） | tests/wire/mainnet-shape-flow（本物）; mainnet-timing | 「上流の offer が %s → 支払いの challenge を出さない…」、「購入の読み直しが期限の後に戻る → 使わない（`not_sent offer_unavailable`、verify 0 回）」 |
+| A133 | 〃 | 保管のファイルの欠け（FR-P13） | mainnet-signing-boundary | 「vault のファイルが無くなった後も…」 |
+| A134 | 〃 | journal の書きかけ | mainnet-journal-init | 「書きかけの見出し（改行が無い）…」、「行の後・控えの前に落ちる…」 |
+| A135 | 〃 | 行の境で切れた journal の起動の拒否 | mainnet-journal-init | 「truncated at line boundary…」 |
+| A136 | 〃 | 控えの欠け | mainnet-journal-init | 「控えが無い: 拒む」 |
+| A137 | 〃 | 決着が先に出た後に閉じる注文 | mainnet-reconcile; mainnet-record-reducer | 「閉じる行の前に落ちた paid_finalized…」、「閉じる行: 予約の後は無い…」 |
+| A138 | 〃 | 鍵を呼ぶ直前に格上げが入る | mainnet-accept-issue; mainnet-evidence-classify; mainnet-record-reducer | 「escalation at signer: 署名の前の記録の後・鍵を呼ぶ直前に、この注文の格上げの行が入る → 鍵は 0 回、発行しない…」（R-k should-fix 7 で足した 1 つの試験。署名の前の記録が書けた直後に、同じ注文の `source_reconcile_escalated` を journal に書く）。関連: 「predicate at signer…」（停止の場合）、「格上げの行: 全ての符号を…」 |
+| A139 | 〃 | 探索が不完全なままの候補 | mainnet-accept-issue; mainnet-evidence-classify | 「incomplete search blocks issuance…」、「incomplete replacement search…」 |
+| A140 | 〃 | 署名者の入れ替えの後の再生と返金 | mainnet-identity; mainnet-refund | 「replay under the previous signer…」、「署名者を入れ替えて再起動した後の…」、「前の署名者での返金…」 |
+| A141 | 〃 | 1 つの取引の複数の支払いの限界 | mainnet-refund; mainnet-record-reducer | 「集合が予定の行に書ける大きさ（64）を超える取引…」、「つながる組の上限…」、「取り込みの持ち主…」 |
+| A142 | 〃 | 入口 `usdc-mpp` の拒否 | mainnet-entry-config; mainnet-config | 「入口 usdc-mpp を拒む…」、「3. プロファイルは入口 usdc」 |
+| A143 | 〃 | 運用者の口が公開の入口から届かない（FR-P4・P35） | mainnet-entry-config; tests/wire/mainnet-shape-flow（本物） | 「運用者の口・見積もり・…は公開の入口から届かない（404、子への要求 0 回）」、「purchase → evidence → issue → witness…」（運用者の口は `127.0.0.1` だけ。`::1` からは届かない） |
+| A144 | 〃 | 無関係な mainnet の env があっても通常の生成が同じ（FR-P11） | mainnet-entry-config; config-golden; mainnet-config | 「無関係な mainnet の env があっても、通常の生成（none）は golden と bytes で同じ」ほか 2 つ |
+| A145 | 数える | verify・settle・予約・鍵の回数 | mainnet-accept-issue; tests/wire/mainnet-shape-flow（本物） | 「段の間で止まる（%s）…」、「同時の要求…」、「purchase → evidence → issue → witness: 1 回だけ送り…」 |
+| A146 | 〃 | 返金の予定の回数 | mainnet-refund | 「見届けと返金が同時に動く…予定は高々 1 つ…」、「控えの書き込みの失敗: 許さない（unavailable）…」 |
+| A147 | 〃 | journal を開き直した後の結果 | mainnet-accept-issue; mainnet-journal-init | 「正しい支払い: 行は決まった順に 1 つずつ…開き直しても同じで、署名は 1 回」、「開き直すと、追記した行が同じ記録として再生される」 |
+| A148 | wire | 実プロセス・購入 → 証拠 → 発行 → 見届け・SIGKILL | tests/wire/mainnet-shape-flow（本物）; tests/wire/mainnet-shape-restart（本物） | 「purchase → evidence → issue → witness: 1 回だけ送り、発行し、見届けが finalized。取り直しは同じ署名で送り直さない。待ち時間を測る」、SIGKILL の 4 つ: 「1a.」（facilitator を送った直後に落とす → 見届けが自分で `paid_finalized`）、「1b.」（同じ落とし方で探索に出ない取引 → 格上げ → 運用者の hash で `paid_finalized`）、「2.」（送った取引が chain に届かない間に facilitator を落とす → 送り直さない・未決着）、「3.」（Router を決済の後・発行の前に落とす → 立て直して見届けで決着） |
+| A149 | 既存の全試験 | 期待を変えずに通る | 全体の試験 | P-T12 は既存の試験の期待を変えていない。全体の試験は controller が走らせて P-T0 と比べる |
+
+### P-T12: 要求（R §4.1）と試験の対応
+
+| 要求 | 試験のファイル | 試験の題 |
+|---|---|---|
+| FR-P1 | mainnet-config; mainnet-entry-config; mainnet-compose; mainnet-journal-init | 「1. router.routes は空」、「1. router.%s は無い」、「2. 与えてはいけない env の一覧…」、「route が 0 本の生成…」、「SubEtha・subetha-exact・MPP・Solana・動的・秘匿・静的の送信の adapter と、静的の予算は作らない…」、「基準: 全ての節…を持つ testnet の設定は、表なしでも本番の表でも通る」、「testnet の journal はそのまま再生でき…」 |
+| FR-P2 | mainnet-compose; mainnet-entry-config; mainnet-config | 「quote route absent…」、「運用者の口・見積もり・…は公開の入口から届かない…」、「9. 公開の origin は https…」、「一覧は公開の https の origin だけを示す…」 |
+| FR-P3 | mainnet-config; network-table; mainnet-compose | 「4. 承認した network だけ（送信が Tempo mainnet）」、「mixed networks…」、「mainnet の最初の 1 経路…」、「送信の署名の能力は承認した network のものだけ…」 |
+| FR-P4 | mainnet-entry-config; mainnet-config; mainnet-compose | 「A の子の env と能力に Tempo・MPP・Solana・多レールが無い」、「2. 与えてはいけない process の入力: SUBETHA_TEMPO_RPC_URL…」、「この形に無いレールの能力（%s）を渡されたら起動しない」、「入口 usdc-mpp を拒む…」 |
+| FR-P5 | mainnet-config; mainnet-evidence-reader; evm-facilitator-mainnet-frame; mainnet-identity; tests/wire/mainnet-shape-flow | 「8453 の USDC は表の USD Coin／2…」、「§1.3 domain mismatch…」、「DOMAIN_SEPARATOR が束の domain…と違えば起動しない」、「domain の違い・103,001 も、照合より先に 400」、「宛先・額・資産・domain は、記録した上流の offer と同じ…」、「上流の offer が %s → 支払いの challenge を出さない…」 |
+| FR-P6 | mainnet-evidence-reader; mainnet-accept-issue; evm-facilitator-mainnet-frame | 「chain id が違えば起動しない」、「答えが無ければ起動しない…」、「起動時の検査に落ちる読み手・別の network の読み手では、起動しない」、「%s → 固定の文、listen 0 回」[chain id differs] |
+| FR-P7 | mainnet-facilitator-profile; mainnet-facilitator-contract; payment-reasons-pin; tests/wire/mainnet-shape-flow | 「版は 1」、「自前の facilitator の全ての理由…が、表に 1 行ずつある（漏れ 0）」、「verify と settle: その origin の `/verify`・`/settle` へ…」、「not ready is not invalid…」、「SDK の 3 つの package は 2.28.0…」、本物の facilitator と Router の通し「purchase → evidence → issue → witness…」 |
+| FR-P8 | mainnet-evidence-classify; mainnet-accept-issue; mainnet-identity; mainnet-evidence-reader | 「no issuance without evidence…」、「M2: 別の nonce の支払いを確かめた証拠から…」、「one signature across re-inclusion…」、「すり替え…」、「複数の authorization の入った取引…」、「時間が尽きても深さが足りなければ `unknown`…」 |
+| FR-P9 | mainnet-timing; mainnet-records; tests/wire/mainnet-shape-flow | 「試験の設定の値（仮の値）は全ての関係を満たす」、「設定の解析: `router.timing.buyerWaitMs` は必須…」、「関係を 1 つずつ破ると、その群だけが出る」、実プロセスの待ち時間「purchase → evidence → issue → witness…待ち時間を測る」 |
+| FR-P10 | mainnet-evidence-reader; mainnet-timing | 「起動時の時計の差…」、「頭の時刻と時計の差が許容を越えた latest は「まだ」（stale_head）」、「前に読んだ値より小さい…」 |
+| FR-P11 | mainnet-entry-config; config-golden; mainnet-config | 「mainnet-public.json」、「無関係な mainnet の env があっても、通常の生成（none）は golden と bytes で同じ」、「mainnet 用の env…を与えても、公開の生成は変わらない」、「environment を省いた結果と testnet を明示した結果は同じ…」 |
+| FR-P12 | mainnet-config; mainnet-compose | 「この口の受取先は、Router が持つ全ての EVM の署名者と違う…」、「この口の受取先が Router の EVM の署名者と同じなら起動しない…」 |
+| FR-P13 | mainnet-signing-boundary; mainnet-timing; mainnet-journal-init; mainnet-identity; mainnet-record-reducer | 「印のある journal: 行は、文の全体・digest…」、「控えの書き込みの失敗 → 鍵は 0 回…」、「restart: 予約の後・署名の前の記録の後に再起動した注文は、もう署名しない…」、「vault のファイルが無くなった後も…」、「書きかけの見出し…」、「版: rv が 3 でない source_settled」、「返金の保留は発行の述語を偽にする…」 |
+| FR-P14 | mainnet-config; mainnet-compose; mainnet-refund | 「上流の payTo として受けない集合に、全てのプロファイルの受取先が入る…」、「上流の payTo として受けない集合…が送信の rail に渡る」、「受取先の履歴には注文の受取先も入る…」、「設定にある署名を返す形の受取先への、購入の無い支払いは申告の対象…」、「offer を変えたのに指紋が同じ…」 |
+| FR-P16 | mainnet-first-route; mainnet-compose; mainnet-entry-config | 「process の x402 送信の network: 省略時 Base Sepolia、eip155:8453 で Base mainnet の能力…」、「送信の署名の能力は承認した network のものだけ…」、「能力の組み立ては mainnet の network でない・鍵が無いと止まる」 |
+| FR-P16b | mainnet-upstreams | 「すり抜けを拒む: %s」、「stale order after allowlist change…」、「決済の前（読み直しの前）…」、「settle の直前: not_sent…」、「予約の後: unknown…」、「鍵を呼ぶ直前…」、「一覧の中の資源が一覧の外へ転送しても、要求は 1 回…」 |
+| FR-P35（起動の条件） | mainnet-config; mainnet-compose; mainnet-entry-config; refund-operator; tests/wire/mainnet-shape-flow | 「7. 返金の方針は manual（無い）」、「8. 返金の運用者の口の port は必須」、「8. 返金の運用者の口の token は必須（32 バイト以上）」、「返金の運用者の口が先に立ち、その後に買い手の口が開く…」、「返金の運用者の口が立たなければ、買い手の口は一度も開かない」、「listen order…」、「token が無い・違う・形が違う要求は 401…Origin の付いた要求は 403」、loopback だけの bind は「purchase → evidence → issue → witness…」（`127.0.0.1` は届き、`::1` は届かない） |
+| FR-P15 | — | 段階 B（I-1 の範囲の外） |
+
 P-T11 で触ったファイル: `tools/remote-mcp.ts`（見守り・試験の入口・停止の順）、`tools/evm-facilitator-mainnet.ts`（運用者の道具のコマンドの入口）、新規 `tests/fixtures/mainnet-shape-host.ts`、新規 `tests/wire/mainnet-recovery-only.test.ts`、`docs/mainnet-self-facilitator-runbook.md`。タスクの表に無い追加: `tools/rails-entry.ts`（試験の表を渡す引数）、`tests/fixtures/chain-rpc.ts`（chain の id と token の差し替え。既定は同じ）、新規 `tests/fixtures/mainnet-shape-router-process.ts`・`mainnet-shape-facilitator-process.ts`（84532 の子と facilitator の偽物）、新規 `tests/unit/evm-facilitator-mainnet-cli.test.ts`・`mainnet-facilitator-supervisor.test.ts`・`mainnet-shape-fixture-transport.test.ts`。表に挙げた `src/main.ts` は触っていない。書き手は Opus。
 R-j の 2 回目の直し（全て試験を先に書いた）: 立て直すかの判断を、入口の手書きの一覧から facilitator の側の 1 つの分類に移した（新規 `tools/evm-facilitator-startup-reasons.ts`: 2 つのモジュールの起動の断りの理由の union と `Record<理由, "permanent" | "transient">`、恒久の理由ごとの運用者の作業の文。新規 `tests/unit/evm-facilitator-startup-reasons.test.ts` がソースの `StartupError`・`orStartupError` を独立に数え上げて鍵と比べる）。一時の理由は 5 秒から倍にして 5 分で頭打ち、試みごとに理由の語だけの 1 行。混ざっていた 2 つの理由を `tools/evm-facilitator.ts` の起動の復旧の raise の所で分けた: 記録した receipt が今は見えない → `receipt_missing`（一時）、receipt の無い取引の後の nonce の進み（最初の観測と保留の上限）→ `signer_nonce_unreceipted`（一時）。確かめた食い違い（見えて記録と違う receipt、自分の署名者の別の取引、最後の確かめの nonce の食い違い）は `receipt_changed`・`signer_nonce_unexplained` のまま（恒久）。退役・保留の決め方は変えていない（起動しないことは同じで、語だけが変わる）。**既存の試験の期待を変えた**: `tests/unit/evm-facilitator-mainnet-recovery.test.ts` の 7 か所（receipt の無い nonce の進み 6 か所 → `signer_nonce_unreceipted`、「receipt が消えた」1 か所 → `receipt_missing`。理由: 上の分け方の通り、次の観測で変わり得る場合を一時の理由にするため）。止める途中に facilitator が自分で落ちたら drain を失敗にした（`drain: timeout`）。4 つの再起動の条件で返金の運用者の口を確かめ、背景の見届けだけで残った注文が `paid_finalized` になる場合を足した（試験だけ見届けの間隔を短くする env `MAINNET_SHAPE_TEST_WITNESS_INTERVAL_MS`）。偽物の facilitator に verify の遅れ（`verifyDelayMs`）を足した。testnet への影響は無い: 起動の復旧（`recoverAtStart`）は mainnet の枠・印・送る口がある時だけ走る（`tools/evm-facilitator.ts` の呼び出しの条件）ので、testnet は新しい理由の語に届かない（2 回目の報告の「testnet の文言が変わる」は誤り）。
 R-j の 3 回目の直し（試験を先に書き、それぞれ mutation で確かめた）: 「読めない・形の違う答え」と「読めて確かめた違い」が同じ理由だった所を raise の所で分けた: `tools/evm-facilitator-mainnet.ts` の起動の確かめの実装・proxy・domain の形の違う答え → 一時の `preflight_rpc_unavailable`（chain id の形の違いと同じ）、手数料の形の読み取りの失敗・形の違い → 新しい一時の `l1_fee_form_unavailable`。読めて違う時は `preflight_implementation`・`preflight_proxy`・`preflight_domain`・`l1_fee_form_unverified` のまま（恒久）。ほかの恒久の理由を同じ目で見直した: 頭の古さ・載り直しは既に一時、`signer_not_fresh`・`initial_funding_mismatch`・`preflight_chain_id` は形を確かめた後の値の違い、journal・控えの理由はファイルの中身、`recovery_inconsistent` は読めない時を `recovery_unavailable` に分けてある、`receipt_changed` は 2 回目で分けた。分けたのは上の 4 つだけ。起動の復旧の最初の nonce の観測で、journal の次の nonce を越えた進みと pending < latest は receipt が無くても恒久の `signer_nonce_unexplained`（最後の確かめと同じ）にし、その内側だけを一時の `signer_nonce_unreceipted` にした。2 回目に変えた `tests/unit/evm-facilitator-mainnet-recovery.test.ts` の「chain の nonce が journal の次の nonce を越えていれば」の期待は `signer_nonce_unexplained` に戻した（ほかの 6 か所はそのまま）。**既存の試験の期待を変えた**: `tests/unit/evm-facilitator-mainnet-gas.test.ts` の起動時の手数料の形の 2 つ（`isJovian` の失敗・`operatorFeeScalar` の `0x`）を `l1_fee_form_unavailable` に（理由: 読めない答えを一時の理由に分けるため）。止める途中に起動中の立て直しが listen の前に落ちた時も drain を失敗にした。
@@ -571,6 +799,8 @@ P-T5d で決めたこと:
 - **オーナーの判断**: 承認に署名したが使われないまま期限が切れた注文を返金するか（今は、署名の前の記録だけの注文は返金の対象、発行まで進んだ注文は対象外）。
 
 P-T11 で controller が決めたこと: 立て直すかどうかの分け方（戻らない・一時）は、使えるかどうかにだけ関わる。どちらでも起動は拒み、送金・支出・引退・停止の決め方は変わらない。そのため、読み直しで変わりうる観測は一時とし、形の壊れた答え（P-T9c の「項目はあるのに形の壊れた答えは食い違い」の決まり）・記録した受領書の読めるログの違い・証明済みの取引より小さい chain の nonce は、戻らない（運用者が調べてから立て直す）のまま残した。
+
+P-T12 の後の全体の試験（A149。書き手を止めた状態）: 型は通る。7,959 件のうち 7,887 件が通り、7 件が落ちた。P-T0 の基準の `guarded-transport` の 3 件のほかは、負荷による 4 件（`router-cli` の 5 秒の試験の期限、`diagnostics-sink` の event loop の遅れ、`evm-testnets-e2e`、`evm-facilitator.test.ts` の「旧形式の journal では起動しない」の後片付けで一時ディレクトリが空でない `ENOTEMPTY`）で、この 4 ファイルを単独で走らせると 305 件全てが通った。この 4 件は、P-T12 の前の回でも負荷の下で時々落ち、単独では通ってきた。P-T12 で増えた実プロセスの試験で全体の負荷が上がっている。P-T12 の中で直したもの: `handover-restart` の合図のファイルの競合（子が書き終わる前に親が読む。一時ファイルに書いてから名前を変える形に。`tests/fixtures/router-handover-process.ts`、試験の期待は変えていない。合図を使う再起動の 4 ファイルは 37 件全てが通る）と、新しい restart の 3 の停止の時点（上の「P-T12 で決めたこと」）。
 
 P-T11 の後の全体の試験（書き手を止めた状態。Codex の 5 回目と同時に走らせた）: 型は通る。7,926 件のうち 7,851 件が通り、10 件が落ちた。`guarded-transport` の既知の 3 件のほかは、時間に敏感な 7 件（`diagnostics-sink` 5 件・`evm-testnets-e2e`・`multirail-compose`）で、その 3 つの試験のファイルを単独で走らせると 82 件全てが通った。`handover-restart` は単独で 16 件全てが通る（重なると、合図のファイルを書き終わる前に読む既存の競合で落ちることがある）。
 

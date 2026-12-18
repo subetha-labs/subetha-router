@@ -2210,7 +2210,7 @@ function identify(bodyJson: unknown, enabled: ReadonlySet<string>, table: readon
  * `maxAmount` は額の上限（testnet は `MAX_AMOUNT`、mainnet の形の枠は束の受信の上限）。`nowMs` が `undefined` なら時刻の検査をしない
  * （mainnet の形の settle は、束縛を照合より前に、時刻を照合より後に見る。期限の切れた authorization の照合はできるまま）。
  */
-function checkBinding(id: Identified, table: readonly KnownNetwork[], allowlist: ReadonlySet<string>, nowMs: number | undefined, marginMs: number, maxAmount: bigint = MAX_AMOUNT): Check<undefined> {
+function checkBinding(id: Identified, table: readonly KnownNetwork[], allowlist: ReadonlySet<string>, nowMs: number | undefined, marginMs: number, maxAmount: bigint = MAX_AMOUNT, frameExtra = false): Check<undefined> {
   const { requirements, paymentPayload, authorization } = id;
   if (requirements["scheme"] !== "exact") return fail("unsupported_scheme");
   const entry = knownNetworkOf(table, id.network);
@@ -2219,7 +2219,9 @@ function checkBinding(id: Identified, table: readonly KnownNetwork[], allowlist:
   const extra = requirements["extra"];
   if (!isRecord(extra)) return fail("missing_eip712_domain");
   if (extra["name"] !== known.domain.name || extra["version"] !== known.domain.version) return fail("eip712_domain_mismatch");
-  for (const k of Object.keys(extra)) if (!ALLOWED_EXTRA_KEYS.has(k)) return fail("unexpected_extra_key");
+  // mainnet の形の枠だけ: Router の印のある offer の `entry`（値は "handover" だけ。P-T12 の実プロセスの通しで見つけた食い違い）。testnet は前のまま。
+  const routerMark = (k: string): boolean => frameExtra && k === "entry" && extra[k] === "handover";
+  for (const k of Object.keys(extra)) if (!ALLOWED_EXTRA_KEYS.has(k) && !routerMark(k)) return fail("unexpected_extra_key");
   if (extra["assetTransferMethod"] !== undefined && extra["assetTransferMethod"] !== "eip3009") return fail("unsupported_transfer_method");
   // payload の形: EIP-3009 の authorization と 65 バイトの署名だけ（Permit2・EIP-6492・extensions は拒む）。
   for (const k of Object.keys(paymentPayload)) if (!ALLOWED_PAYMENT_PAYLOAD_KEYS.has(k)) return fail("unexpected_payload_key");
@@ -4265,7 +4267,7 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
     const id = identified.value;
     if (frame !== undefined) {
       // mainnet の形の枠: 不変の同一性と方針（network・資産・domain・受取先・額。時刻を除く）を、記録・照合を受ける前に見る（設計 §5.2「検査の順」）。
-      const binding = checkBinding(id, table, allowlistOf(id.network), undefined, 0, maxAmount);
+      const binding = checkBinding(id, table, allowlistOf(id.network), undefined, 0, maxAmount, true);
       if (!binding.ok) return failure(400, binding.reason, id.network);
     }
     if (!isAvailable(id.network)) return failure(503, "network_unavailable", id.network);
@@ -4294,7 +4296,7 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
     if (!identified.ok) return { status: 400, body: { isValid: false, invalidReason: identified.reason } };
     const id = identified.value;
     const deadlines = deadlinesOf(id.network);
-    const binding = checkBinding(id, table, allowlistOf(id.network), clock.now(), deadlines.validBeforeMarginMs, maxAmount);
+    const binding = checkBinding(id, table, allowlistOf(id.network), clock.now(), deadlines.validBeforeMarginMs, maxAmount, frame !== undefined);
     if (!binding.ok) return { status: 400, body: { isValid: false, invalidReason: binding.reason } };
     // mainnet の形の枠: 準備ができていなければ 503（Router は「決済を始めない」と読む。records §5.1 の 4 行目）。条件の検査の後。
     if (frame !== undefined && !(await frameReady(receivedAt + deadlines.facilitatorMs))) return { status: 503, body: { isValid: false, invalidReason: "facilitator_not_ready" } };

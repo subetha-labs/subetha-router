@@ -35,7 +35,8 @@ import { createHandoverCore, markedSigningBoundaryOf } from "../../src/core/hand
 import type { HandoverCore, HandoverHooksForTest, HandoverInclusionWitness, HandoverOrderCreated, HandoverPresented, HandoverPurchaseResult, HandoverStopPoint } from "../../src/core/handover-types.js";
 import { createHandoverVault } from "../../src/core/handover-vault.js";
 import { initMainnetJournalFiles, nodeDurableFs, type DurableFs, type JournalRecord, type MainnetJournal } from "../../src/core/journal.js";
-import { DEPLOYMENT_HALTED_EVENT, DEPLOYMENT_ROW_ID, SOURCE_RECONCILED_EVENT, markedUnrecordedHaltOf, haltMarkerOfText, haltMarkerPathOf, journalNamesProblemOf, managedStorageProblemOf } from "../../src/core/mainnet-records.js";
+import { escalationPayloadOf } from "../../src/core/mainnet-evidence.js";
+import { DEPLOYMENT_HALTED_EVENT, DEPLOYMENT_ROW_ID, SOURCE_RECONCILE_ESCALATED_EVENT, SOURCE_RECONCILED_EVENT,markedUnrecordedHaltOf, haltMarkerOfText, haltMarkerPathOf, journalNamesProblemOf, managedStorageProblemOf } from "../../src/core/mainnet-records.js";
 import { QuoteLedger } from "../../src/core/quote-ledger.js";
 import { IntentStore, MarkedRowRefusedError, openCheckedMainnetJournal } from "../../src/core/store.js";
 import { openMainnetRouter } from "../../src/main.js";
@@ -970,6 +971,31 @@ describe("発行してよい条件を 4 か所で使う（別の注文が見た�
     const { created } = await buy(rig, 1);
     const id = created.paymentId;
     expect(eventsOf(rig, id)).toEqual(["created", "source_credential_bound", "source_pending", "handover_budget_reserved", "source_acknowledged", "source_settled", "handover_issuance_reserved", "handover_authorization", "unknown"]);
+    expect(counted(rig)).toEqual({ ...base, verify: base.verify + 1, settle: base.settle + 1, reservations: base.reservations + 1 });
+    expectRuntimeEqualsReplay(rig);
+  });
+
+  // R-k should-fix 7（§8 A138）: 停止ではなく、この注文の格上げが、署名の前の記録と鍵の呼び出しの間に入る。
+  test("escalation at signer: 署名の前の記録の後・鍵を呼ぶ直前に、この注文の格上げの行が入る → 鍵は 0 回、発行しない。動いている状態は行の再生と同じ", async () => {
+    const rig = await start();
+    const base = counted(rig);
+    const original = rig.store.recordHandoverAuthorization.bind(rig.store);
+    let escalatedId: string | undefined;
+    vi.spyOn(rig.store, "recordHandoverAuthorization").mockImplementation(async (...args) => {
+      const written = await original(...args);
+      // 署名の前の記録が書けた直後（同じ注文）。見届けが書くのと同じ行。
+      escalatedId = args[0] as string;
+      await rig.store.append(escalatedId, SOURCE_RECONCILE_ESCALATED_EVENT, escalationPayloadOf("search_not_found"));
+      return written;
+    });
+    const { created, result } = await buy(rig, 1);
+    const id = created.paymentId;
+    expect(escalatedId).toBe(id);
+    expect(result.kind).not.toBe("issued");
+    const events = eventsOf(rig, id);
+    expect(events.indexOf("handover_authorization")).toBeGreaterThan(-1);
+    expect(events.indexOf(SOURCE_RECONCILE_ESCALATED_EVENT)).toBeGreaterThan(events.indexOf("handover_authorization"));
+    expect(events).not.toContain("handover_issued");
     expect(counted(rig)).toEqual({ ...base, verify: base.verify + 1, settle: base.settle + 1, reservations: base.reservations + 1 });
     expectRuntimeEqualsReplay(rig);
   });

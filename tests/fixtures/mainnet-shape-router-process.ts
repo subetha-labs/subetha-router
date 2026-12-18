@@ -7,13 +7,13 @@
  * - 上流への transport の名前解決と CA（試験の上流の fixture へ）
  * 送信の鍵は起動側が組み立てた env の試験の値（資金なし）。本物の RPC・本物の鍵・送信は無い。
  */
-import { readFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 
 import { EvmEvidenceReader, type EvidenceRpcTransport } from "../../src/adapters/chain/evm-evidence-reader.js";
 import { reportStartupFailure, startRouter, type DynamicTransportHooks, type RouterCapabilities } from "../../src/main.js";
 import { MAINNET_WITNESS_ENV, mainnetRouterProcessCapabilitiesOf } from "../../tools/rails-entry.js";
 import { FIXTURE_PUBLIC_ADDRESS, UnmappedFixtureHostError } from "./dynamic/dial.js";
-import { MAINNET_SHAPE_TEST_ENV, TEST_BASE_SEPOLIA_SHAPE_NETWORKS, baseSepoliaShapeConstantsOf, syntheticChainTransportOrExit } from "./mainnet-shape-host.js";
+import { MAINNET_SHAPE_TEST_ENV, shapeBundleOf, syntheticChainTransportOrExit } from "./mainnet-shape-host.js";
 
 function required(name: string): string {
   const value = process.env[name];
@@ -27,8 +27,12 @@ function required(name: string): string {
 const E = MAINNET_SHAPE_TEST_ENV;
 // 最初に: 合成の chain（loopback）だけに届く transport。合わない URL なら何も読まずに 2 で終わる。
 const chain = syntheticChainTransportOrExit(process.env);
-const bundle = baseSepoliaShapeConstantsOf(Number(required(E.facilitatorPort)));
+// 束と表は起動側と同じ選択（既定は 84532 の試験の束。P-T12 の 8453 の試験の束は env で選ぶ）。
+const { constants: bundle, networks } = shapeBundleOf(process.env, Number(required(E.facilitatorPort)));
 const shape = bundle.mainnetShape!;
+// SIGKILL の試験だけ: 自分の pid を書く。
+const pidsFile = process.env[E.pids];
+if (pidsFile !== undefined && pidsFile !== "") appendFileSync(pidsFile, `router ${String(process.pid)}\n`);
 const transport: EvidenceRpcTransport = { send: (body, signal) => chain.send(body, signal) };
 const document = JSON.parse(readFileSync(required("ROUTER_CONFIG_PATH"), "utf8")) as { x402: { inboundEvidence: Record<string, Record<string, unknown>> } };
 const raw = document.x402.inboundEvidence[shape.network]!;
@@ -71,9 +75,9 @@ const routerEnv: NodeJS.ProcessEnv =
     : { ...process.env, [MAINNET_WITNESS_ENV]: JSON.stringify({ ...(JSON.parse(required(MAINNET_WITNESS_ENV)) as Record<string, unknown>), intervalMs: Number(witnessIntervalMs) }) };
 
 const capabilities: RouterCapabilities = {
-  ...mainnetRouterProcessCapabilitiesOf(routerEnv, { reader, monotonicNow: () => performance.now() }, TEST_BASE_SEPOLIA_SHAPE_NETWORKS),
+  ...mainnetRouterProcessCapabilitiesOf(routerEnv, { reader, monotonicNow: () => performance.now() }, networks),
   deploymentConstantsForTest: bundle,
-  knownNetworksForTest: TEST_BASE_SEPOLIA_SHAPE_NETWORKS,
+  knownNetworksForTest: networks,
   dynamicTransportHooksForTest: hooks,
   checkedConfigDocument: document as unknown as Record<string, unknown>,
 };

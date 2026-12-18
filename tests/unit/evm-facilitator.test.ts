@@ -347,6 +347,19 @@ describe("前段の検査（AC-E3: 拒否は SDK・RPC を呼ばない）", () =
     expect(h.sepolia.calls).toEqual([]);
   });
 
+  // P-T12: mainnet の形の枠だけが Router の印のある offer の `extra.entry` を受ける。testnet の動きは前のまま（固定する試験）。
+  test("testnet: extra の `entry`（Router の印のある offer の鍵）は今までどおり 400 `unexpected_extra_key`（verify は RPC 0 回）", async () => {
+    const h = await harness();
+    const b = body({ requirements: (r) => ({ ...r, extra: { ...(r["extra"] as Record<string, unknown>), entry: "handover" } }) });
+    const verified = await h.verify(b);
+    expect(verified.status).toBe(400);
+    expect(JSON.stringify(verified.body)).toContain("unexpected_extra_key");
+    expect(h.rh.calls).toEqual([]);
+    const settled = await h.settle(b);
+    expect(settled.status).toBe(400);
+    expect(JSON.stringify(settled.body)).toContain("unexpected_extra_key");
+  });
+
   test("/verify: 前段を通れば SDK の判定（invalidMessage は返さない）", async () => {
     const h = await harness();
     h.rh.verify = async () => ({ isValid: false, invalidReason: "invalid_exact_evm_payload_signature", invalidMessage: "raw rpc text" } as VerifyResult);
