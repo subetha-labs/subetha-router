@@ -199,7 +199,7 @@ function intent(i: number, executionWei: bigint, l1Wei: bigint): JournalRecord {
   return {
     type: "submit_intent",
     key: keyOf(nonce),
-    fingerprint: `sha256:${i}`,
+    fingerprint: `sha256:${i.toString(16).padStart(64, "0")}`,
     network: NETWORK,
     asset: MAINNET_USDC,
     from: FROM,
@@ -1033,7 +1033,10 @@ describe("費用の記録: 成分ごと、秘密を入れない、L1 の欄の�
     transactionHash: HASH,
     blockHash: BLOCK_HASH,
     blockNumber: "0x1c9c380",
+    // block の中の取引の位置と宛先（JSON-RPC の receipt には必ずある。証拠の読み方は欠けを食い違いとする: P-T9c Codex 7）。
+    transactionIndex: "0x1",
     from: SIGNER,
+    to: MAINNET_USDC.toLowerCase(),
     status: "0x1",
     gasUsed: "0x14ff0", // 86,000
     effectiveGasPrice: "0x989680", // 10,000,000
@@ -2303,7 +2306,8 @@ describe("送る前と準備の読み取り: 新しい頭を 1 つ読み、手�
 /* ═════════════════════════ 10. 照合の成功は gas の検査に依らない（送らない道） */
 
 describe("使用済みの authorization の照合は送らない道（gas の検査を通らずに答える）", () => {
-  test("値段が上限を超えていても、使用済みで一致する取引の照合は 200（送信 0）", async () => {
+  // P-T9c（Codex 9 の後の決定）: mainnet の形の核は自分でない取引の実行を成功にしない（以前は 200）。gas の検査を通らずに答えるのは同じ。
+  test("値段が上限を超えていても、使用済みで一致する取引の照合は gas の検査を通らず 500 `authorization_used_unmatched`（送信 0）", async () => {
     const h = await harness();
     const receipt: ReceiptView = {
       status: "success",
@@ -2318,7 +2322,7 @@ describe("使用済みの authorization の照合は送らない道（gas の検
     io["receipt"] = async () => receipt;
     h.r.fees = { maxFeePerGas: PRICE_CAP * 10n, maxPriorityFeePerGas: 1n };
     const reply = await h.settle(body());
-    expect(reply).toEqual({ status: 200, body: { success: true, transaction: hashOf(9), network: NETWORK, payer: FROM } });
+    expect(reply).toEqual({ status: 500, body: { success: false, errorReason: "authorization_used_unmatched", network: NETWORK } });
     expect(h.arrivals()).toBe(0);
     expect(h.broadcasts()).toBe(0);
   });

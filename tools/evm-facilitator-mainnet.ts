@@ -10,8 +10,10 @@
  * - RPC の URL は env で必須（既定なし）。transport は呼ぶ側が渡す（試験は合成の transport）。**本番の transport・本番の入口は作らない**（P-T13）。
  * - gas と費用（P-T9b）: 起動時に手数料の形（Jovian・運用者の手数料 0）を確かめた頭に固定して読み、入れた額の通算の枠を確かめる。
  *   送る前の検査（値段・1 件の gas・L1 の分・累計の上限・残高・L1 を含む 5 件分の余裕）は核が送る口の前で行う。
- * - **送る口は閉じている**: 送出・復帰（P-T9c）は作らない。核は送る前に 503 `network_unavailable` で止まり、
- *   ここで渡す writer も呼ばれたら送らずに reject する（二重の閉じ）。準備の口も既定は「準備なし」（verify は 503）。
+ * - 送信と復旧（P-T9c）: 配置の id と控え（`deploymentId`・`copy`）を渡した時だけ送る口を開ける（鍵はこの入口の閉包の中で手元の署名にだけ使う。
+ *   送るのは 1 回の `eth_sendRawTransaction` だけで、再試行・再送・置き換えをしない）。渡さなければ今までどおり閉じた口（核は 503
+ *   `network_unavailable`）。どちらでも testnet の writer は呼ばれたら送らずに reject する。準備の口の既定は「準備なし」（verify は 503）。
+ * - 停止中の運用者の解決の道具（`runMainnetResolveForTest`）と上限の道具は、印のある journal では控えを確かめ、行 → 控えの順で書く。
  */
 import { domainSeparator, toFunctionSelector } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
@@ -25,6 +27,11 @@ import { FACILITATOR_MAINNET_REFUSAL, MAINNET_FACILITATOR_ENV, MAINNET_FACILITAT
 import {
   checkGasJournal,
   checkMainnetAppend,
+  checkMainnetMarkAndCopy,
+  MAINNET_DEPLOYMENT_ID_PATTERN,
+  mainnetCopyOf,
+  mainnetMarkOf,
+  mainnetPolicyDigestOf,
   checkMainnetGasJournal,
   createEvmFacilitator,
   grantMainnetListen,
@@ -42,14 +49,18 @@ import {
   type CliOutput,
   type Clock,
   type EvmFacilitator,
+  type FacilitatorCopy,
   type FacilitatorJournal,
   type FacilitatorLock,
   type Hex,
   type HttpGuard,
+  type JournalRecord,
   type Logger,
   type MainnetFeeForm,
   type MainnetGasReads,
   type MainnetSendAttempt,
+  type MainnetSendIo,
+  type MainnetUnsignedTx,
   type SdkVerify,
   type SetTimer,
 } from "./evm-facilitator.js";
@@ -98,6 +109,10 @@ export interface MainnetFacilitatorEntryOptions {
    * 起動しない。無ければ最初の起動はしない（`initial_funding_undeclared`）。本番の値の渡し方（env）は P-T12 の束と一緒に。
    */
   readonly initialFundedWei?: bigint;
+  /** 配置の id（32 桁の小文字の hex。P-T9c）。控えと一緒の時だけ送る口を開ける。 */
+  readonly deploymentId?: string;
+  /** 進み具合の控え（P-T9c）。 */
+  readonly copy?: FacilitatorCopy;
 }
 
 export interface CreatedMainnetFacilitator {
@@ -515,6 +530,72 @@ export async function recheckMainnetHead(transport: EvidenceRpcTransport, checke
  * 試験の入口: 束と env を検査し、署名者と chain を確かめ、journal を読んで核を組む（listen はしない）。
  * 順: 本番の束の拒否（env を読む前）→ 束の検査 → env（鍵は最後）→ 署名者 → transport → 起動の確かめ → chain の読み取り → 核 → journal。
  */
+/** 印と控え（P-T9c）: 2 つ揃った時だけ（片方だけは起動しない）。配置の id は 32 桁の小文字の hex。 */
+function mainnetRecordsOf(options: { readonly deploymentId?: string; readonly copy?: FacilitatorCopy }): { readonly deploymentId: string; readonly copy: FacilitatorCopy } | undefined {
+  if (options.deploymentId === undefined && options.copy === undefined) return undefined;
+  if (options.deploymentId === undefined || options.copy === undefined) throw new StartupError("mainnet_records_incomplete");
+  if (!MAINNET_DEPLOYMENT_ID_PATTERN.test(options.deploymentId)) throw new StartupError("deployment_id_invalid");
+  return { deploymentId: options.deploymentId, copy: options.copy };
+}
+
+/**
+ * 送る口の I/O（P-T9c。設計 §5.2「送信」、P-T0 (6)）: 1 回の JSON-RPC だけ（batch にしない・再試行しない・送信を取り消さない）。
+ * 署名は手元（RPC 0 回）。答えの形は核が確かめる。期限は核が掛ける（期限の後の答えも核が latch して記録する）。
+ */
+function mainnetSendOf(transport: EvidenceRpcTransport, key: Hex, signer: string): MainnetSendIo {
+  const account = privateKeyToAccount(key);
+  const signerLc = signer.toLowerCase();
+  let id = 50_000;
+  const rpc = async (method: SendMethod, params: readonly unknown[]): Promise<unknown> => {
+    const own = (id += 1);
+    return rpcResultOf(await transport.send(JSON.stringify({ jsonrpc: "2.0", id: own, method, params }), new AbortController().signal), own);
+  };
+  return Object.freeze({
+    signerNonce: async () => ({ latest: await rpc("eth_getTransactionCount", [signerLc, "latest"]), pending: await rpc("eth_getTransactionCount", [signerLc, "pending"]) }),
+    sign: (tx: MainnetUnsignedTx) =>
+      account.signTransaction({ type: "eip1559", chainId: tx.chainId, nonce: Number(tx.nonce), to: tx.to, data: tx.data, gas: tx.gas, maxFeePerGas: tx.maxFeePerGas, maxPriorityFeePerGas: tx.maxPriorityFeePerGas, value: 0n }),
+    broadcast: (raw: Hex) => rpc("eth_sendRawTransaction", [raw]),
+    receipt: (hash: Hex) => rpc("eth_getTransactionReceipt", [hash]),
+    blockAt: async (number: bigint) => blockOf(await rpc("eth_getBlockByNumber", [`0x${number.toString(16)}`, false]), number),
+    finalizedBlock: async () => blockOf(await rpc("eth_getBlockByNumber", ["finalized", false]), "finalized"),
+  });
+}
+
+type SendMethod = "eth_getTransactionCount" | "eth_sendRawTransaction" | "eth_getTransactionReceipt" | "eth_getBlockByNumber";
+
+/** 形の違う block の答えの印（核の読み方が食い違いと読む。値として読める形にしない）。 */
+const MALFORMED_BLOCK_ANSWER = Object.freeze({ malformedBlockAnswer: true });
+
+/**
+ * block の答えの 1 つの読み方（P-T9c Codex 6・7）: 欄を取り出す前に block の全体を確かめる。答えが無い（`null`）→ `null`（核は「読めない」と
+ * 読む）。番号・hash・親の hash・時刻の形が違う、番号で頼んだのに番号が違う → 形の違う印（核は「食い違い」と読む。無い答えとまぜない）。
+ * 通れば 4 つの欄を落とさずに返す（hash は小文字。親の hash と時刻は核が比べる: Codex 7）。
+ * 答えにあれば、取引の一覧（hash だけ: 取引の中身は頼まない）・`baseFeePerGas`・`gasUsed` も形を確かめて返す（Codex 12: 核が receipt と
+ * 比べる）。あって形が違えば形の違う印。無ければ返さない（核は比べない）。
+ */
+function blockOf(
+  answer: unknown,
+  requested: bigint | "finalized",
+): { readonly number: string; readonly hash: string; readonly parentHash: string; readonly timestamp: string; readonly transactions?: readonly string[]; readonly baseFeePerGas?: string; readonly gasUsed?: string } | null | typeof MALFORMED_BLOCK_ANSWER {
+  if (answer === null || answer === undefined) return null;
+  if (!isRecord(answer)) return MALFORMED_BLOCK_ANSWER;
+  const { number, hash, parentHash, timestamp, transactions, baseFeePerGas, gasUsed } = answer;
+  if (typeof number !== "string" || !QUANTITY.test(number) || typeof timestamp !== "string" || !QUANTITY.test(timestamp)) return MALFORMED_BLOCK_ANSWER;
+  if (typeof hash !== "string" || !WORD.test(hash) || typeof parentHash !== "string" || !WORD.test(parentHash)) return MALFORMED_BLOCK_ANSWER;
+  if (requested !== "finalized" && BigInt(number) !== requested) return MALFORMED_BLOCK_ANSWER;
+  if (transactions !== undefined && (!Array.isArray(transactions) || !transactions.every((t) => typeof t === "string" && WORD.test(t)))) return MALFORMED_BLOCK_ANSWER;
+  for (const q of [baseFeePerGas, gasUsed]) if (q !== undefined && (typeof q !== "string" || !QUANTITY.test(q))) return MALFORMED_BLOCK_ANSWER;
+  return {
+    number,
+    hash: hash.toLowerCase(),
+    parentHash: parentHash.toLowerCase(),
+    timestamp,
+    ...(transactions === undefined ? {} : { transactions: (transactions as string[]).map((t) => t.toLowerCase()) }),
+    ...(baseFeePerGas === undefined ? {} : { baseFeePerGas: baseFeePerGas as string }),
+    ...(gasUsed === undefined ? {} : { gasUsed: gasUsed as string }),
+  };
+}
+
 export async function createMainnetFacilitatorForTest(options: MainnetFacilitatorEntryOptions): Promise<CreatedMainnetFacilitator> {
   const shape = options.constants.mainnetShape;
   if (shape === undefined) throw new StartupError(FACILITATOR_MAINNET_REFUSAL);
@@ -542,7 +623,10 @@ export async function createMainnetFacilitatorForTest(options: MainnetFacilitato
   }
   let attempts = 0;
   const arrivals: MainnetSendAttempt[] = [];
+  const records = mainnetRecordsOf(options);
   const io: ChainIo = {
+    // 送る口（P-T9c）: 印と控えを渡した時だけ。鍵はこの閉包の中だけにある。
+    ...(records === undefined ? {} : { mainnetSend: mainnetSendOf(transport, config.key, signer) }),
     // 送信の spy（核が閉じた送る口に着いた試み。送らない）。
     mainnetSeamObserver: (attempt) => {
       arrivals.push(attempt);
@@ -574,6 +658,7 @@ export async function createMainnetFacilitatorForTest(options: MainnetFacilitato
     ...(options.timer === undefined ? {} : { timer: options.timer, backgroundTimer: options.timer }),
     ...(options.log === undefined ? {} : { log: options.log }),
     frame: { kind: "mainnet", ready: readiness },
+    ...(records === undefined ? {} : { mainnetRecords: records }),
   });
   // journal の lock（停止中の道具と同じ lock）: journal を読む前に取り、閉じるまで持つ。持っている間、上限・入れた額の道具は断られる
   // （停止中だけ: Codex R1 #4）。取れなければ起動しない（もう 1 つの facilitator か道具が動いている）。
@@ -673,6 +758,9 @@ export interface MainnetRaiseCapDeps {
   readonly out: CliOutput;
   /** 期限を過ぎた残高の読み取りを lock の内で待つ上限（既定 `DRAIN_TIMEOUT_MS`。試験だけが短くする）。 */
   readonly lateReadWaitMsForTest?: number;
+  /** 印のある journal の控えと配置の id（P-T9c）。印のある journal は控えが無ければ書かない。 */
+  readonly copy?: FacilitatorCopy;
+  readonly deploymentId?: string;
 }
 
 const POSITIVE_WEI_TEXT = /^[1-9][0-9]{0,77}$/;
@@ -821,6 +909,9 @@ export async function runMainnetRaiseCapForTest(args: readonly string[], deps: M
       }
       checkGasJournal(records);
       const state = checkMainnetGasJournal(records, shape.network);
+      // 印のある journal（P-T9c）: 控えを確かめてから書き、行 → 控えの順で書く（核と同じ照合と順）。
+      const marked = await toolCopyOf(records, shape, deps);
+      const written = [...records];
       // 残高の保留の行がある journal と署名者は以後ずっと使わない: 何も読まずに断る（解く道は無い。進むには新しい署名者と journal: Codex R6 A）。
       if (state.retired) throw new StartupError("gas_balance_unexplained");
       let cap: bigint | undefined;
@@ -868,11 +959,7 @@ export async function runMainnetRaiseCapForTest(args: readonly string[], deps: M
         };
         checkMainnetAppend(records, holdRow, shape.network);
         wrote = true;
-        try {
-          await deps.journal.append(holdRow);
-        } catch {
-          throw new StartupError("journal_unavailable");
-        }
+        await toolAppend(deps.journal, written, holdRow, marked);
       };
       /** 保留の行を書いて断る。 */
       const retire = async (observed: bigint): Promise<never> => {
@@ -904,11 +991,7 @@ export async function runMainnetRaiseCapForTest(args: readonly string[], deps: M
         }
       }
       wrote = true;
-      try {
-        await deps.journal.append(row);
-      } catch {
-        throw new StartupError("journal_unavailable");
-      }
+      await toolAppend(deps.journal, written, row, marked);
       deps.out.stdout(
         `${JSON.stringify({
           event: "cap_raised",
@@ -923,6 +1006,128 @@ export async function runMainnetRaiseCapForTest(args: readonly string[], deps: M
     }
   } catch (error) {
     deps.out.stderr(`evm-facilitator-mainnet: ${error instanceof StartupError ? error.message : "raise_cap_failed"}\n`);
+    return 1;
+  }
+}
+
+/**
+ * 停止中の道具の印と控えの照合（P-T9c。核の起動と同じ `checkMainnetMarkAndCopy`）。印の無い journal（P-T9b の形）は控えを使わない。
+ * 印のある journal は、控えと配置の id が無ければ書かない（`journal_copy_missing`）。
+ */
+async function toolCopyOf(
+  records: readonly JournalRecord[],
+  shape: MainnetShapeConstants,
+  deps: { readonly copy?: FacilitatorCopy; readonly deploymentId?: string },
+): Promise<{ readonly copy: FacilitatorCopy; readonly deploymentId: string } | undefined> {
+  if (records.length === 0 || mainnetMarkOf(records[0]) === undefined) return undefined;
+  if (deps.copy === undefined || deps.deploymentId === undefined) throw new StartupError("journal_copy_missing");
+  let copy: unknown;
+  try {
+    copy = await deps.copy.read();
+  } catch {
+    throw new StartupError("journal_copy_unavailable");
+  }
+  checkMainnetMarkAndCopy(records, { deploymentId: deps.deploymentId, network: shape.network, asset: STAGE_A_APPROVED.usdc.asset.toLowerCase(), policy: mainnetPolicyDigestOf() }, copy);
+  return { copy: deps.copy, deploymentId: deps.deploymentId };
+}
+
+/** 停止中の道具の 1 行: journal の行を同期 → 印のある journal は控えを同期（核の `append` と同じ順）。 */
+async function toolAppend(journal: FacilitatorJournal, written: JournalRecord[], row: JournalRecord, marked: { readonly copy: FacilitatorCopy; readonly deploymentId: string } | undefined): Promise<void> {
+  try {
+    await journal.append(row);
+  } catch {
+    throw new StartupError("journal_unavailable");
+  }
+  written.push(row);
+  if (marked === undefined) return;
+  try {
+    await marked.copy.write(mainnetCopyOf(written, marked.deploymentId)!);
+  } catch {
+    throw new StartupError("journal_copy_unavailable");
+  }
+}
+
+/** 停止中の運用者の解決の道具の差し替え（P-T9c）。lock は facilitator と同じ lock（取れない = facilitator が動いている）。 */
+export interface MainnetResolveDeps {
+  readonly constants: DeploymentConstants;
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly journal: FacilitatorJournal;
+  readonly copy: FacilitatorCopy;
+  readonly deploymentId: string;
+  readonly lock: () => FacilitatorLock;
+  readonly clock?: Clock;
+  readonly out: CliOutput;
+}
+
+export const MAINNET_RESOLVE_USAGE = "usage: resolve --key <key> --gas-used-wei <wei> --reason <text>";
+
+/** 引数（順不同、どれも 1 回）: `--key`・`--gas-used-wei`（確かめた実費。0 も可）・`--reason`（原因）。違えば `MAINNET_RESOLVE_USAGE`。 */
+function mainnetResolveArgsOf(args: readonly string[]): { readonly key: string; readonly gasUsedWei: bigint; readonly reason: string } {
+  const usage = (): never => {
+    throw new StartupError(MAINNET_RESOLVE_USAGE);
+  };
+  const seen = new Map<string, string>();
+  for (let i = 0; i < args.length; i += 2) {
+    const flag = args[i] as string;
+    if (!["--key", "--gas-used-wei", "--reason"].includes(flag) || seen.has(flag) || i + 1 >= args.length) usage();
+    seen.set(flag, args[i + 1] as string);
+  }
+  const key = seen.get("--key");
+  const gas = seen.get("--gas-used-wei");
+  const reason = seen.get("--reason");
+  if (key === undefined || gas === undefined || !/^(0|[1-9][0-9]{0,77})$/.test(gas) || !isValidReason(reason) || reason.length > MAX_REASON_LENGTH) return usage();
+  return { key, gasUsedWei: BigInt(gas), reason };
+}
+
+/**
+ * 停止中の運用者の解決（試験の入口。設計 §5.2「復旧」: 解くのは finalized の receipt か、原因を記録した控えめな運用者の解決だけ）。順:
+ * 本番の束の拒否 → 引数 → 署名者（鍵から）→ lock → journal を読み、検査 → 印と控えの照合 → 鍵がちょうど未解決（意図があり、結果・運用者の解決・
+ * 中止が無い）→ `resolved_by_operator`（理由・実費）を書く前の検査 → 行を同期 → 控えを同期 → lock を放す。
+ * 累計は予約と実費の大きい方を数え続け（下げない）、その鍵は二度と送らない（同じ鍵の意図は中止の後だけ）。その取引の nonce も使い直さない。
+ */
+export async function runMainnetResolveForTest(args: readonly string[], deps: MainnetResolveDeps): Promise<number> {
+  try {
+    const shape = deps.constants.mainnetShape;
+    if (shape === undefined) throw new StartupError(FACILITATOR_MAINNET_REFUSAL);
+    bundlePortOf(shape);
+    const parsed = mainnetResolveArgsOf(args);
+    const config = mainnetEnvOf(deps.env, shape.network);
+    const signer = signerOf(config).toLowerCase();
+    let lock: FacilitatorLock;
+    try {
+      lock = deps.lock();
+    } catch (error) {
+      throw error instanceof StartupError ? error : new StartupError("lock_unavailable");
+    }
+    try {
+      let records: readonly JournalRecord[];
+      try {
+        records = await deps.journal.load();
+      } catch {
+        throw new StartupError("journal_unavailable");
+      }
+      checkGasJournal(records);
+      checkMainnetGasJournal(records, shape.network);
+      const marked = await toolCopyOf(records, shape, deps);
+      if (marked === undefined) throw new StartupError("journal_mark_mismatch");
+      if (mainnetMarkOf(records[0])?.signer !== signer) throw new StartupError("gas_signer_mismatch");
+      let open = false;
+      for (const r of records) {
+        if (r.type === "submit_intent" && r.key === parsed.key) open = true;
+        else if ("key" in r && r.key === parsed.key && r.type !== "submitted") open = false;
+      }
+      if (!open) throw new StartupError("resolve_refused: the key is not unresolved");
+      const clock = deps.clock ?? { now: () => Date.now() };
+      const row: JournalRecord = { type: "resolved_by_operator", key: parsed.key, reason: parsed.reason, gasUsedWei: parsed.gasUsedWei.toString(), at: clock.now() };
+      checkMainnetAppend(records, row, shape.network);
+      await toolAppend(deps.journal, [...records], row, marked);
+      deps.out.stdout(`${JSON.stringify({ event: "resolved_by_operator", network: shape.network, gasUsedWei: parsed.gasUsedWei.toString() })}\n`);
+      return 0;
+    } finally {
+      lock.release();
+    }
+  } catch (error) {
+    deps.out.stderr(`evm-facilitator-mainnet: ${error instanceof StartupError ? error.message : "resolve_failed"}\n`);
     return 1;
   }
 }

@@ -45,6 +45,8 @@ export interface GasOracleState {
   accountNonce: bigint;
   /** 読めない口座の読み取り。 */
   readonly accountFailing: Set<"eth_getBalance" | "eth_getTransactionCount">;
+  /** `eth_getTransactionCount` の答えを block の指定（`latest`・`pending`）ごとに差し替える（`null`・形の違う値を試す）。 */
+  readonly nonceAnswers: Map<string, unknown>;
   /** 口座の読み取り（method と block の指定）。 */
   readonly accountReads: Array<{ readonly method: string; readonly block: unknown }>;
 }
@@ -66,6 +68,7 @@ export function gasOracleState(): GasOracleState {
     accountBalance: 1_000_000_000_000_000n,
     accountNonce: 0n,
     accountFailing: new Set(),
+    nonceAnswers: new Map(),
     accountReads: [],
   };
 }
@@ -92,6 +95,7 @@ export function gasOracleOverride(state: GasOracleState): StubOverride {
       const params = call.params as unknown[];
       state.accountReads.push({ method: call.method, block: params[1] });
       if (state.accountFailing.has(call.method)) return { fail: true };
+      if (call.method === "eth_getTransactionCount" && state.nonceAnswers.has(String(params[1]))) return { result: state.nonceAnswers.get(String(params[1])) };
       return { result: `0x${(call.method === "eth_getBalance" ? state.accountBalance : state.accountNonce).toString(16)}` };
     }
     const read = readOf(call);

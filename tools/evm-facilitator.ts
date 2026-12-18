@@ -36,9 +36,10 @@ import { pathToFileURL } from "node:url";
 
 import fsExt from "fs-ext";
 
-import { HttpRequestError, LimitExceededRpcError, TimeoutError } from "viem";
+import { encodeFunctionData, HttpRequestError, keccak256, LimitExceededRpcError, parseTransaction, recoverTransactionAddress, TimeoutError } from "viem";
 
 import { stableJson } from "../src/core/intent.js";
+import { chainDigestNext, chainDigestOfHeader, compareCheckpoint, journalCheckpointOf, type JournalCheckpoint } from "../src/core/mainnet-records.js";
 import { approvedHandoverLimitsOf } from "../src/config.js";
 import { STAGE_A_APPROVED } from "../src/deployment-constants.js";
 import {
@@ -316,6 +317,52 @@ export interface ChainIo {
    * P-T9c が送る口を開ける時に置き換える。
    */
   readonly mainnetSeamObserver?: (attempt: MainnetSendAttempt) => void;
+  /** mainnet の形の送る口（タスク P-T9c）。試験の入口が控えと一緒に渡す時だけある。無い核は送らない（閉じた口のまま）。 */
+  readonly mainnetSend?: MainnetSendIo;
+}
+
+/** 証拠の読み取り（`MainnetSendIo` の読み取りの 3 つと同じ形）。 */
+export type MainnetEvidenceIo = Pick<MainnetSendIo, "receipt" | "blockAt" | "finalizedBlock">;
+
+/** mainnet の形の署名前の取引（EIP-1559。宛先は USDC、値は 0、data は `transferWithAuthorization`）。 */
+export interface MainnetUnsignedTx {
+  readonly chainId: number;
+  readonly nonce: bigint;
+  readonly to: Hex;
+  readonly data: Hex;
+  readonly gas: bigint;
+  readonly maxFeePerGas: bigint;
+  readonly maxPriorityFeePerGas: bigint;
+}
+
+/**
+ * mainnet の形の送る口の I/O（タスク P-T9c。設計 §5.2「送信」）。鍵は入口の閉包の中だけにあり、核は署名を頼むだけ。
+ * 読み取りは全て 1 回の JSON-RPC（再試行しない）。答えは確かめる前の値（核が形を確かめる）。
+ */
+export interface MainnetSendIo {
+  /** 署名者の nonce（`latest` と `pending`）。 */
+  signerNonce(): Promise<{ readonly latest: unknown; readonly pending: unknown }>;
+  /** 手元で署名する（RPC 0 回）。署名つきの生の取引（hex）。 */
+  sign(tx: MainnetUnsignedTx): Promise<Hex>;
+  /** 生の取引を 1 回だけ送る（`eth_sendRawTransaction`。再試行しない）。答えの result（取引の hash のはず）。 */
+  broadcast(raw: Hex): Promise<unknown>;
+  /** 取引の hash の receipt（JSON-RPC の生の object。無ければ `null`）。 */
+  receipt(hash: Hex): Promise<unknown>;
+  /**
+   * 番号の正規の block（`{ number, hash, parentHash, timestamp }`。無ければ `null`）。入口は block の全体（4 つの欄の形と、番号 = 頼んだ高さ）を
+   * 確かめ、欄を落とさずに返す（違えば形の違う印。核は `blockAnswerOf` で読み、番号もまた比べる: Codex 6・7）。
+   */
+  blockAt(number: bigint): Promise<unknown>;
+  /** finalized の block（`blockAt` と同じ形。無ければ `null`。核は `blockAnswerOf` で読む: Codex 6・7）。 */
+  finalizedBlock(): Promise<unknown>;
+}
+
+/** 進み具合の控え（タスク P-T9c。Router と同じ形 `JournalCheckpoint`。journal とは別の場所）。 */
+export interface FacilitatorCopy {
+  /** 控え（無ければ `undefined`）。形は核が確かめる。 */
+  read(): Promise<unknown>;
+  /** 控えを置き換えて同期する（fsync まで終えてから resolve）。 */
+  write(checkpoint: JournalCheckpoint): Promise<void>;
 }
 
 /* ── mainnet の形の gas と費用（タスク P-T9b。`docs/mainnet-public-i1-design.md` §5.2「gas の見積もり」「値段の上限」「累計の上限と残高」「記録」・§7.3） ── */
@@ -411,6 +458,20 @@ export type JournalRecord =
       readonly executionReservedWei?: string;
       /** mainnet の形だけ（必須、正）: L1 の分の予約（上限の口の答え × 1.125^N）。 */
       readonly l1ReservedWei?: string;
+      /**
+       * mainnet の送る口だけ（印のある journal では必須。P-T9c）: 署名した取引の nonce（10 進）と hash（手元で求めた値。小文字）と、
+       * 署名した gas の上限・値段（10 進）。生の取引は記録しない（設計 §5.2「送信」）。
+       */
+      readonly txNonce?: string;
+      readonly txHash?: string;
+      readonly gasLimit?: string;
+      readonly maxFeePerGas?: string;
+      readonly maxPriorityFeePerGas?: string;
+      /**
+       * mainnet の送る口だけ（印のある journal では必須。P-T9c Codex 11）: 署名した取引の calldata の intrinsic gas（10 進。意図の行の前に
+       * 署名した calldata から求める）。起動の復旧が receipt の gas の量のちょうどの下限に使う（署名そのものは記録しない）。
+       */
+      readonly intrinsicGas?: string;
       readonly at: number;
     }
   | { readonly type: "aborted_before_send"; readonly key: string; readonly reason: string; readonly at: number }
@@ -419,8 +480,8 @@ export type JournalRecord =
    * `gasUsedWei`: 数える gas（wei の 10 進）。receipt の `gasUsed × effectiveGasPrice`（hash の分からない起動時の照合は予約の値。`resolveAtStartup`）。
    * mainnet の形は実費の成分（`executionWei`・`l1FeeWei`。和が `gasUsedWei`）が必須（L1 の欠けを 0 と読まない）。
    */
-  | { readonly type: "settled"; readonly key: string; readonly hash: string; readonly blockNumber: string; readonly via: "receipt" | "startup"; readonly gasUsedWei: string; readonly executionWei?: string; readonly l1FeeWei?: string; readonly at: number }
-  | { readonly type: "reverted"; readonly key: string; readonly hash: string; readonly via: "receipt" | "startup"; readonly gasUsedWei: string; readonly executionWei?: string; readonly l1FeeWei?: string; readonly at: number }
+  | ({ readonly type: "settled"; readonly key: string; readonly hash: string; readonly blockNumber: string; readonly via: "receipt" | "startup"; readonly gasUsedWei: string; readonly executionWei?: string; readonly l1FeeWei?: string; readonly at: number } & MainnetOutcomeFields)
+  | ({ readonly type: "reverted"; readonly key: string; readonly hash: string; readonly via: "receipt" | "startup"; readonly gasUsedWei: string; readonly executionWei?: string; readonly l1FeeWei?: string; readonly blockNumber?: string; readonly at: number } & MainnetOutcomeFields)
   /** 運用者の解決（理由 = 原因は必須）。mainnet の形は確かめた実費 `gasUsedWei` を足せる（予約より大きい時だけ累計を増やす。減らさない）。 */
   | { readonly type: "resolved_by_operator"; readonly key: string; readonly reason: string; readonly gasUsedWei?: string; readonly at: number }
   /** network ごとに 1 つ。最初の起動で env の上限を書く（hosted 設計 §2.2）。 */
@@ -428,7 +489,18 @@ export type JournalRecord =
    * mainnet の形は `fundedWei`（最初の起動の時の残高 = 入れた額。必須）と、その入れた額の署名者 `signer`（小文字の 0x + 40 桁。必須）を持つ。
    * 以後の起動は鍵から求めた署名者がこれと同じ時だけ起動する（Codex R3 #3）。
    */
-  | { readonly type: "gas_cap_init"; readonly network: string; readonly capWei: string; readonly fundedWei?: string; readonly signer?: string; readonly at: number }
+  | {
+      readonly type: "gas_cap_init";
+      readonly network: string;
+      readonly capWei: string;
+      readonly fundedWei?: string;
+      readonly signer?: string;
+      /** journal の印（P-T9c。3 つ揃って）: 配置の id・token（小文字）・方針の digest（`mainnetPolicyDigestOf`）。chain は `network`、署名者は `signer`。 */
+      readonly deploymentId?: string;
+      readonly asset?: string;
+      readonly policy?: string;
+      readonly at: number;
+    }
   /**
    * 運用者の補充（`raise-cap`）。理由は必須。mainnet の形は停止中の道具だけが書き、`addWei`（上限。0 も可）に加えて
    * `addFundedWei`（記録した入金）・`lossWei`（記録した出金・損失。使った分と同じく数え、戻さない）を持てる。
@@ -450,9 +522,24 @@ export type JournalRecord =
       /** 保留の行だけ: 書いた時の勘定の範囲 [下端, 上端]（入れた額 − 確定した額 − 未解決の予約, 入れた額 − 確定した額）。 */
       readonly expectedLowWei?: string;
       readonly expectedHighWei?: string;
+      /**
+       * 保留の行だけ（P-T9c）: 書いた時に、意図の行を書いたがまだ送っていない鍵。その鍵の予約は範囲に入れていない（送っていない予約は
+       * 残高を減らし得ない: 残高の範囲は観察の全ての点で 1 つの規則）。再生も同じ規則で範囲を確かめ、以後その鍵の送った証拠の行を受けない。
+       */
+      readonly unsentKey?: string;
       readonly reason: string;
       readonly at: number;
     };
+
+/**
+ * mainnet の送る口の結果の行の欄（印のある journal では必須。P-T9c）: receipt の block の hash と、gas の量・実効の値段（10 進）。
+ * 起動のたびに receipt を読み直して、記録した結果と比べる（`mainnetCostChangeOf`）。
+ */
+interface MainnetOutcomeFields {
+  readonly blockHash?: string;
+  readonly gasUsed?: string;
+  readonly effectiveGasPriceWei?: string;
+}
 
 /** 支払いの記録（`key` を持つもの）。 */
 export type PaymentRecord = Exclude<JournalRecord, { type: "gas_cap_init" } | { type: "gas_cap_raise" }>;
@@ -497,6 +584,11 @@ export interface EvmFacilitatorOptions {
    * 無ければ今の testnet の振る舞いのまま（枠の分岐はどれも `frame` がある時だけ）。
    */
   readonly frame?: MainnetFrame;
+  /**
+   * mainnet の形の journal の印と控え（タスク P-T9c）。ある時だけ送る口を開ける（`ChainIo.mainnetSend` も要る）。
+   * 印 = 最初の行（`gas_cap_init`）の deployment id・chain・token・署名者・方針。全ての行は「journal の行を同期 → 控えを同期」の順で書く。
+   */
+  readonly mainnetRecords?: { readonly deploymentId: string; readonly copy: FacilitatorCopy };
 }
 
 /**
@@ -508,8 +600,9 @@ export interface EvmFacilitatorOptions {
  * - 準備ができていない時の verify は 503 `facilitator_not_ready`。準備 = `ready()` かつ使える（保留なし）かつ gas の条件（P-T9b。
  *   `mainnetGasDecisionOf` の準備の判定を、その場で読んだ値で）。
  * - settle の検査の順: 不変の同一性と方針（束縛。時刻を除く）→ 記録・照合 → 時刻 → 待ち行列 → SDK の verify → 送る前の gas の検査（P-T9b）。
- * - **送る口は閉じている**（P-T9c の送出・復帰が入るまで）: gas の検査を全て通った未使用の authorization の settle も、送らずに 503 `network_unavailable`。
- * - **起動時の旧い照合をしない**: journal の未解決は chain を読まずに保留にする（`start`）。P-T9c が守られた復帰を入れるまで、保留を解く道は無い。
+ * - 送る口（P-T9c）は、印と控え（`mainnetRecords`）と送る I/O（`ChainIo.mainnetSend`）がある時だけ開く（`sendOnce`）。無ければ閉じたまま
+ *   （gas の検査を全て通った未使用の authorization の settle も、送らずに 503 `network_unavailable`）。
+ * - **起動時の旧い照合をしない**: 送る口の無い核は、journal の未解決を chain を読まずに保留にする。送る口のある核は守られた復旧（`recoverAtStart`）で決める。
  */
 export interface MainnetFrame {
   readonly kind: "mainnet";
@@ -835,16 +928,14 @@ export function mainnetCostRecordOf(input: { readonly receipt: unknown; readonly
   // 比べる前に、予約の側の数の欄と成分の計算を確かめる（欠け・NaN・number を記録に写さない: Codex R2 should-fix (b)）。
   if (!isConsistentReservation(input.expected?.reservation)) return stop("reservation_unverifiable");
   const r = input.receipt;
-  if (!isRecord(r)) return stop("receipt_shape_unverifiable");
-  const hash = r["transactionHash"];
-  const blockHash = r["blockHash"];
-  const from = r["from"];
-  const status = r["status"];
-  const blockNumber = rpcQuantityOf(r["blockNumber"]);
+  // 取引の欄（hash・block・署名者・状態）は証拠の 1 つの読み方（`evidenceOf`）で読む（Codex 4）。log はここでは読まない。
+  const evidence = evidenceOf(r, "tx_only");
+  if (evidence.kind !== "ok" || !isRecord(r)) return stop("receipt_shape_unverifiable");
+  const { hash, blockHash, from, blockNumber } = evidence.tx;
+  const status = evidence.tx.status === "success" ? "0x1" : "0x0";
   const gasUsed = rpcQuantityOf(r["gasUsed"]);
   const price = rpcQuantityOf(r["effectiveGasPrice"]);
-  if (typeof hash !== "string" || !BYTES32.test(hash) || typeof blockHash !== "string" || !BYTES32.test(blockHash) || typeof from !== "string" || !ADDRESS.test(from)) return stop("receipt_shape_unverifiable");
-  if ((status !== "0x1" && status !== "0x0") || blockNumber === undefined || gasUsed === undefined || price === undefined) return stop("receipt_shape_unverifiable");
+  if (gasUsed === undefined || price === undefined) return stop("receipt_shape_unverifiable");
   if (!Number.isSafeInteger(input.latencyMs) || input.latencyMs < 0) return stop("receipt_shape_unverifiable");
   for (const name of ["operatorFeeScalar", "operatorFeeConstant"]) {
     if (absentField(r, name)) continue;
@@ -941,6 +1032,810 @@ export interface MainnetJournalState {
  * 保留の行でないのに範囲の端が負になる・負のままなら `journal_transition_invalid`（運用者の実費・receipt・意図。損失は
  * `gas_correction_inconsistent`）。負の端の記録に足せるのは保留の行（退役）だけ。
  */
+/* ──────────────────────────────────────────────────────────────────────────────
+ * mainnet の形の送信と復旧（タスク P-T9c。設計 §5.2「送信」「送る前の順序」「復旧」「journal」）
+ *
+ * - 行の種類は足さない（記録の文書の行の種類のまま）。印は最初の行（`gas_cap_init`）の欄、送る口の欄は意図・結果の行の欄。
+ * - 控えは Router と同じ形（`JournalCheckpoint`）と連鎖（見出し = 最初の行、seq = その後の行の数）。
+ * ────────────────────────────────────────────────────────────────────────────── */
+
+/** 印の欄（`gas_cap_init` に足す。3 つ揃って）。 */
+const MAINNET_MARK_FIELDS: readonly string[] = Object.freeze(["deploymentId", "asset", "policy"]);
+/** 配置の id（Router の束と同じ形: 32 桁の小文字の hex）。 */
+export const MAINNET_DEPLOYMENT_ID_PATTERN = /^[0-9a-f]{32}$/;
+const POLICY_DIGEST = /^sha256:[0-9a-f]{64}$/;
+const LOWER_ADDRESS = /^0x[0-9a-f]{40}$/;
+const LOWER_BYTES32 = /^0x[0-9a-f]{64}$/;
+/** 取引の最小の gas（EVM の intrinsic gas。これ未満の `gasUsed` はあり得ない）。 */
+const INTRINSIC_TX_GAS = 21_000n;
+/** 署名する取引の型（EIP-1559。receipt の `type` と比べる: P-T9c Codex 12）。 */
+const EIP1559_TX_TYPE = 2n;
+/** 要求の指紋の形（`identify` が作る `sha256:` と 64 桁の小文字 hex）。 */
+const FINGERPRINT = /^sha256:[0-9a-f]{64}$/;
+
+/** journal の印（deployment id・chain・token・署名者・方針）。 */
+export interface MainnetMark {
+  readonly deploymentId: string;
+  readonly network: string;
+  readonly asset: string;
+  readonly signer: string;
+  readonly policy: string;
+}
+
+/** 最初の行の印（形どおりの 3 つの欄と署名者を持つ `gas_cap_init` だけ）。無い・形が違えば `undefined`。 */
+export function mainnetMarkOf(row: unknown): MainnetMark | undefined {
+  if (!isRecord(row) || row["type"] !== "gas_cap_init") return undefined;
+  const { deploymentId, asset, policy, signer, network } = row;
+  if (typeof deploymentId !== "string" || !MAINNET_DEPLOYMENT_ID_PATTERN.test(deploymentId)) return undefined;
+  if (typeof asset !== "string" || !LOWER_ADDRESS.test(asset) || typeof policy !== "string" || !POLICY_DIGEST.test(policy)) return undefined;
+  if (typeof signer !== "string" || !MAINNET_SIGNER_PATTERN.test(signer) || typeof network !== "string") return undefined;
+  return { deploymentId, network, asset, signer, policy };
+}
+
+/** 方針の digest（承認した gas の方針の全ての欄。値が 1 つでも変われば違う値: 印に書き、起動で比べる）。 */
+export function mainnetPolicyDigestOf(): string {
+  const policy = mainnetGasPolicyOf() as unknown as Record<string, unknown>;
+  const fields = Object.keys(policy)
+    .sort()
+    .map((name) => [name, String(policy[name])]);
+  return `sha256:${createHash("sha256").update(JSON.stringify(fields), "utf8").digest("hex")}`;
+}
+
+/** 行ごとの連鎖の digest（`[i]` = i 行目までの digest。0 行目は見出し）。行のバイト列は `JSON.stringify(行)`（journal に書く形）。 */
+function mainnetDigestsOf(records: readonly JournalRecord[]): string[] {
+  const digests: string[] = [];
+  records.forEach((record, i) => digests.push(i === 0 ? chainDigestOfHeader(JSON.stringify(record)) : chainDigestNext(digests[i - 1]!, JSON.stringify(record))));
+  return digests;
+}
+
+/** journal の `upTo` 行目までの控え（既定は最後の行まで）。行が無ければ `undefined`。 */
+export function mainnetCopyOf(records: readonly JournalRecord[], deploymentId: string, upTo: number = records.length - 1): JournalCheckpoint | undefined {
+  if (records.length === 0 || upTo < 0 || upTo >= records.length) return undefined;
+  return { v: 1, deploymentId, seq: upTo, digest: mainnetDigestsOf(records)[upTo]! };
+}
+
+/**
+ * 起動・停止中の道具の印と控えの照合（1 つの関数。違えば `StartupError`）:
+ * - journal が空: 控えがあれば `journal_copy_mismatch`（journal を消した）。無ければ `fresh`（最初の起動）。
+ * - 最初の行の印が無い・期待（deployment id・chain・token・方針）と違う → `journal_mark_mismatch`（署名者は `gas_signer_mismatch` の検査）。
+ * - 控えが無い → `journal_copy_missing`。形が違う・別の配置・journal が短い（切り詰め）・digest が違う（巻き戻し）→ `journal_copy_mismatch`。
+ * - 同じ → `equal`。journal が控えより長い（行の後、控えの前に止まった）→ `ahead`（呼ぶ側が控えを進める）。
+ */
+export function checkMainnetMarkAndCopy(records: readonly JournalRecord[], expected: Omit<MainnetMark, "signer">, copy: unknown): "fresh" | "equal" | "ahead" {
+  if (records.length === 0) {
+    if (copy !== undefined) throw new StartupError("journal_copy_mismatch");
+    return "fresh";
+  }
+  const mark = mainnetMarkOf(records[0]);
+  if (mark === undefined || mark.deploymentId !== expected.deploymentId || mark.network !== expected.network || mark.asset !== expected.asset || mark.policy !== expected.policy) throw new StartupError("journal_mark_mismatch");
+  if (copy === undefined || copy === null) throw new StartupError("journal_copy_missing");
+  const digests = mainnetDigestsOf(records);
+  const result = compareCheckpoint(journalCheckpointOf(copy), expected.deploymentId, records.length - 1, (seq) => digests[seq]);
+  if (result === "equal" || result === "ahead") return result;
+  throw new StartupError("journal_copy_mismatch");
+}
+
+/** 意図の行が送る口の行か（取引の nonce と hash を持つ）。 */
+function isSentIntent(record: JournalRecord): record is Extract<JournalRecord, { type: "submit_intent" }> & { readonly txNonce: string; readonly txHash: string } {
+  return record.type === "submit_intent" && record.txHash !== undefined && record.txNonce !== undefined;
+}
+
+/**
+ * journal から決める次の取引の nonce = 1 + （送る前に中止した鍵を除く、全ての意図の行の取引の nonce の最大）。無ければ 0。
+ * 運用者が解いた鍵の nonce も使い直さない（その取引が後で載り得る）。
+ */
+export function mainnetNextTxNonceOf(records: readonly JournalRecord[]): bigint {
+  const tracker = txNonceTrackerOf();
+  for (const record of records) tracker.add(record);
+  return tracker.next();
+}
+
+/**
+ * 次の取引の nonce を 1 行ずつ足して求める（`mainnetNextTxNonceOf` と再生の共通。行ごとの手間はほぼ一定: Codex 1b の nit）。
+ * 鍵ごとの最後の意図の nonce を持ち、中止した鍵を外す。次 = 1 + 残る nonce の最大（無ければ 0）。
+ */
+function txNonceTrackerOf(): { add(record: JournalRecord): void; next(): bigint } {
+  const byKey = new Map<string, bigint>();
+  const live = new Map<bigint, number>();
+  let next = 0n;
+  const drop = (nonce: bigint): void => {
+    const left = (live.get(nonce) ?? 1) - 1;
+    if (left <= 0) live.delete(nonce);
+    else live.set(nonce, left);
+    while (next > 0n && !live.has(next - 1n)) next -= 1n;
+  };
+  return {
+    add(record) {
+      if (isSentIntent(record)) {
+        const before = byKey.get(record.key);
+        const nonce = BigInt(record.txNonce);
+        byKey.set(record.key, nonce);
+        live.set(nonce, (live.get(nonce) ?? 0) + 1);
+        if (nonce + 1n > next) next = nonce + 1n;
+        if (before !== undefined) drop(before);
+      } else if (record.type === "aborted_before_send") {
+        const before = byKey.get(record.key);
+        if (before === undefined) return;
+        byKey.delete(record.key);
+        drop(before);
+      }
+    },
+    next: () => next,
+  };
+}
+
+/** 署名した取引の大きさの範囲（バイト。P-T0 (5) の前提 (a)。外なら送らない）。 */
+export const MAINNET_SIGNED_TX_BYTES = Object.freeze({ min: 400, max: 460 });
+
+const TRANSFER_WITH_AUTHORIZATION_ABI = [
+  {
+    type: "function",
+    name: "transferWithAuthorization",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "from", type: "address" },
+      { name: "to", type: "address" },
+      { name: "value", type: "uint256" },
+      { name: "validAfter", type: "uint256" },
+      { name: "validBefore", type: "uint256" },
+      { name: "nonce", type: "bytes32" },
+      { name: "v", type: "uint8" },
+      { name: "r", type: "bytes32" },
+      { name: "s", type: "bytes32" },
+    ],
+    outputs: [],
+  },
+] as const;
+
+/** `transferWithAuthorization(…, v, r, s)` の呼び出しの data（署名は 65 バイトの r‖s‖v）。署名の形が違えば `undefined`。 */
+export function transferCalldataOf(call: TransferAuthorizationCall): Hex | undefined {
+  if (!/^0x[0-9a-fA-F]{130}$/.test(call.signature)) return undefined;
+  const r = `0x${call.signature.slice(2, 66)}` as Hex;
+  const s = `0x${call.signature.slice(66, 130)}` as Hex;
+  const v = Number.parseInt(call.signature.slice(130, 132), 16);
+  return encodeFunctionData({ abi: TRANSFER_WITH_AUTHORIZATION_ABI, functionName: "transferWithAuthorization", args: [call.from, call.to, call.value, call.validAfter, call.validBefore, call.nonce, v, r, s] });
+}
+
+/**
+ * 署名した取引の intrinsic gas（Codex 9・10 #5）: 21,000 + calldata の 0 のバイト × 4 + 0 でないバイト × 16。calldata は意図の行の
+ * authorization の欄と署名から手元で組み直す（`transferCalldataOf`。送った取引の calldata と同じ: `signedTxCheckOf` が比べ済み）。
+ * - 署名を渡す（送った process）: ちょうどの値。
+ * - 署名が無い（意図の行は署名を記録しない）: r・s・v の下の 1 バイトを 0 のバイトとして数えた下限（本当の値の分以上は数えない。
+ *   Codex 12: v の 1 バイトも 0 になり得る）。起動の復旧の下限は記録した値（Codex 11）で、記録の無い意図だけこの下限。
+ * - 取り得る値の集合は `intrinsicGasPossible`（journal の読み方）。
+ * EIP-1559 の取引の型と、access list（無い: `signedTxCheckOf` が確かめ済み）に足す gas は無い。組めなければ `undefined`。
+ * 限界: EIP-7623 の calldata の下限の値段（fork による）は数えない（数えない方が低い下限で、あり得る量を断らない）。
+ */
+function intrinsicGasFloorOf(intent: Pick<Extract<JournalRecord, { type: "submit_intent" }>, "asset" | "from" | "to" | "value" | "validAfter" | "validBefore" | "nonce">, signature?: Hex): bigint | undefined {
+  try {
+    const data = transferCalldataOf({
+      asset: intent.asset as Hex,
+      from: intent.from as Hex,
+      to: intent.to as Hex,
+      value: BigInt(intent.value),
+      validAfter: BigInt(intent.validAfter),
+      validBefore: BigInt(intent.validBefore),
+      nonce: intent.nonce as Hex,
+      signature: signature ?? `0x${"00".repeat(65)}`,
+    });
+    return data === undefined ? undefined : intrinsicGasOf(data);
+  } catch {
+    return undefined;
+  }
+}
+
+/** calldata の intrinsic gas: 21,000 + 0 のバイト × 4 + 0 でないバイト × 16（EIP-1559 の取引・access list 無し）。 */
+function intrinsicGasOf(data: Hex): bigint {
+  let gas = INTRINSIC_TX_GAS;
+  for (let i = 2; i < data.length; i += 2) gas += data.slice(i, i + 2) === "00" ? 4n : 16n;
+  return gas;
+}
+
+/**
+ * calldata の中で署名から決まり、0 にも 0 でないにもなり得るバイトの数（Codex 12）: r の 32・s の 32 と、v の語（32 バイト）の最後の
+ * 1 バイト（`transferCalldataOf` は署名の最後の 1 バイトをそのまま v にする。0 もあり得る）。v の語の前の 31 バイトは常に 0。
+ * ほかの calldata のバイトは意図の行の authorization の欄から決まる。
+ */
+const SIGNATURE_BYTES_IN_CALLDATA = 65n;
+/** 1 つのバイトが 0 でない時と 0 の時の intrinsic gas の差。 */
+const ZERO_BYTE_SAVING = 16n - 4n;
+
+/**
+ * 意図の行の authorization の calldata が取り得る intrinsic gas か（Codex 11・12）: 上限（署名のバイトが全て 0 でない）− 12·k、
+ * 0 ≤ k ≤ 65 のどれか。組めなければ `false`。
+ */
+function intrinsicGasPossible(intent: Parameters<typeof intrinsicGasFloorOf>[0], value: bigint): boolean {
+  const ceiling = intrinsicGasFloorOf(intent, `0x${"11".repeat(65)}`);
+  if (ceiling === undefined || value > ceiling) return false;
+  const saved = ceiling - value;
+  return saved % ZERO_BYTE_SAVING === 0n && saved / ZERO_BYTE_SAVING <= SIGNATURE_BYTES_IN_CALLDATA;
+}
+
+/**
+ * 署名した取引の確かめ（意図の行の前。落ちれば送らない）: 大きさが範囲の内（`tx_size_out_of_range`）、読める EIP-1559 の取引で、
+ * 頼んだ取引と全ての欄が同じ、値 0、access list 無し、署名者が起動で確かめた署名者（`tx_unverified`）。通れば手元で求めた hash（小文字）。
+ */
+export async function signedTxCheckOf(raw: unknown, tx: MainnetUnsignedTx, signer: string): Promise<{ readonly ok: true; readonly hash: Hex } | { readonly ok: false; readonly cause: "tx_size_out_of_range" | "tx_unverified" }> {
+  if (typeof raw !== "string" || !/^0x([0-9a-fA-F]{2})*$/.test(raw)) return { ok: false, cause: "tx_unverified" };
+  const size = (raw.length - 2) / 2;
+  if (size < MAINNET_SIGNED_TX_BYTES.min || size > MAINNET_SIGNED_TX_BYTES.max) return { ok: false, cause: "tx_size_out_of_range" };
+  try {
+    const parsed = parseTransaction(raw as Hex);
+    const same =
+      parsed.type === "eip1559" &&
+      parsed.chainId === tx.chainId &&
+      parsed.nonce === Number(tx.nonce) &&
+      parsed.to?.toLowerCase() === tx.to.toLowerCase() &&
+      (parsed.value ?? 0n) === 0n &&
+      parsed.data?.toLowerCase() === tx.data.toLowerCase() &&
+      parsed.gas === tx.gas &&
+      parsed.maxFeePerGas === tx.maxFeePerGas &&
+      // viem は 0 の優先分の欄を省いて読む（無い = 0: Codex 1b (d)）。
+      (parsed.maxPriorityFeePerGas ?? 0n) === tx.maxPriorityFeePerGas &&
+      (parsed.accessList === undefined || parsed.accessList.length === 0);
+    if (!same) return { ok: false, cause: "tx_unverified" };
+    const from = await recoverTransactionAddress({ serializedTransaction: raw as Hex & `0x02${string}` });
+    if (from.toLowerCase() !== signer.toLowerCase()) return { ok: false, cause: "tx_unverified" };
+  } catch {
+    return { ok: false, cause: "tx_unverified" };
+  }
+  return { ok: true, hash: keccak256(raw as Hex).toLowerCase() as Hex };
+}
+
+/** 送った後に receipt を読み直す間隔（ms。facilitator の期限まで）。 */
+export const MAINNET_RECEIPT_POLL_MS = 500;
+
+/** 証拠の取引の欄（`evidenceOf` が確かめた後の値。hash・address は小文字）。 */
+export interface EvidenceTx {
+  readonly hash: string;
+  readonly status: "success" | "reverted";
+  readonly blockNumber: bigint;
+  readonly blockHash: string;
+  /** block の中の取引の位置（receipt と全ての log で同じ: Codex 7）。 */
+  readonly transactionIndex: bigint;
+  readonly from: string;
+  /** 取引の宛先（contract を作る取引の `null` は食い違い: Codex 7）。 */
+  readonly to: string;
+  /** log の block の中の番号の範囲（続き番号。log の無い取引・`"tx_only"` は無い: Codex 9）。 */
+  readonly logRange?: { readonly first: bigint; readonly last: bigint };
+}
+/** 証拠の token の出来事（`evidenceOf` が確かめた後の値。address・nonce は小文字）。 */
+export interface EvidenceEvents {
+  readonly transfers: readonly { readonly from: string; readonly to: string; readonly value: bigint }[];
+  readonly authorizationsUsed: readonly { readonly authorizer: string; readonly nonce: string }[];
+  /** token の、`Transfer`・`AuthorizationUsed` 以外の topic の log の数（形と取引・block の欄は確かめ済み）。 */
+  readonly otherTokenLogs: number;
+}
+export type Evidence =
+  | { readonly kind: "ok"; readonly tx: EvidenceTx; readonly events: EvidenceEvents }
+  | { readonly kind: "unavailable" }
+  | { readonly kind: "inconsistent"; readonly why: string };
+
+const ADDRESS_TOPIC = /^0x0{24}[0-9a-fA-F]{40}$/;
+const HEX_DATA = /^0x(?:[0-9a-fA-F]{2})*$/;
+const WORD = /^0x[0-9a-fA-F]{64}$/;
+
+/**
+ * 証拠の 1 つの読み方（P-T9c。Codex 4: receipt と log の欄を読むのはこの関数だけ。`bindReceipt`・費用の記録・
+ * receipt の持ち主の判定が使う）。JSON-RPC の生の receipt を確かめて正規化する:
+ * - 無い（`null`・`undefined`）→ `unavailable`。
+ * - 取引の hash・block の hash が 32 バイトの 0x hex でない、block の番号・block の中の取引の位置（`transactionIndex`）が数量でない、
+ *   `from`・`to` が 20 バイトでない、状態が成功・失敗のどちらでもない → `inconsistent`（Codex 7: 宛先と位置も欠けば食い違い）。
+ * - `scope` が token の時（`"tx_only"` でない時）: `logs` が無い・配列でない、log が object でない・address・topics・data（0x と偶数桁の
+ *   hex）の形が違う、取り消された log（`removed: true`）、どの log も（address・topic に関わらず全て。Codex 5・7）取引の hash・block の
+ *   hash・block の番号・取引の位置が欠ける・形が違う・receipt と違う、log の番号（`logIndex`）が無い・続き番号でない（Codex 9）、`Transfer`・`AuthorizationUsed` の
+ *   topics・data の形が違う → `inconsistent`。欄は落とさずに全て比べる。token の出来事は `Transfer`（from・to・値）と `AuthorizationUsed`（authorizer・
+ *   nonce）に分けて全て返し、ほかの topic の token の log は数だけ返す（数えるのは呼ぶ側）。
+ * `"tx_only"` は費用の記録だけが使う（log を読まない。出来事は空）。
+ */
+export function evidenceOf(receipt: unknown, scope: { readonly asset: string } | "tx_only"): Evidence {
+  if (receipt === null || receipt === undefined) return { kind: "unavailable" };
+  const bad = (why: string): Evidence => ({ kind: "inconsistent", why });
+  if (!isRecord(receipt)) return bad("receipt_shape");
+  const hash = receipt["transactionHash"];
+  const blockHash = receipt["blockHash"];
+  const from = receipt["from"];
+  const to = receipt["to"];
+  const status = receipt["status"];
+  const blockNumber = rpcQuantityOf(receipt["blockNumber"]);
+  const transactionIndex = rpcQuantityOf(receipt["transactionIndex"]);
+  if (typeof hash !== "string" || !BYTES32.test(hash)) return bad("tx_hash");
+  if (typeof blockHash !== "string" || !BYTES32.test(blockHash)) return bad("block_hash");
+  if (blockNumber === undefined) return bad("block_number");
+  if (transactionIndex === undefined) return bad("transaction_index");
+  if (typeof from !== "string" || !ADDRESS.test(from)) return bad("from");
+  if (typeof to !== "string" || !ADDRESS.test(to)) return bad("to");
+  if (status !== "0x1" && status !== "0x0") return bad("status");
+  const tx: EvidenceTx = {
+    hash: hash.toLowerCase(),
+    status: status === "0x1" ? "success" : "reverted",
+    blockNumber,
+    blockHash: blockHash.toLowerCase(),
+    transactionIndex,
+    from: from.toLowerCase(),
+    to: to.toLowerCase(),
+  };
+  if (scope === "tx_only") return { kind: "ok", tx, events: { transfers: [], authorizationsUsed: [], otherTokenLogs: 0 } };
+  const logs = receipt["logs"];
+  if (!Array.isArray(logs)) return bad("logs");
+  // 失敗した取引は log を 1 つも残さない（どの address でも。EVM は失敗で log を捨てる: Codex 8）。
+  if (tx.status === "reverted" && logs.length !== 0) return bad("reverted_with_logs");
+  const asset = scope.asset.toLowerCase();
+  const transfers: Array<{ from: string; to: string; value: bigint }> = [];
+  const authorizationsUsed: Array<{ authorizer: string; nonce: string }> = [];
+  let otherTokenLogs = 0;
+  let firstIndex: bigint | undefined;
+  let previous: bigint | undefined;
+  for (const log of logs) {
+    // どの log も形を確かめる（address・topics・data は 0x と偶数桁の hex）。
+    if (!isRecord(log) || typeof log["address"] !== "string" || !ADDRESS.test(log["address"]) || !Array.isArray(log["topics"]) || typeof log["data"] !== "string" || !HEX_DATA.test(log["data"])) return bad("log_shape");
+    const topics = log["topics"] as unknown[];
+    if (topics.length > 4 || !topics.every((t) => typeof t === "string" && WORD.test(t))) return bad("log_shape");
+    if (log["removed"] !== undefined && log["removed"] !== false) return bad("log_removed");
+    // log の番号（0 以上の整数）は receipt の中で続き番号（前の log の番号 + 1）。重なり（Codex 6: 同じ log を 2 つの出来事に数えない）・
+    // 逆順・飛び（Codex 9: block の中で 1 つの取引の log は連なる。0 と 3 の間には別の log がある）は食い違い。
+    const index = rpcQuantityOf(log["logIndex"]);
+    if (index === undefined) return bad("log_index");
+    if (previous !== undefined && index !== previous + 1n) return bad("log_index_order");
+    firstIndex ??= index;
+    previous = index;
+    // どの log も（Codex 5 は token の log、Codex 7 で全て）: 載った取引・block・block の中の取引の位置が receipt と同じ（欠けも違いも食い違い）。
+    const logHash = log["transactionHash"];
+    const logBlockHash = log["blockHash"];
+    if (typeof logHash !== "string" || logHash.toLowerCase() !== tx.hash) return bad("log_tx_hash");
+    if (typeof logBlockHash !== "string" || logBlockHash.toLowerCase() !== tx.blockHash) return bad("log_block_hash");
+    if (rpcQuantityOf(log["blockNumber"]) !== tx.blockNumber) return bad("log_block_number");
+    if (rpcQuantityOf(log["transactionIndex"]) !== tx.transactionIndex) return bad("log_transaction_index");
+    if (log["address"].toLowerCase() !== asset) continue;
+    const t = topics as string[];
+    const topic0 = (t[0] ?? "").toLowerCase();
+    if (topic0 !== TRANSFER_TOPIC && topic0 !== AUTHORIZATION_USED_TOPIC) {
+      otherTokenLogs += 1;
+      continue;
+    }
+    if (t.length !== 3 || !ADDRESS_TOPIC.test(t[1]!)) return bad("log_topics");
+    const first = `0x${t[1]!.slice(26).toLowerCase()}`;
+    if (topic0 === TRANSFER_TOPIC) {
+      if (!ADDRESS_TOPIC.test(t[2]!) || !WORD.test(log["data"])) return bad("transfer_shape");
+      transfers.push({ from: first, to: `0x${t[2]!.slice(26).toLowerCase()}`, value: BigInt(log["data"]) });
+    } else {
+      if (log["data"] !== "0x") return bad("authorization_used_shape");
+      authorizationsUsed.push({ authorizer: first, nonce: t[2]!.toLowerCase() });
+    }
+  }
+  const placed = firstIndex === undefined || previous === undefined ? tx : { ...tx, logRange: { first: firstIndex, last: previous } };
+  return { kind: "ok", tx: placed, events: { transfers, authorizationsUsed, otherTokenLogs } };
+}
+
+/** 読み取りの答えを確かめた結果（Codex 5: 外の読み取りの答えは、使う前に 1 つの読み方で確かめる）。 */
+export type ReaderAnswer<T> = { readonly kind: "ok"; readonly value: T } | { readonly kind: "unavailable" } | { readonly kind: "inconsistent"; readonly why: string };
+/** 確かめた答えが `ok` でない時に投げる（読めない・食い違い。呼ぶ側が対応を決める: 起動では起動しない、送る口では 502・500）。 */
+export class ReaderAnswerError extends Error {
+  constructor(
+    readonly kind: "unavailable" | "inconsistent",
+    readonly why: string,
+  ) {
+    super(`reader answer ${kind}: ${why}`);
+  }
+}
+const answerOf = <T>(answer: unknown, why: string, check: (a: unknown) => T | undefined): ReaderAnswer<T> => {
+  if (answer === null || answer === undefined) return { kind: "unavailable" };
+  const value = check(answer);
+  return value === undefined ? { kind: "inconsistent", why } : { kind: "ok", value };
+};
+/** 数量（block の番号・finalized の番号・nonce）: bigint（0 以上）か JSON-RPC の数量。 */
+export function quantityAnswerOf(answer: unknown): ReaderAnswer<bigint> {
+  return answerOf(answer, "quantity", (a) => (typeof a === "bigint" ? (a >= 0n ? a : undefined) : rpcQuantityOf(a)));
+}
+/** 確かめた block（hash は小文字）。 */
+export interface EvidenceBlock {
+  readonly number: bigint;
+  readonly hash: string;
+  readonly parentHash: string;
+  readonly timestamp: bigint;
+  /** 答えにあれば: block の取引の hash の一覧（小文字。位置の順）。 */
+  readonly transactions?: readonly string[];
+  /** 答えにあれば: block の base fee。 */
+  readonly baseFeePerGas?: bigint;
+  /** 答えにあれば: block の gas の量。 */
+  readonly gasUsed?: bigint;
+}
+/**
+ * block の答え（番号の正規の block・finalized の block。`{ number, hash, parentHash, timestamp }`）。無い → 読めない、4 つの欄のどれかが
+ * 欠ける・形が違う → 食い違い（Codex 6・7: 欄を落とさずに確かめ、全て返す。比べるのは呼ぶ側）。
+ * 取引の一覧・`baseFeePerGas`・`gasUsed`（Codex 12）は、あれば形を確かめて返す（違えば食い違い）。無ければ返さない（呼ぶ側は比べない）。
+ */
+export function blockAnswerOf(answer: unknown): ReaderAnswer<EvidenceBlock> {
+  return answerOf(answer, "block", (a) => {
+    if (!isRecord(a)) return undefined;
+    const number = quantityAnswerOf(a["number"]);
+    const timestamp = quantityAnswerOf(a["timestamp"]);
+    const { hash, parentHash, transactions } = a;
+    if (number.kind !== "ok" || timestamp.kind !== "ok" || typeof hash !== "string" || !BYTES32.test(hash) || typeof parentHash !== "string" || !BYTES32.test(parentHash)) return undefined;
+    if (transactions !== undefined && (!Array.isArray(transactions) || !transactions.every((t) => typeof t === "string" && BYTES32.test(t)))) return undefined;
+    const optional: { baseFeePerGas?: bigint; gasUsed?: bigint } = {};
+    for (const field of ["baseFeePerGas", "gasUsed"] as const) {
+      if (a[field] === undefined) continue;
+      const q = quantityAnswerOf(a[field]);
+      if (q.kind !== "ok") return undefined;
+      optional[field] = q.value;
+    }
+    return {
+      number: number.value,
+      hash: hash.toLowerCase(),
+      parentHash: parentHash.toLowerCase(),
+      timestamp: timestamp.value,
+      ...(transactions === undefined ? {} : { transactions: (transactions as string[]).map((t) => t.toLowerCase()) }),
+      ...optional,
+    };
+  });
+}
+/**
+ * 1 回の判断（起動の復旧の 1 回・送る口の 1 回の settle）の観測の帳簿（Codex 8: 観測の間の一致）。その判断の block と receipt の読み取りは
+ * 全て、使う前にここへ記録する。違えば `false`（呼ぶ側は食い違いとする）:
+ * - block: 番号と hash の両方で引く。同じ番号・同じ hash の 2 つ目の観測は 4 つの欄（番号・hash・親の hash・時刻）が全て同じ。
+ * - 取引の位置（block の hash・block の中の位置）には取引の hash が 1 つ。
+ * - 取引の hash には receipt の載り方（block の番号・hash・位置・状態・log の番号の範囲）が 1 つ。receipt の block の hash を block として
+ *   見ていれば、番号も同じ。
+ * - 同じ block の取引の log（Codex 9）: block の hash と log の番号には取引が 1 つ（範囲が重ならない）。log の範囲は取引の位置の順
+ *   （前の位置の取引の log は、後の位置の取引の log より前）。
+ * - 時の順（Codex 9・12）: N < M の block の時刻は 時刻(M) ≥ 時刻(N) + (M − N)（block ごとに厳しく進む）。続く番号（N と N+1）の
+ *   block は、N+1 の親の hash が N の hash（Codex 10 #3）。
+ * - 自分の receipt の正規の block（Codex 12。`blockAgreementOf`）: 答えに取引の一覧があれば receipt の位置がその取引、gas の量があれば
+ *   それが receipt の累計以上、base fee があれば区間をその値に縮める（`ownBaseFee`）。無い欄は比べない（限界）。
+ * - 隣の位置の取引の log（Codex 10 #4）: 同じ block で続く位置（i と i+1。間に見ていない位置が無い）の取引は、log の番号も続く（log の
+ *   無い取引を挟んでも、次の log は前の log の次の番号）。
+ * - 自分の取引の順（Codex 9。`ownTx`）: 署名者の nonce が大きい取引ほど、後の位置（block の番号・取引の位置）に載る。
+ * - 自分の取引の値段（Codex 10 #5。`ownFee`）: 同じ block の実効の値段は `min(上限, base fee + 優先分)` で、base fee は block に 1 つ。
+ * 取引の載り方（位置・log・nonce の順・値段）は `OwnPlacements` に置き、process の全体で共有する（Codex 10 #2: 送った process の要求ごとに
+ * 忘れない）。判断の帳簿は共有の写しから始め、結び付けが通った時だけ `commitTo` で戻す。block の観測は判断ごと（載り直しの後の正規の
+ * 列は別の判断で読み直す）。
+ */
+export class OwnPlacements {
+  slots = new Map<string, string>();
+  receipts = new Map<string, string>();
+  /** receipt の載った block の hash → 番号（後で見る block と比べる）。 */
+  receiptBlocks = new Map<string, bigint>();
+  /** block の hash → その block で見た取引（位置と log の範囲。log の無い取引は範囲なし）。 */
+  blockTxs = new Map<string, Array<{ readonly hash: string; readonly index: bigint; readonly logRange?: { readonly first: bigint; readonly last: bigint } }>>();
+  /** 自分の取引の署名者の nonce → 載った位置。 */
+  own = new Map<bigint, { readonly blockNumber: bigint; readonly index: bigint }>();
+  /** block の hash → 自分の取引の実効の値段と上限から決まる base fee の区間 [lo, hi]。 */
+  baseFees = new Map<string, { readonly lo: bigint; readonly hi: bigint }>();
+  /** block の番号 → 自分の receipt の載った正規の block（hash・親の hash・時刻）。 */
+  ownBlocks = new Map<bigint, EvidenceBlock>();
+
+  clone(): OwnPlacements {
+    const copy = new OwnPlacements();
+    copy.replaceWith(this);
+    return copy;
+  }
+
+  replaceWith(other: OwnPlacements): void {
+    this.slots = new Map(other.slots);
+    this.receipts = new Map(other.receipts);
+    this.receiptBlocks = new Map(other.receiptBlocks);
+    this.blockTxs = new Map([...other.blockTxs].map(([k, v]) => [k, [...v]]));
+    this.own = new Map(other.own);
+    this.baseFees = new Map(other.baseFees);
+    this.ownBlocks = new Map(other.ownBlocks);
+  }
+}
+
+/**
+ * 同じ block の 2 つの観測: 4 つの欄が同じ。取引の一覧・base fee・gas の量は、両方の答えにあれば同じ（Codex 12。片方に無い欄は比べない）。
+ */
+function sameBlock(a: EvidenceBlock, b: EvidenceBlock): boolean {
+  if (a.number !== b.number || a.hash !== b.hash || a.parentHash !== b.parentHash || a.timestamp !== b.timestamp) return false;
+  if (a.transactions !== undefined && b.transactions !== undefined && a.transactions.join(",") !== b.transactions.join(",")) return false;
+  if (a.baseFeePerGas !== undefined && b.baseFeePerGas !== undefined && a.baseFeePerGas !== b.baseFeePerGas) return false;
+  return !(a.gasUsed !== undefined && b.gasUsed !== undefined && a.gasUsed !== b.gasUsed);
+}
+
+/**
+ * 番号の違う 2 つの block の時の順。block の時刻は親より厳しく後なので、N < M なら 時刻(M) ≥ 時刻(N) + (M − N)（Codex 12: 離れた
+ * block も）。N+1 は親の hash が N の hash。同じ番号は比べない。
+ */
+function chronological(a: EvidenceBlock, b: EvidenceBlock): boolean {
+  const [low, high] = a.number < b.number ? [a, b] : [b, a];
+  if (low.number === high.number) return true;
+  if (high.timestamp < low.timestamp + (high.number - low.number)) return false;
+  return !(high.number === low.number + 1n && high.parentHash !== low.hash);
+}
+
+export class ObservationLedger {
+  readonly #blocksByNumber = new Map<bigint, EvidenceBlock>();
+  readonly #blocksByHash = new Map<string, EvidenceBlock>();
+  readonly #p: OwnPlacements;
+  /** この判断で足した載り方（`commitTo` が、その時の共有の置き場に同じ検査で掛け直す）。 */
+  readonly #added: Array<(ledger: ObservationLedger) => boolean> = [];
+
+  constructor(shared?: OwnPlacements) {
+    this.#p = shared === undefined ? new OwnPlacements() : shared.clone();
+  }
+
+  /**
+   * この判断の取引の載り方を共有の置き場へ戻す（結び付けが通った後だけ呼ぶ。同期: 途中に別の判断が入らない）。写しを取った後に別の判断が
+   * 戻した載り方とも同じ検査で比べ、合わなければ何も戻さずに `false`（呼ぶ側は食い違いとする）。
+   */
+  commitTo(shared: OwnPlacements): boolean {
+    const check = new ObservationLedger(shared);
+    if (!this.#added.every((add) => add(check))) return false;
+    shared.replaceWith(check.#p);
+    return true;
+  }
+
+  block(block: EvidenceBlock): boolean {
+    const same = (a: EvidenceBlock | undefined): boolean => a === undefined || sameBlock(a, block);
+    if (!same(this.#blocksByNumber.get(block.number)) || !same(this.#blocksByHash.get(block.hash))) return false;
+    const fromReceipt = this.#p.receiptBlocks.get(block.hash);
+    if (fromReceipt !== undefined && fromReceipt !== block.number) return false;
+    for (const seen of this.#blocksByNumber.values()) if (!chronological(seen, block)) return false;
+    this.#blocksByNumber.set(block.number, block);
+    this.#blocksByHash.set(block.hash, block);
+    return true;
+  }
+
+  /**
+   * 自分の receipt の block（正規の block が receipt の block の時だけ呼ぶ）を共有の置き場へ（Codex 11: 要求をまたいで続く番号の親の hash と
+   * 時刻の順を比べる。起動の復旧と同じ規則）。前に置いた自分の block と、同じ番号なら全ての欄が同じ、同じ hash なら同じ番号、違う番号なら
+   * `chronological`。合わなければ `false`。
+   */
+  ownBlock(block: EvidenceBlock): boolean {
+    const p = this.#p;
+    for (const seen of p.ownBlocks.values()) {
+      if (seen.number === block.number) {
+        if (!sameBlock(seen, block)) return false;
+      } else if (seen.hash === block.hash || !chronological(seen, block)) return false;
+    }
+    p.ownBlocks.set(block.number, block);
+    this.#added.push((ledger) => ledger.ownBlock(block));
+    return true;
+  }
+
+  receipt(tx: EvidenceTx): boolean {
+    const p = this.#p;
+    const slot = `${tx.blockHash}|${tx.transactionIndex}`;
+    const range = tx.logRange === undefined ? "-" : `${tx.logRange.first}-${tx.logRange.last}`;
+    const placed = `${tx.blockNumber}|${tx.blockHash}|${tx.transactionIndex}|${tx.status}|${range}`;
+    const holder = p.slots.get(slot);
+    if (holder !== undefined && holder !== tx.hash) return false;
+    const before = p.receipts.get(tx.hash);
+    if (before !== undefined && before !== placed) return false;
+    const seen = this.#blocksByHash.get(tx.blockHash);
+    if (seen !== undefined && seen.number !== tx.blockNumber) return false;
+    const number = p.receiptBlocks.get(tx.blockHash);
+    if (number !== undefined && number !== tx.blockNumber) return false;
+    if (before === undefined) {
+      const inBlock = [...(p.blockTxs.get(tx.blockHash) ?? []), { hash: tx.hash, index: tx.transactionIndex, ...(tx.logRange === undefined ? {} : { logRange: tx.logRange }) }];
+      inBlock.sort((a, b) => (a.index < b.index ? -1 : a.index > b.index ? 1 : 0));
+      // 位置の順と log の順が同じ（重なりも食い違い）。
+      const withLogs = inBlock.filter((e) => e.logRange !== undefined);
+      for (let i = 1; i < withLogs.length; i += 1) if (withLogs[i - 1]!.logRange!.last >= withLogs[i]!.logRange!.first) return false;
+      // 続く位置の取引の log は続き番号（Codex 10 #4）。間に見ていない位置があれば比べない。
+      let previousIndex: bigint | undefined;
+      let nextLog: bigint | undefined;
+      for (const e of inBlock) {
+        if (previousIndex === undefined || e.index !== previousIndex + 1n) nextLog = undefined;
+        // block の最初の取引（位置 0）の前に log を出せる取引は無い: log は 0 から（Codex 11）。
+        if (e.index === 0n) nextLog = 0n;
+        if (e.logRange !== undefined) {
+          if (nextLog !== undefined && e.logRange.first !== nextLog) return false;
+          nextLog = e.logRange.last + 1n;
+        }
+        previousIndex = e.index;
+      }
+      p.blockTxs.set(tx.blockHash, inBlock);
+    }
+    p.slots.set(slot, tx.hash);
+    p.receipts.set(tx.hash, placed);
+    p.receiptBlocks.set(tx.blockHash, tx.blockNumber);
+    this.#added.push((ledger) => ledger.receipt(tx));
+    return true;
+  }
+
+  /** 自分の取引（署名者の nonce）の位置。nonce の順と位置の順が違う・同じ nonce が別の位置 → `false`。 */
+  ownTx(nonce: bigint, at: { readonly blockNumber: bigint; readonly transactionIndex: bigint }): boolean {
+    const here = { blockNumber: at.blockNumber, index: at.transactionIndex };
+    const before = this.#p.own.get(nonce);
+    if (before !== undefined) return before.blockNumber === here.blockNumber && before.index === here.index;
+    const earlier = (a: { readonly blockNumber: bigint; readonly index: bigint }, b: { readonly blockNumber: bigint; readonly index: bigint }): boolean =>
+      a.blockNumber < b.blockNumber || (a.blockNumber === b.blockNumber && a.index < b.index);
+    for (const [other, place] of this.#p.own) {
+      if (other < nonce ? !earlier(place, here) : !earlier(here, place)) return false;
+    }
+    this.#p.own.set(nonce, here);
+    this.#added.push((ledger) => ledger.ownTx(nonce, at));
+    return true;
+  }
+
+  /**
+   * 自分の取引の実効の値段と、その block の base fee（Codex 10 #5）。値段が上限より小さければ base fee = 値段 − 優先分（ちょうど）、
+   * 上限ちょうどなら 上限 − 優先分 ≤ base fee ≤ 上限（Codex 11）。同じ block の前の自分の取引から決まった区間と交わらなければ `false`。
+   * 呼ぶ側が、優先分 ≤ 値段 ≤ 上限を先に確かめる。
+   */
+  ownFee(blockHash: string, fee: { readonly maxFeePerGas: bigint; readonly maxPriorityFeePerGas: bigint }, effective: bigint): boolean {
+    // この取引が許す base fee の区間（EIP-1559: 実効 = min(上限, base fee + 優先分)、かつ載った取引は上限 ≥ base fee）:
+    // 上限より安い → ちょうど 実効 − 優先分。上限ちょうど → [上限 − 優先分, 上限]（Codex 11: 上の端も持つ）。block の区間と交わらなければ食い違い。
+    const capped = effective >= fee.maxFeePerGas;
+    const lo = capped ? fee.maxFeePerGas - fee.maxPriorityFeePerGas : effective - fee.maxPriorityFeePerGas;
+    const hi = capped ? fee.maxFeePerGas : lo;
+    if (!this.#narrowBaseFee(blockHash, lo, hi)) return false;
+    this.#added.push((ledger) => ledger.ownFee(blockHash, fee, effective));
+    return true;
+  }
+
+  /**
+   * 正規の block の答えにある base fee（Codex 12）: その block の区間をその値ひとつに縮める。自分の取引の区間（`ownFee`）がその値を
+   * 含むことは、実効の値段 = min(上限, base fee + 優先分) と同じ。含まなければ `false`。
+   */
+  ownBaseFee(blockHash: string, baseFee: bigint): boolean {
+    if (!this.#narrowBaseFee(blockHash, baseFee, baseFee)) return false;
+    this.#added.push((ledger) => ledger.ownBaseFee(blockHash, baseFee));
+    return true;
+  }
+
+  #narrowBaseFee(blockHash: string, lo: bigint, hi: bigint): boolean {
+    const known = this.#p.baseFees.get(blockHash);
+    const next = known === undefined ? { lo, hi } : { lo: known.lo > lo ? known.lo : lo, hi: known.hi < hi ? known.hi : hi };
+    if (next.lo > next.hi) return false;
+    this.#p.baseFees.set(blockHash, next);
+    return true;
+  }
+}
+
+/** EIP-3009 の実行の時刻の範囲（`validAfter < 時刻 < validBefore`。token の contract の条件と同じ: Codex 7）。 */
+export function withinAuthorizationWindow(timestamp: bigint, window: { readonly validAfter: bigint; readonly validBefore: bigint }): boolean {
+  return window.validAfter < timestamp && timestamp < window.validBefore;
+}
+/** block の時刻（秒。0 以上の安全な整数）。 */
+export function timestampAnswerOf(answer: unknown): ReaderAnswer<number> {
+  return answerOf(answer, "timestamp", (a) => (typeof a === "number" && Number.isSafeInteger(a) && a >= 0 ? a : undefined));
+}
+/** `authorizationState`（真偽）。 */
+export function booleanAnswerOf(answer: unknown): ReaderAnswer<boolean> {
+  return answerOf(answer, "boolean", (a) => (typeof a === "boolean" ? a : undefined));
+}
+/**
+ * 見つける log（`AuthorizationUsed` の log の取引と block の番号の配列）。配列でない・要素の形が違う → 食い違い（空とは読まない）。
+ * 頼んだ範囲（`fromBlock`〜`toBlock`。`toBlock` は読んだ最新の高さを越えない）の外の block の log → 食い違い（Codex 6）。
+ */
+export function discoveryLogsAnswerOf(answer: unknown, range: { readonly fromBlock: bigint; readonly toBlock: bigint }): ReaderAnswer<readonly AuthorizationUsedLog[]> {
+  return answerOf(answer, "discovery_logs", (a) => {
+    if (!Array.isArray(a)) return undefined;
+    const out: AuthorizationUsedLog[] = [];
+    for (const log of a as unknown[]) {
+      if (!isRecord(log) || typeof log["transactionHash"] !== "string" || !BYTES32.test(log["transactionHash"])) return undefined;
+      const block = quantityAnswerOf(log["blockNumber"]);
+      if (block.kind !== "ok" || block.value < range.fromBlock || block.value > range.toBlock) return undefined;
+      out.push({ transactionHash: log["transactionHash"] as Hex, blockNumber: block.value });
+    }
+    return out;
+  });
+}
+/**
+ * 署名者の nonce（`latest`・`pending` の数量）。成分ごとに確かめる（Codex 6・8）: どちらかの形が違う・無い（`null`・`undefined`）→ 食い違い。
+ * 答え全体が無い → 読めない、object でない → 食い違い。
+ */
+export function signerNonceAnswerOf(answer: unknown): ReaderAnswer<{ readonly latest: bigint; readonly pending: bigint }> {
+  if (answer === null || answer === undefined) return { kind: "unavailable" };
+  if (!isRecord(answer)) return { kind: "inconsistent", why: "signer_nonce" };
+  const latest = quantityAnswerOf(answer["latest"]);
+  const pending = quantityAnswerOf(answer["pending"]);
+  // 答えの object があって成分が欠ける（無い・null）のも食い違い（Codex 8。読めないのは答え全体が無い時だけ）。
+  if (latest.kind !== "ok" || pending.kind !== "ok") return { kind: "inconsistent", why: "signer_nonce" };
+  return { kind: "ok", value: { latest: latest.value, pending: pending.value } };
+}
+
+/**
+ * SDK の verify の答え（Codex 6）: 無い → 読めない。object で `isValid` が真偽、`invalidReason`・`payer` が無いか文字列 → そのまま。
+ * ほか → 食い違い（どちらも呼ぶ側は「verify が読めない」と同じに断る。欄を読む前に確かめる）。
+ * 中身も確かめる（Codex 7。mainnet の形の核だけ: `expectedPayer` を渡す時。testnet の核は渡さず、これまでどおり）: 有効
+ * （`isValid: true`）なら、理由が無く、支払う人（`payer`）が authorization の `from`（`expectedPayer`）と同じであること（大文字・
+ * 小文字は問わない）。違えば・無ければ食い違い。無効の答えはそのまま（呼ぶ側が無効として断る）。
+ */
+export function verifyResultAnswerOf(answer: unknown, expectedPayer: string | undefined): ReaderAnswer<VerifyResult> {
+  return answerOf(answer, "verify_result", (a) => {
+    if (!isRecord(a) || typeof a["isValid"] !== "boolean") return undefined;
+    const reason = a["invalidReason"];
+    const payer = a["payer"];
+    if ((reason !== undefined && typeof reason !== "string") || (payer !== undefined && typeof payer !== "string")) return undefined;
+    if (expectedPayer !== undefined && a["isValid"] && (reason !== undefined || payer === undefined || payer.toLowerCase() !== expectedPayer.toLowerCase())) return undefined;
+    return { isValid: a["isValid"], ...(reason === undefined ? {} : { invalidReason: reason }), ...(payer === undefined ? {} : { payer }) };
+  });
+}
+/** `ok` なら値、そうでなければ `ReaderAnswerError` を投げる。 */
+export function answerValueOf<T>(answer: ReaderAnswer<T>): T {
+  if (answer.kind === "ok") return answer.value;
+  throw new ReaderAnswerError(answer.kind, answer.kind === "inconsistent" ? answer.why : "absent");
+}
+/** 投げられたものが、確かめた答えの食い違いか（読めないこと・読み取りの失敗とは分ける）。 */
+export function isInconsistentAnswer(error: unknown): boolean {
+  return error instanceof ReaderAnswerError && error.kind === "inconsistent";
+}
+
+/**
+ * mainnet の形の核の読み取り（Codex 5）: 答えを使う前に確かめる口で包む（`authorizationState`・最新の block・block の時刻・
+ * 見つける log）。どれも、無い答え → 読めない、形の違う答え → 食い違い（`ReaderAnswerError`）。拒まれた読み取りはそのまま投げる。
+ * ほかの読み取り（手数料・残高・gas の見積り・receipt）はそのまま渡す（mainnet の形では、手数料と残高は見積りの口が、receipt は
+ * `evidenceOf` が確かめる。gas の見積りと読み取りの receipt は mainnet の形では使わない）。
+ */
+export function strictReaderOf(r: ChainReader): ChainReader {
+  return {
+    authorizationState: async (asset, from, nonce) => answerValueOf(booleanAnswerOf(await r.authorizationState(asset, from, nonce))),
+    blockNumber: async () => answerValueOf(quantityAnswerOf(await r.blockNumber())),
+    blockTimestamp: async (blockNumber) => answerValueOf(timestampAnswerOf(await r.blockTimestamp(blockNumber))),
+    authorizationUsedLogs: async (asset, from, nonce, fromBlock, toBlock) => answerValueOf(discoveryLogsAnswerOf(await r.authorizationUsedLogs(asset, from, nonce, fromBlock, toBlock), { fromBlock, toBlock })),
+    receipt: (hash) => r.receipt(hash),
+    waitForReceipt: (hash, timeoutMs) => r.waitForReceipt(hash, timeoutMs),
+    feesPerGas: () => r.feesPerGas(),
+    estimateTransferGas: (call) => r.estimateTransferGas(call),
+    ...(r.nativeBalance === undefined ? {} : { nativeBalance: (address: Hex) => r.nativeBalance!(address) }),
+  };
+}
+
+/**
+ * 実行の証拠の出来事が、この authorization の実行ちょうど 1 つか（`bindReceipt` の成功の規則。Codex 9 の後の決定: 自分でない取引の実行には使わない）:
+ * token の `Transfer` がちょうど 1 つで from・to・値が同じ、かつ `AuthorizationUsed` がちょうど 1 つで authorizer・nonce が同じ。
+ * `none`: token の出来事が 1 つも無い。それ以外の数・中身 → `other`（食い違い）。
+ */
+function executionEventsOf(events: EvidenceEvents, auth: { readonly from: string; readonly to: string; readonly value: string | bigint; readonly nonce: string }): "exact" | "none" | "other" {
+  // ほかの topic の token の log が 1 つでもあれば、どちらでもない（Codex 5: 失敗は token の log 0、成功は 2 つだけ）。
+  if (events.otherTokenLogs !== 0) return "other";
+  if (events.transfers.length === 0 && events.authorizationsUsed.length === 0) return "none";
+  if (events.transfers.length !== 1 || events.authorizationsUsed.length !== 1) return "other";
+  const transfer = events.transfers[0]!;
+  const used = events.authorizationsUsed[0]!;
+  const from = auth.from.toLowerCase();
+  const exact = transfer.from === from && transfer.to === auth.to.toLowerCase() && transfer.value === BigInt(auth.value) && used.authorizer === from && used.nonce === auth.nonce.toLowerCase();
+  return exact ? "exact" : "other";
+}
+
+/**
+ * 記録した hash で読んだ receipt が、自分の取引のものか（P-T9c の復旧。Codex 3 (b)）: 無い → `none`。記録した hash と署名者 → `ours`
+ * （結び付けは `bindReceipt`）。自分の署名者の別の hash → `own_signer_other_tx`（自分の nonce を記録の無い取引が使った）。
+ * 別の署名者 → `foreign`（自分の取引の receipt は無いのと同じ）。欄の形の違い・log の食い違い → `inconsistent`（`evidenceOf`。Codex 4）。
+ */
+function receiptIdentityOf(answer: unknown, txHash: string, signer: string | undefined, asset: string): "none" | "ours" | "own_signer_other_tx" | "foreign" | "inconsistent" {
+  const evidence = evidenceOf(answer, { asset });
+  if (evidence.kind === "unavailable") return "none";
+  if (evidence.kind === "inconsistent" || signer === undefined) return "inconsistent";
+  if (evidence.tx.from !== signer.toLowerCase()) return "foreign";
+  return evidence.tx.hash === txHash.toLowerCase() ? "ours" : "own_signer_other_tx";
+}
+
+/** 意図の行の予約（成分ごと）。送る口の欄が無い・形が違えば `undefined`。 */
+function intentReservationOf(intent: Extract<JournalRecord, { type: "submit_intent" }>): MainnetReservation | undefined {
+  const values = [intent.gasLimit, intent.maxFeePerGas, intent.maxPriorityFeePerGas, intent.executionReservedWei, intent.l1ReservedWei, intent.gasReservedWei];
+  if (!values.every((v) => typeof v === "string" && CANONICAL_UINT.test(v))) return undefined;
+  const [gasLimit, maxFeePerGas, maxPriorityFeePerGas, executionWei, l1Wei, totalWei] = values.map((v) => BigInt(v!)) as [bigint, bigint, bigint, bigint, bigint, bigint];
+  const reservation = { gasLimit, maxFeePerGas, maxPriorityFeePerGas, executionWei, l1Wei, totalWei };
+  return isConsistentReservation(reservation) ? reservation : undefined;
+}
+
+/** 記録した結果の行から、その時の費用の記録を組み直す（起動の読み直しで `mainnetCostChangeOf` と比べる）。欄が無ければ `undefined`。 */
+function recordedCostOf(row: Extract<JournalRecord, { type: "settled" | "reverted" }>, intent: Extract<JournalRecord, { type: "submit_intent" }>, network: string): MainnetCostRecord | undefined {
+  const fields = [row.blockNumber, row.blockHash, row.gasUsed, row.effectiveGasPriceWei, row.executionWei, row.l1FeeWei];
+  if (!fields.every((v) => typeof v === "string") || intent.executionReservedWei === undefined || intent.l1ReservedWei === undefined) return undefined;
+  return {
+    v: 1,
+    network,
+    caller: "router",
+    transaction: row.hash.toLowerCase(),
+    blockNumber: row.blockNumber!,
+    blockHash: row.blockHash!,
+    outcome: row.type,
+    gasUsed: row.gasUsed!,
+    effectiveGasPriceWei: row.effectiveGasPriceWei!,
+    executionWei: row.executionWei!,
+    l1FeeWei: row.l1FeeWei!,
+    totalWei: row.gasUsedWei,
+    reservedExecutionWei: intent.executionReservedWei,
+    reservedL1Wei: intent.l1ReservedWei,
+    latencyMs: 0,
+  };
+}
+
 export function checkMainnetAppend(records: readonly JournalRecord[], row: JournalRecord, network: string): MainnetJournalState {
   const after = checkMainnetGasJournal([...records, row], network);
   if (!after.retired && after.negative) throw new StartupError("journal_transition_invalid");
@@ -990,24 +1885,48 @@ export function checkMainnetGasJournal(records: readonly JournalRecord[], networ
   const ledger = new Map<string, { reserved: bigint; actual?: bigint; open: boolean }>();
   let lossTotal = 0n;
   /** 記録の範囲（核の `expectedRangeOf` と同じ）: 上端 = 入れた額 − 損失 − Σ実費、下端 = 上端 − Σ（実費の無い未解決の鍵の予約）。 */
-  const rangeNow = (): { readonly low: bigint; readonly high: bigint } => {
-    let high = funded - lossTotal;
-    let unresolved = 0n;
-    for (const entry of ledger.values()) {
-      if (entry.actual !== undefined) high -= entry.actual;
-      else if (entry.open) unresolved += entry.reserved;
-    }
-    return { low: high - unresolved, high };
+  // 和は行ごとに差分で動かす（毎行に全ての鍵を数え直さない: 再生の手間を行の数に比例させる。Codex 1b の nit）。
+  let actualSum = 0n;
+  let openReservedSum = 0n;
+  const contributionOf = (entry: { reserved: bigint; actual?: bigint; open: boolean } | undefined): readonly [bigint, bigint] =>
+    entry === undefined ? [0n, 0n] : entry.actual !== undefined ? [entry.actual, 0n] : entry.open ? [0n, entry.reserved] : [0n, 0n];
+  const putLedger = (key: string, entry: { reserved: bigint; actual?: bigint; open: boolean }): void => {
+    const [actualBefore, openBefore] = contributionOf(ledger.get(key));
+    const [actualAfter, openAfter] = contributionOf(entry);
+    actualSum += actualAfter - actualBefore;
+    openReservedSum += openAfter - openBefore;
+    ledger.set(key, entry);
   };
+  const rangeNow = (): { readonly low: bigint; readonly high: bigint } => {
+    const high = funded - lossTotal - actualSum;
+    return { low: high - openReservedSum, high };
+  };
+  /** 送っていない意図を名指しした保留の行の鍵（以後その鍵の送った証拠の行を受けない）。 */
+  const unsentAtHold = new Set<string>();
   const lowerBound = (): bigint => rangeNow().low;
+  /** 印のある journal（P-T9c）: 全ての意図の行が送る口の行（取引の nonce と hash）で、nonce は順に（中止した nonce だけを使い直す）。 */
+  const marked = records.length > 0 && MAINNET_MARK_FIELDS.some((name) => (records[0] as unknown as Record<string, unknown>)[name] !== undefined);
+  /** 鍵 → 意図の行の取引の hash（送る口の行だけ）。 */
+  const sentHash = new Map<string, string>();
+  /** そこまでの記録の次の取引の nonce（`mainnetNextTxNonceOf` と同じ決まり。行ごとに足す）。 */
+  const txNonces = txNonceTrackerOf();
+  /** 印の token（印のある journal の最初の行。意図の token はこれと同じ: Codex 8）。 */
+  let markAsset: string | undefined;
+  let previous: JournalRecord | undefined;
   for (const record of records) {
+    // 前の行までを足す（この行の検査は、この行の前の記録の次の nonce と比べる）。
+    if (previous !== undefined) txNonces.add(previous);
+    previous = record;
     const raw = record as unknown as Record<string, unknown>;
     if ((record.type === "gas_cap_init" || record.type === "gas_cap_raise" || record.type === "submit_intent") && record.network !== network) throw new StartupError("journal_network_mismatch");
     switch (record.type) {
       case "gas_cap_init": {
         if (raw["fundedWei"] === undefined) malformed();
         if (typeof raw["signer"] !== "string" || !MAINNET_SIGNER_PATTERN.test(raw["signer"])) malformed();
+        // 印の欄は 3 つ揃って形どおり（P-T9c）。
+        if (MAINNET_MARK_FIELDS.some((name) => raw[name] !== undefined) && mainnetMarkOf(record) === undefined) malformed();
         initSigner = raw["signer"] as string;
+        if (marked) markAsset = mainnetMarkOf(record)?.asset.toLowerCase();
         funded += optionalWei(raw["fundedWei"]);
         if (funded > maxFundedWei) throw new StartupError("gas_funded_over_frame");
         break;
@@ -1031,8 +1950,24 @@ export function checkMainnetGasJournal(records: readonly JournalRecord[], networ
           const high = signedWei(raw["expectedHighWei"]);
           if (add !== 0n || raw["addFundedWei"] !== undefined || raw["lossWei"] !== undefined) malformed();
           if (low > high || (!negative && observed >= low && observed <= high)) malformed();
-          // 行の範囲は、そこまでの記録の範囲（書き換えた範囲を受けない）。
-          const range = rangeNow();
+          // 行の範囲は、そこまでの記録の範囲（書き換えた範囲を受けない）。送っていない意図を名指しした行（P-T9c: `unsentKey`）は、
+          // 核と同じ 1 つの規則で、その鍵の予約を範囲に入れない（その鍵は意図の後に何も無い未解決で、以後送った証拠の行を受けない）。
+          const unsentKey = raw["unsentKey"];
+          let range = rangeNow();
+          if (unsentKey !== undefined) {
+            const t = typeof unsentKey === "string" ? transitions.get(unsentKey) : undefined;
+            const entry = typeof unsentKey === "string" ? ledger.get(unsentKey) : undefined;
+            if (t === undefined || entry === undefined || t.submitted !== undefined || t.terminal !== undefined || t.operator || entry.actual !== undefined) return invalid();
+            // 中止の行が先に並んだ鍵（核が保留を書き始めた時はまだ未解決で、中止の行の書き込みの後ろに並んだ: Codex 2 #1）は、
+            // 中止で予約が 0 になっているので範囲はそのまま（核の範囲と同じ: どちらもその鍵を数えない）。
+            if (t.aborted) {
+              if (entry.open) return invalid();
+            } else {
+              if (!entry.open) return invalid();
+              range = { low: range.low + entry.reserved, high: range.high };
+            }
+            unsentAtHold.add(unsentKey as string);
+          }
           if (low !== range.low || high !== range.high) invalid();
           retired = true;
         } else {
@@ -1049,6 +1984,17 @@ export function checkMainnetGasJournal(records: readonly JournalRecord[], networ
         break;
       }
       case "submit_intent": {
+        // 意図と authorization の欄は全て、再生の前に形を確かめる（Codex 7）: address（asset・from・to）、nonce（32 バイト）、値と期間
+        // （10 進の整数。値は正、`validAfter < validBefore`）。違えば `journal_malformed`。
+        const uint = (value: unknown): bigint => (typeof value === "string" && CANONICAL_UINT.test(value) ? BigInt(value) : malformed());
+        for (const field of ["asset", "from", "to"] as const) if (typeof raw[field] !== "string" || !ADDRESS.test(raw[field] as string)) malformed();
+        if (typeof raw["nonce"] !== "string" || !BYTES32.test(raw["nonce"])) malformed();
+        if (uint(raw["value"]) <= 0n || uint(raw["validAfter"]) >= uint(raw["validBefore"])) malformed();
+        // 要求の指紋（`sha256:` と 64 桁の小文字 hex。`identify` の形）と記録の時刻（0 以上の安全な整数）も（Codex 8）。
+        if (typeof raw["fingerprint"] !== "string" || !FINGERPRINT.test(raw["fingerprint"])) malformed();
+        if (typeof raw["at"] !== "number" || !Number.isSafeInteger(raw["at"]) || raw["at"] < 0) malformed();
+        // 印のある journal: 意図の token は印の token（chain は上の network の検査、署名者は印の署名者だけが送る: Codex 8）。
+        if (markAsset !== undefined && (raw["asset"] as string).toLowerCase() !== markAsset) throw new StartupError("journal_mark_mismatch");
         const executionWei = amount(raw["executionReservedWei"], true);
         const l1Wei = amount(raw["l1ReservedWei"], true);
         if (executionWei + l1Wei !== BigInt(record.gasReservedWei)) unverifiable();
@@ -1061,9 +2007,24 @@ export function checkMainnetGasJournal(records: readonly JournalRecord[], networ
         if (expectedKey !== record.key) invalid();
         const before = transitions.get(record.key);
         if (before !== undefined && !before.aborted) invalid();
+        const sendFields = [raw["txNonce"], raw["txHash"], raw["gasLimit"], raw["maxFeePerGas"], raw["maxPriorityFeePerGas"], raw["intrinsicGas"]];
+        if (marked || sendFields.some((v) => v !== undefined)) {
+          // 送る口の意図の行（P-T9c）: 欄が全て形どおり、実行の分 = gas の上限 × 値段、nonce は journal の次の nonce。
+          if (!sendFields.every((v) => typeof v === "string") || !LOWER_BYTES32.test(raw["txHash"] as string)) return unverifiable();
+          if ([raw["txNonce"], raw["gasLimit"], raw["maxFeePerGas"], raw["maxPriorityFeePerGas"], raw["intrinsicGas"]].some((v) => !CANONICAL_UINT.test(v as string))) return unverifiable();
+          if (intentReservationOf(record) === undefined) unverifiable();
+          // intrinsic gas（Codex 11・12）: 21,000 以上・署名した gas の上限以下で、この authorization の calldata が取り得る値
+          // （`intrinsicGasPossible`）のどれか。
+          const intrinsic = BigInt(raw["intrinsicGas"] as string);
+          if (intrinsic < INTRINSIC_TX_GAS || intrinsic > BigInt(raw["gasLimit"] as string) || !intrinsicGasPossible(record, intrinsic)) unverifiable();
+          if (BigInt(raw["txNonce"] as string) !== txNonces.next()) invalid();
+          sentHash.set(record.key, raw["txHash"] as string);
+        } else {
+          sentHash.delete(record.key);
+        }
         transitions.set(record.key, { aborted: false, operator: false });
         intents.set(record.key, { executionWei, l1Wei });
-        ledger.set(record.key, { reserved: executionWei + l1Wei, open: true });
+        putLedger(record.key, { reserved: executionWei + l1Wei, open: true });
         break;
       }
       case "submitted": {
@@ -1072,6 +2033,10 @@ export function checkMainnetGasJournal(records: readonly JournalRecord[], networ
         const hash = record.hash.toLowerCase();
         if (t.submitted !== undefined && t.submitted !== hash) invalid();
         if (t.terminal !== undefined && t.terminal !== hash) invalid();
+        // 送る口の鍵は、意図の行に記録した hash だけ（P-T9c）。
+        if (sentHash.has(record.key) && sentHash.get(record.key) !== hash) invalid();
+        // 保留の行が「送っていない」と記録した鍵は、送った証拠の行を持たない。
+        if (unsentAtHold.has(record.key)) invalid();
         t.submitted = hash;
         break;
       }
@@ -1083,14 +2048,22 @@ export function checkMainnetGasJournal(records: readonly JournalRecord[], networ
         const l1FeeWei = amount(raw["l1FeeWei"], false);
         if (executionWei + l1FeeWei !== BigInt(record.gasUsedWei) || executionWei > reserved.executionWei || l1FeeWei > reserved.l1Wei) unverifiable();
         const t = transitions.get(record.key);
-        if (t === undefined || t.aborted || t.terminal !== undefined) return invalid();
+        if (t === undefined || t.aborted || t.terminal !== undefined || unsentAtHold.has(record.key)) return invalid();
         const hash = record.hash.toLowerCase();
         if (t.submitted !== undefined && t.submitted !== hash) invalid();
+        if (sentHash.has(record.key)) {
+          // 送る口の鍵の結果（P-T9c）: 意図の行の hash、block（番号と hash）、gas の量 × 実効の値段 = 実行の分。
+          if (sentHash.get(record.key) !== hash) invalid();
+          const block = raw["blockNumber"];
+          const blockHash = raw["blockHash"];
+          if (typeof block !== "string" || !CANONICAL_UINT.test(block) || typeof blockHash !== "string" || !LOWER_BYTES32.test(blockHash)) unverifiable();
+          if (amount(raw["gasUsed"], false) * amount(raw["effectiveGasPriceWei"], false) !== executionWei) unverifiable();
+        }
         t.terminal = hash;
         // 鍵ごとの実費は下がらない（運用者の記録した実費より小さい遅れた receipt を受けない: Codex R6 B）。
         const before = ledger.get(record.key)?.actual;
         if (before !== undefined && BigInt(record.gasUsedWei) < before) invalid();
-        ledger.set(record.key, { reserved: reserved.executionWei + reserved.l1Wei, actual: BigInt(record.gasUsedWei), open: false });
+        putLedger(record.key, { reserved: reserved.executionWei + reserved.l1Wei, actual: BigInt(record.gasUsedWei), open: false });
         break;
       }
       case "aborted_before_send": {
@@ -1098,7 +2071,7 @@ export function checkMainnetGasJournal(records: readonly JournalRecord[], networ
         if (t === undefined || t.aborted || t.submitted !== undefined || t.terminal !== undefined || t.operator) return invalid();
         t.aborted = true;
         const entry = ledger.get(record.key);
-        if (entry !== undefined) entry.open = false;
+        if (entry !== undefined) putLedger(record.key, { ...entry, open: false });
         break;
       }
       case "resolved_by_operator": {
@@ -1112,8 +2085,7 @@ export function checkMainnetGasJournal(records: readonly JournalRecord[], networ
         if (entry !== undefined) {
           // 運用者の解決は記録した実費を下げない（下げれば、確かめた支出が勘定から消える: Codex R5 should-fix (b)）。
           if (typeof used === "string" && entry.actual !== undefined && BigInt(used) < entry.actual) invalid();
-          entry.open = false;
-          if (typeof used === "string") entry.actual = BigInt(used);
+          putLedger(record.key, { ...entry, open: false, ...(typeof used === "string" ? { actual: BigInt(used) } : {}) });
         }
         break;
       }
@@ -1351,6 +2323,14 @@ export class SerialQueue {
 /* ──────────────────────────────────────────────────────────────────────────────
  * 補助
  * ────────────────────────────────────────────────────────────────────────────── */
+
+/** 控えが同期できなかった（P-T9c。送らない）。 */
+class CopyUnsynced extends Error {
+  constructor() {
+    super("copy unsynced");
+    this.name = "CopyUnsynced";
+  }
+}
 
 export class DeadlineExceeded extends Error {
   constructor() {
@@ -1730,6 +2710,12 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
   for (const network of enabled) {
     if (frame === undefined && !SELF_FACILITATOR_NETWORKS.has(network)) throw new Error(`network ${network} is not one of the EVM testnets`);
     if (!options.chains.has(network)) throw new Error(`no chain I/O for ${network}`);
+    // mainnet の形の核: log を引く幅は正の bigint（0 は見つける輪が進まない、負は最新の高さを越えて引く: P-T9c Codex 7）。
+    // testnet は今までどおり組み立てで読まない（Codex 17）。
+    if (frame !== undefined) {
+      const range: unknown = options.chains.get(network)!.maxLogRange;
+      if (typeof range !== "bigint" || range <= 0n) throw new Error(`malformed maxLogRange for ${network}`);
+    }
   }
   const maxAmount = frame?.maxAmount ?? MAX_AMOUNT;
   /** mainnet の形の gas の方針（核が承認した値から持つ。呼ぶ側の `ChainIo` の値段・gas・上限の欄は使わない）。 */
@@ -1760,6 +2746,8 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
   const lossOf = new Map<string, bigint>();
   /** mainnet の形だけ: network → 残高の保留があるか（journal の行。書けなかった時も、この process の中では保留にする）。 */
   const balanceHeld = new Map<string, boolean>();
+  /** 意図の行を書いたが、まだ送る口を呼んでいない鍵（P-T9c。送る口を呼ぶ直前・中止の時に外す）。 */
+  const unsentKeys = new Set<string>();
   /**
    * mainnet の形だけ: network → 渡された chain の writer そのもの（診断の包みの内側。Codex R6 C(i)）。署名者は起動でここから 1 度だけ読み、
    * 送る口の直前に、送るのに使う writer（包みと、その内側）の今の address と比べる。
@@ -1768,6 +2756,19 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
   for (const [network, io] of options.chains) innerWriters.set(network, io.writer);
   /** mainnet の形だけ: 読んだ journal と、この process が書いた行（書く前の検査 `checkMainnetAppend` が使う: Codex R7 #2 (b)）。 */
   const frameRecords: JournalRecord[] = [];
+  /** mainnet の形だけ（P-T9c）: 印と控え。ある時だけ送る口を開ける。 */
+  const marked = frame === undefined ? undefined : options.mainnetRecords;
+  if (options.mainnetRecords !== undefined && (frame === undefined || !MAINNET_DEPLOYMENT_ID_PATTERN.test(options.mainnetRecords.deploymentId) || typeof options.mainnetRecords.copy?.write !== "function")) {
+    throw new Error("mainnet records: only for a mainnet frame, with a deployment id and a copy");
+  }
+  /** 控えが覆う最後の行までの連鎖の digest（印のある journal だけ）。 */
+  let copyDigest: string | undefined;
+  /** 控えが書けなかった・期限の内に終わらなかった（以後この process は控えを書かず、送らない。閉じる）。 */
+  let copyBroken = false;
+  /** 控えの書き込みの列（前の書き込みの後にだけ次を書く: 古い控えで新しい控えを上書きしない）。 */
+  let copyWrites: Promise<void> = Promise.resolve();
+  /** 行の列（`append`）。全ての行は前の行を書いて状態に写した後に、中身を決め・確かめ・書く。 */
+  let appendQueue: Promise<void> = Promise.resolve();
   /** mainnet の形だけ: 起動の再生で範囲の端が負になっていた（保留の行が無い）。起動は残高によらず保留の行を書いて止まる。 */
   let replayNegative = false;
   /** 書き始めた保留の行。 */
@@ -1781,6 +2782,13 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
   /** mainnet の形だけ: network → `gas_cap_init` の署名者（小文字）。 */
   const fundedSigner = new Map<string, string>();
   const keys = new Map<string, KeyState>();
+  /**
+   * mainnet の形: この process が自分の receipt に結び付けた結果の鍵（送った process の結び付け・起動の復旧の結び直し: Codex 10 #1）。
+   * 確定の 200 はこの鍵だけ（印の無い journal・控えの無い核の結果の行は、勘定に入れても 200 の根拠にしない）。
+   */
+  const ownBound = new Set<string>();
+  /** mainnet の形: 結び付けた自分の取引の載り方（位置・log・nonce の順・値段）。起動の復旧と送った process の全ての結び付けで共有（Codex 10 #2）。 */
+  const ownPlacements = new OwnPlacements();
   /** network → 未解決の鍵（処理中のものは含めない）。1 つでもあれば保留。 */
   const held = new Map<string, Set<string>>();
   const inFlight = new Map<string, { readonly fingerprint: string; readonly response: Promise<FacilitatorResponse> }>();
@@ -1788,7 +2796,11 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
 
   /** 診断の sink があるときだけ、chain の I/O を `observeRpc` で包む（無ければ渡された I/O そのもの）。 */
   const chains = new Map<string, ChainIo>();
-  for (const [network, io] of options.chains) chains.set(network, observedChainIo(network, io, diagnostics));
+  for (const [network, io] of options.chains) {
+    const observed = observedChainIo(network, io, diagnostics);
+    // mainnet の形: 読み取りの答えは使う前に確かめる口を通す（Codex 5。testnet の核はこれまでどおり）。
+    chains.set(network, frame === undefined ? observed : { ...observed, reader: strictReaderOf(observed.reader) });
+  }
 
   function chainOf(network: string): ChainIo {
     const io = chains.get(network);
@@ -2014,10 +3026,12 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
   function balanceLedgerOf(network: string): { readonly exactSpentWei: bigint; readonly unresolvedReservedWei: bigint } {
     let exactSpentWei = lossOf.get(network) ?? 0n;
     let unresolvedReservedWei = 0n;
-    for (const state of keys.values()) {
+    for (const [key, state] of keys) {
       if (state.intent.network !== network) continue;
       if (state.actual !== undefined) exactSpentWei += state.actual;
-      else if (state.status === "unresolved") unresolvedReservedWei += state.counted;
+      // 送っていない意図（行は書いたが送る口を呼んでいない: P-T9c）の予約は、残高を減らし得ないので範囲を広げない。
+      // 観察の全ての点（読み終えた時の保留・判定・読み直し）がこの 1 つの規則を使う（Codex 1b #1）。
+      else if (state.status === "unresolved" && !unsentKeys.has(key)) unresolvedReservedWei += state.counted;
     }
     return { exactSpentWei, unresolvedReservedWei };
   }
@@ -2051,19 +3065,40 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
     const range = expectedRangeOf(network);
     if (range === undefined) return;
     if (!replayNegative && range.low >= 0n && balance >= range.low && balance <= range.high) return;
+    // 印（受け入れを断る）はここで同期に立てる。行の中身（範囲・送っていない鍵）は行の列の中で、前に並んだ全ての行を写した後の状態で
+    // 決める（Codex 3 #1: 列に並んだ行の前の状態で決めると、再生が受けない）。
     balanceHeld.set(network, true);
-    const write = append({
-      type: "gas_cap_raise",
-      network,
-      signer: fundedSigner.get(network) ?? "",
-      addWei: "0",
-      observedBalanceWei: balance.toString(),
-      expectedLowWei: range.low.toString(),
-      expectedHighWei: range.high.toString(),
-      reason: "balance_unexplained",
-      at: clock.now(),
+    let written: Extract<JournalRecord, { type: "gas_cap_raise" }> | undefined;
+    const write = append(() => {
+      const now = expectedRangeOf(network);
+      if (now === undefined) return undefined;
+      // 列の中の範囲では説明できた（範囲が負でもない）→ 行は書かない（印はこの process の間は残す: 閉じたまま。次の起動はもう一度比べる）。
+      if (!replayNegative && now.low >= 0n && balance >= now.low && balance <= now.high) {
+        log({ event: "balance_hold_explained", network });
+        return undefined;
+      }
+      // 範囲から外した送っていない鍵（あれば 1 つ: network の直列）を行に書き、再生が同じ規則で範囲を確かめられるようにする。
+      const unsent = [...unsentKeys].find((key) => {
+        const state = keys.get(key);
+        return state !== undefined && state.intent.network === network && state.status === "unresolved";
+      });
+      written = {
+        type: "gas_cap_raise",
+        network,
+        signer: fundedSigner.get(network) ?? "",
+        addWei: "0",
+        observedBalanceWei: balance.toString(),
+        expectedLowWei: now.low.toString(),
+        expectedHighWei: now.high.toString(),
+        ...(unsent === undefined ? {} : { unsentKey: unsent }),
+        reason: "balance_unexplained",
+        at: clock.now(),
+      };
+      return written;
     }).then(
-      () => log({ event: "balance_hold", network, observedBalanceWei: balance.toString(), expectedLowWei: range.low.toString(), expectedHighWei: range.high.toString() }),
+      () => {
+        if (written !== undefined) log({ event: "balance_hold", network, observedBalanceWei: balance.toString(), expectedLowWei: written.expectedLowWei, expectedHighWei: written.expectedHighWei });
+      },
       () => {
         log({ event: "balance_hold_unrecorded", network });
         closeForever();
@@ -2093,12 +3128,24 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
     return undefined;
   }
 
-  /** 書き始めた保留の行が終わる（書けた・書けずに閉じた）のを待つ。 */
-  async function holdWritesSettled(): Promise<void> {
-    await Promise.all([...holdWrites]);
+  /**
+   * 書き始めた保留の行が終わる（書けた・書けずに閉じた）のを待つ。`deadlineAt` があれば、その時までで待つのをやめる（Codex 2 #3:
+   * 止まった行で要求が期限を越えない）。やめても保留の印は書き始める前に立ててあるので、呼ぶ側の判定は保留として断る。止まった行は
+   * `append` の中で drain が数え続ける（lock は放さない）。行の失敗は `latchBalance` が受けて閉じるので、ここは失敗しない。
+   */
+  async function holdWritesSettled(deadlineAt?: number): Promise<void> {
+    const all = Promise.all([...holdWrites]);
+    if (deadlineAt === undefined) {
+      await all;
+      return;
+    }
+    await within(all, deadlineAt).catch(() => undefined);
   }
 
   function applyRecord(record: JournalRecord): void {
+    // `unsentKeys` は「送っていない、かつ未解決」の鍵だけ（Codex 2 #1）: 意図の後の行（中止・送った・結果・運用者）を状態に写したその時に
+    // （同期で、ほかの await の前に）外す。以後の保留の行はこの鍵を名指さず、範囲はこの行を写した状態で数える。
+    if (record.type !== "submit_intent" && "key" in record) unsentKeys.delete(record.key);
     switch (record.type) {
       case "gas_cap_init":
         capInit.set(record.network, BigInt(record.capWei));
@@ -2217,40 +3264,83 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
     });
   };
 
-  function append(record: JournalRecord): Promise<void> {
-    const work = track(
-      (async () => {
-        // mainnet の形: 書く前に、この行を足した journal を起動と同じ検査に掛ける（`checkMainnetAppend`）。鍵ごとの実費を下げる行
-        // （Codex R6 B）・範囲の端を負にする行（運用者の実費・receipt・意図: Codex R7 #2 (b)）は書かずに、この process を閉じる。
-        // この増分では送る口が閉じているので、核がこれらの行を書く道はまだ無い（P-T9c の送る口のための守り）。
-        if (frame !== undefined) {
-          try {
-            checkMainnetAppend(frameRecords, record, frame.network);
-          } catch (error) {
-            log({ event: "append_refused", network: frame.network });
-            closeForever();
-            throw error;
-          }
-        }
+  /**
+   * 1 行を書く（journal の行を同期 → 印のある journal は控えを同期。P-T9c: 設計 §5.2「送る前の順序」。全ての行がこの 1 つの順を通る）。
+   * `copyBy`: 控えの同期の期限（時計の ms。意図の行だけが渡す）。控えが書けない・期限の内に終わらない（不確か）なら `CopyUnsynced` で
+   * reject し、以後この process は控えを書かずに閉じる（送らない）。期限の後に終わる書き込みも drain が数える（lock は放さない）。
+   */
+  function append(entry: JournalRecord | (() => JournalRecord | undefined), copyBy?: number): Promise<void> {
+    // 全ての行は 1 つの列を通る（Codex 3 #1）: 行の中身（関数なら）・起動と同じ検査・journal への書き込み・状態への写しは、前に並んだ全ての行を
+    // 書いて写した後に、この順で行う。控えの同期はここで（行の順に）並べ、その完了は列の外で待つ（次の行の journal の書き込みは待たせない）。
+    const run = async (): Promise<{ readonly copying?: Promise<void> } | undefined> => {
+      const record = typeof entry === "function" ? entry() : entry;
+      if (record === undefined) return undefined;
+      // mainnet の形: 書く前に、この行を足した journal を起動と同じ検査に掛ける（`checkMainnetAppend`）。鍵ごとの実費を下げる行
+      // （Codex R6 B）・範囲の端を負にする行（運用者の実費・receipt・意図: Codex R7 #2 (b)）は書かずに、この process を閉じる。
+      if (frame !== undefined) {
         try {
-          await options.journal.append(record);
+          checkMainnetAppend(frameRecords, record, frame.network);
         } catch (error) {
-          // 途中の行が残り得る: 以後この process では復帰の追記をしない（再起動の照合に任せる）。
-          journalFailed = true;
+          log({ event: "append_refused", network: frame.network });
+          closeForever();
           throw error;
         }
-        if (frame !== undefined) frameRecords.push(record);
-        applyRecord(record);
-      })(),
+      }
+      try {
+        await options.journal.append(record);
+      } catch (error) {
+        // 途中の行が残り得る: 以後この process では復帰の追記をしない（再起動の照合に任せる）。
+        journalFailed = true;
+        throw error;
+      }
+      if (frame !== undefined) frameRecords.push(record);
+      applyRecord(record);
+      if (marked === undefined) return {};
+      const line = JSON.stringify(record);
+      copyDigest = frameRecords.length === 1 ? chainDigestOfHeader(line) : chainDigestNext(copyDigest!, line);
+      if (copyBroken) return {};
+      const copying = syncCopy({ v: 1, deploymentId: marked.deploymentId, seq: frameRecords.length - 1, digest: copyDigest }, copyBy);
+      copying.catch(() => undefined);
+      return { copying };
+    };
+    // 列は mainnet の形（1 つの network）の核だけ。testnet の核（frame 無し。network ごとに独立の追記）は、これまでどおりその場で始める
+    // （1 つの network の止まった追記で、ほかの network の追記を待たせない）。
+    const step = frame !== undefined ? appendQueue.then(run) : run();
+    appendQueue = step.then(
+      () => undefined,
+      () => undefined,
     );
-    if ("key" in record) trackWork(record.key, work);
+    const work = track(
+      step.then(async (done) => {
+        if (done?.copying !== undefined) await done.copying;
+      }),
+    );
+    if (typeof entry !== "function" && "key" in entry) trackWork(entry.key, work);
     return work;
+  }
+
+  /** 控えを 1 つ同期する（書き込みの列の後ろに並べる）。書けない・期限の内に終わらない → 以後閉じて `CopyUnsynced`。 */
+  async function syncCopy(checkpoint: JournalCheckpoint, copyBy: number | undefined): Promise<void> {
+    const copy = marked!.copy;
+    const writing = (copyWrites = copyWrites.catch(() => undefined).then(() => copy.write(checkpoint)));
+    void track(writing.catch(() => undefined));
+    try {
+      await (copyBy === undefined ? writing : within(writing, copyBy));
+    } catch {
+      copyBroken = true;
+      log({ event: "copy_unsynced", network: frame?.network, seq: checkpoint.seq });
+      closeForever();
+      throw new CopyUnsynced();
+    }
   }
 
   /**
    * 使用済みの authorization の照合（手順 4）。`AuthorizationUsed` を `validAfter`〜`validBefore` に当たる block の範囲だけで狭く引き、
    * その tx の receipt に `Transfer`(asset, from, to, value) が 1 つ一致し成功していれば、その tx。
    */
+  // P-T9c の前（143bcfe）と同じ形に戻した（Codex 14・15・16）: 答えを for…of で順に反復し、1 件ずつ receipt を読んで最初の一致で返す
+  // （全体を先に読み切らない。反復できない答えは投げて読み取りの失敗）。mainnet の形の答えは厳しい読み口（`strictReaderOf`）が配列に
+  // 確かめ済みで、配列ではこの形も前の形も同じ結果。
   async function reconcile(id: Pick<Identified, "network" | "asset" | "authorization">, deadlineAt: number): Promise<{ hash: Hex; blockNumber: bigint } | undefined> {
     const io = chainOf(id.network);
     const r = io.reader;
@@ -2339,13 +3429,25 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
       used = await within(io.reader.authorizationState(id.asset, id.authorization.from, id.authorization.nonce), deadlineAt);
     } catch (error) {
       noteRpcFailure(diagnostics, id.network, "authorization_state", error);
+      // mainnet の形: 形の違う答え（食い違い）→ 500（Codex 5）。無い答え・読み取りの失敗 → 502。testnet はどの拒みも 502（P-T9c の前のまま: Codex 13）。
+      if (frame !== undefined && isInconsistentAnswer(error)) return usedUnmatched(id);
       return failure(502, "rpc_unavailable", id.network);
     }
     if (!used) return undefined;
     return await reconcileAnswer(id, deadlineAt);
   }
 
+  /** 使用済みの authorization を、成功と証明できない（未決・食い違い）時の答え（500 `authorization_used_unmatched`）。 */
+  function usedUnmatched(id: Identified): FacilitatorResponse {
+    log({ event: "used_authorization_unmatched", network: id.network, key: id.key });
+    return failure(500, "authorization_used_unmatched", id.network);
+  }
+
   async function reconcileAnswer(id: Identified, deadlineAt: number): Promise<FacilitatorResponse> {
+    // mainnet の形: 自分の取引でない実行は決して成功にしない（P-T9c Codex 9 の後の決定: 別の取引の実行を final と読まない）。
+    // 使用済みの authorization の settle は常に 500 `authorization_used_unmatched`（chain を読み直さない。解くのは運用者）。
+    // testnet の核はこれまでどおり（下）。
+    if (frame !== undefined) return usedUnmatched(id);
     try {
       const found = await reconcile(id, deadlineAt);
       if (found !== undefined) {
@@ -2417,6 +3519,8 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
       } catch (error) {
         noteRpcFailure(diagnostics, network, "authorization_state", error);
         if (holdOnReadFailure) hold(network, id.key, "state_unreadable_after_intent");
+        // mainnet の形: 形の違う答え（食い違い）→ 500（Codex 5）。無い答え・読み取りの失敗 → 502。testnet はどの拒みも 502（P-T9c の前のまま: Codex 13）。
+        if (frame !== undefined && isInconsistentAnswer(error)) return usedUnmatched(id);
         return failure(502, "rpc_unavailable", network);
       }
       if (usedNow) return await reconcileAnswer(id, deadlineAt);
@@ -2426,7 +3530,14 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
     // 手順 7: SDK の verify（simulate あり）。失敗したら state を読み直す。
     let verified: VerifyResult | undefined;
     try {
-      verified = await within(io.verify(id.paymentPayload, id.requirements), deadlineAt);
+      if (frame === undefined) {
+        // testnet は P-T9c の前のまま（答えを確かめずに使う: Codex 10 should-fix 2）。
+        verified = await within(io.verify(id.paymentPayload, id.requirements), deadlineAt);
+      } else {
+        // mainnet の形: 答えは欄を読む前に確かめる（Codex 6）: 無い・形が違う → 読めない時と同じ（`verify_unavailable` の断り）。
+        const answer = verifyResultAnswerOf(await within(io.verify(id.paymentPayload, id.requirements), deadlineAt), auth.from);
+        verified = answer.kind === "ok" ? answer.value : undefined;
+      }
     } catch (error) {
       noteRpcFailure(diagnostics, network, "sdk_verify", error);
       verified = undefined;
@@ -2679,28 +3790,22 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
     // 読み取りの間に閉じた（署名者が替わった・並んだ要求が閉じた）なら 503（費用の読み取りの失敗の 400 にしない: Codex R6 should-fix (b)）。
     if (draining || boundSignerOf(io, network) === undefined) return failure(503, "facilitator_not_ready", network);
     if (facts === undefined) return await refuse("l1_oracle_missing");
-    // 勘定の範囲は残高を読み終えた時に確かめ済み（外なら保留の印と行: Codex R3 #1・R4 #2）。書き始めた行を待ち、判定は今の印で。
-    await holdWritesSettled();
+    // 勘定の範囲は残高を読み終えた時に確かめ済み（外なら保留の印と行: Codex R3 #1・R4 #2）。書き始めた行を期限まで待ち、判定は今の印で。
+    await holdWritesSettled(deadlineAt);
     const decision = mainnetGasDecisionOf({ ...facts, balanceHold: balanceHeld.get(network) === true }, gasPolicy, { kind: "settle", gasEstimate });
     if (!decision.ok) return await refuse(decision.cause);
     // 準備の口（呼ぶ側の callback。時計を進め得る）は最後の検査の前に呼ぶ（準備が false なら settle も送らない: Codex R5 should-fix (c)・R6 D）。
     if (frame === undefined || frame.ready() !== true) return failure(503, "facilitator_not_ready", network);
+    // 送る口（P-T9c）: 印と控えと送る I/O がある時だけ。無ければ下の閉じた口（送らない）。
+    if (marked !== undefined && io.mainnetSend !== undefined && !copyBroken) return await sendOnce(id, io, deadlines, deadlineAt, signal, readAt, gasEstimate, decision.reservation, call);
     // ── 最後の検査（同期。ここから送る口まで await も外の callback も無い: Codex R6 C(ii)・D）──
-    const now = clock.now();
-    // 1. 閉じた状態（閉じた・残高の保留。並んだ要求が立てた印も見る）。
-    if (draining) return failure(503, "facilitator_not_ready", network);
-    if (balanceHeld.get(network) === true) return await refuse("balance_unexplained");
-    // 2. 送るのに使う writer（包みとその内側）が起動で確かめた署名者のまま（替えたら以後閉じる: Codex R5 #4・R6 C(i)）。
-    if (boundSignerOf(io, network) === undefined) return failure(503, "facilitator_not_ready", network);
-    // 残り時間・validBefore・取り消し（testnet の手順 9 と同じ決まり）。
-    if (signal?.aborted === true) return await refuseIfStillUnused("request_cancelled");
-    if (deadlineAt - now < deadlines.preBroadcastMs) return await refuseIfStillUnused("insufficient_time_before_broadcast");
-    if (auth.validBefore * 1000n < BigInt(now + deadlines.validBeforeMarginMs)) return await refuseIfStillUnused("valid_before_too_soon");
-    // 3. 古い見積もりでは送らない（読み始めから送る口まで 3 秒以内）。
-    if (now - readAt > MAINNET_ESTIMATE_MAX_AGE_MS || now < readAt) return await refuse("estimate_stale");
-    // 4-5. 固定した頭が新しい（60 秒以内: Codex R5 should-fix (a)）、先の時刻へのずれも 60 秒以内（P-T9a と同じ ±60 秒: Codex R6 D）。
-    if (!headTimeAcceptable(facts.headTimestampSeconds, now)) return await refuse("head_unverified");
-    // 閉じた送る口（P-T9c が開ける）。spy に予約を渡すだけで、送らない・意図の行を書かない。
+    const last = finalCheckOf(io, id, deadlines, deadlineAt, signal, readAt, facts.headTimestampSeconds);
+    // 最後の検査の断り: gas → 原因、まだ使われていない authorization → その理由、閉じた状態 → 準備なし。
+    const unusedReason = last?.kind === "unused" ? last.reason : undefined;
+    if (last?.kind === "gas") return await refuse(last.cause);
+    if (unusedReason !== undefined) return await refuseIfStillUnused(unusedReason);
+    if (last !== undefined) return failure(503, "facilitator_not_ready", network);
+    // 閉じた送る口（印と控えの無い核。送る口のある核は上の `sendOnce`）。spy に予約を渡すだけで、送らない・意図の行を書かない。
     try {
       io.mainnetSeamObserver?.({ network, reservation: decision.reservation });
     } catch {
@@ -2710,10 +3815,436 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
     return failure(503, "network_unavailable", network);
   }
 
+  /**
+   * 送る口の直前の最後の検査（1 つの関数。同期で、呼ぶ側はこの後 await も外の callback も挟まずに送る: Codex R6 C(ii)・D）。順:
+   * 1. 閉じた状態（閉じた・控えの失敗・残高の保留）→ 2. 署名者（包みとその内側が起動で確かめた署名者のまま）→ 3. 取り消し・残り時間・validBefore
+   * → 4. 見積もりの寿命（読み始めから 3 秒以内）→ 5. 頭の時刻（±60 秒）。通れば `undefined`。
+   */
+  function finalCheckOf(
+    io: ChainIo,
+    id: Identified,
+    deadlines: NetworkDeadlines,
+    deadlineAt: number,
+    signal: AbortSignal | undefined,
+    readAt: number,
+    headTimestampSeconds: unknown,
+  ): { readonly kind: "not_ready" } | { readonly kind: "gas"; readonly cause: MainnetGasCause } | { readonly kind: "unused"; readonly reason: string } | undefined {
+    // 準備の口（外の callback）を最初に呼ぶ（読み直しの await の間に替わり得る: Codex 1b (a)）。callback は時計を進め・閉じ得るので、
+    // 時計・閉じた状態・署名者・期限・寿命はその後に読む（Codex 2 #2）。`true` 以外（約束を返す非同期の callback を含む）は準備なし:
+    // 終わっていない callback の後に送らない。
+    if (frame !== undefined && frame.ready() !== true) return { kind: "not_ready" };
+    const now = clock.now();
+    if (draining || copyBroken) return { kind: "not_ready" };
+    if (balanceHeld.get(id.network) === true) return { kind: "gas", cause: "balance_unexplained" };
+    if (boundSignerOf(io, id.network) === undefined) return { kind: "not_ready" };
+    if (signal?.aborted === true) return { kind: "unused", reason: "request_cancelled" };
+    if (deadlineAt - now < deadlines.preBroadcastMs) return { kind: "unused", reason: "insufficient_time_before_broadcast" };
+    if (id.authorization.validBefore * 1000n < BigInt(now + deadlines.validBeforeMarginMs)) return { kind: "unused", reason: "valid_before_too_soon" };
+    if (now - readAt > MAINNET_ESTIMATE_MAX_AGE_MS || now < readAt) return { kind: "gas", cause: "estimate_stale" };
+    if (!headTimeAcceptable(headTimestampSeconds, now)) return { kind: "gas", cause: "head_unverified" };
+    return undefined;
+  }
+
+  /**
+   * 送る口（タスク P-T9c。設計 §5.2「送信」「送る前の順序」）。network の直列の内側、送る前の gas の検査を全て通った後。順:
+   * 1. 署名者の nonce: journal から決めた次の nonce = chain の `latest` = `pending`（違えば以後閉じる: 自分の receipt の無い取引がある）
+   * 2. 手元で署名し、大きさ（400〜460）・中身・署名者を確かめ、hash を手元で求める（ここまでの断りは意図の行の前。送信 0）
+   * 3. 意図の行（nonce と hash と予約）を同期 → 控えを同期（期限つき。書けない・遅い・不確かなら送らない）
+   * 4. その場で準備を読み直す（準備の口・手数料・形・L1 の上限・残高。署名した値段と L1 の予約を超えれば送らない）
+   * 5. 最後の検査（同期）→ 1 回だけ送る（再送・置き換えをしない）。3〜5 の断りは `aborted_before_send` を書く（送っていない）
+   * 6. 答えの hash を `submitted` に記録し（期限の後の答えも: drain が数える）、期限まで receipt を待ち、結び付けて結果を記録する
+   */
+  async function sendOnce(
+    id: Identified,
+    io: ChainIo,
+    deadlines: NetworkDeadlines,
+    deadlineAt: number,
+    signal: AbortSignal | undefined,
+    readAt: number,
+    gasEstimate: bigint | undefined,
+    reservation: MainnetReservation,
+    call: TransferAuthorizationCall,
+  ): Promise<FacilitatorResponse> {
+    const network = id.network;
+    const auth = id.authorization;
+    const send = io.mainnetSend!;
+    const refused = (cause: string, response: FacilitatorResponse = failure(503, "network_unavailable", network)): FacilitatorResponse => {
+      log({ event: "send_refused", network, key: id.key, cause, sent: false });
+      return response;
+    };
+    // 1. nonce。
+    const next = mainnetNextTxNonceOf(frameRecords);
+    let nonces: unknown;
+    try {
+      nonces = await within(send.signerNonce(), deadlineAt);
+    } catch {
+      nonces = undefined;
+    }
+    // 答えは 1 つの読み方で確かめる（Codex 5。無い・形が違う、のどちらも送らない）。
+    const nonceAnswer = signerNonceAnswerOf(nonces);
+    if (nonceAnswer.kind !== "ok") return refused("signer_nonce_unreadable");
+    const { latest, pending } = nonceAnswer.value;
+    if (latest !== next || pending !== next) {
+      closeForever();
+      const held = failure(503, "network_held", network);
+      return refused("signer_nonce_unexplained", held);
+    }
+    // 2. 署名と確かめ（鍵は入口の閉包の中。核は署名を頼むだけ）。
+    const data = transferCalldataOf(call);
+    if (data === undefined) return refused("tx_unverified");
+    const tx: MainnetUnsignedTx = { chainId: Number(network.slice("eip155:".length)), nonce: next, to: id.asset, data, gas: reservation.gasLimit, maxFeePerGas: reservation.maxFeePerGas, maxPriorityFeePerGas: reservation.maxPriorityFeePerGas };
+    let raw: unknown;
+    try {
+      raw = await within(send.sign(tx), deadlineAt);
+    } catch {
+      return refused("tx_unsigned");
+    }
+    const signed = await signedTxCheckOf(raw, tx, mainnetSigner!);
+    if (!signed.ok) return refused(signed.cause);
+    // 3. 意図の行 → 控え（控えは送る直前の時間の手前までに終える）。
+    const intent: JournalRecord = {
+      type: "submit_intent",
+      key: id.key,
+      fingerprint: id.fingerprint,
+      network,
+      asset: id.asset,
+      from: auth.from,
+      to: auth.to,
+      value: auth.value.toString(),
+      nonce: auth.nonce,
+      validAfter: auth.validAfter.toString(),
+      validBefore: auth.validBefore.toString(),
+      gasReservedWei: reservation.totalWei.toString(),
+      executionReservedWei: reservation.executionWei.toString(),
+      l1ReservedWei: reservation.l1Wei.toString(),
+      txNonce: next.toString(),
+      txHash: signed.hash,
+      gasLimit: reservation.gasLimit.toString(),
+      maxFeePerGas: reservation.maxFeePerGas.toString(),
+      maxPriorityFeePerGas: reservation.maxPriorityFeePerGas.toString(),
+      // 署名した取引の calldata（`signedTxCheckOf` が頼んだ取引の data と同じと確かめ済み）の intrinsic gas（Codex 11）。
+      intrinsicGas: intrinsicGasOf(data).toString(),
+      at: clock.now(),
+    };
+    // 送っていない鍵の印は行を書く前に立てる（行が状態に入った時から、範囲は 1 つの規則で見る）。送る口を呼ぶ直前まで外さない。
+    unsentKeys.add(id.key);
+    const intentBy = deadlineAt - deadlines.preBroadcastMs;
+    try {
+      // 控えは送る直前の時間の手前まで（`intentBy`）、行と控えの全体は facilitator の期限まで（止まった書き込みは drain が数え、
+      // 後で終わっても送らない: Codex 1b #4。期限の手前でも送る直前の時間が足りなければ、最後の検査が断る）。
+      await within(append(intent, intentBy), deadlineAt);
+    } catch (error) {
+      if (error instanceof CopyUnsynced) return await abortBeforeSend(id, "copy_unsynced", deadlineAt);
+      // 行が途中まで残り得る・後で終わり得る: 鍵を保留にして以後閉じる（送らない）。
+      hold(network, id.key, "journal_write_failed");
+      closeForever();
+      const unwritten = failure(500, error instanceof DeadlineExceeded ? "journal_timeout" : "journal_unavailable", network);
+      return refused("intent_unwritten", unwritten);
+    }
+    // 4. その場の読み直し。
+    const changed = await readinessChangeOf(io, gasEstimate, reservation, deadlineAt);
+    if (changed.cause !== undefined) return await abortBeforeSend(id, changed.cause, deadlineAt);
+    // 5. 最後の検査（同期）→ 送る。ここから送る口まで await も外の callback も無い。
+    const last = finalCheckOf(io, id, deadlines, deadlineAt, signal, readAt, changed.headTimestampSeconds);
+    if (last !== undefined) return await abortBeforeSend(id, last.kind === "gas" ? last.cause : last.kind === "unused" ? last.reason : "not_ready", deadlineAt);
+    let sending: Promise<unknown>;
+    unsentKeys.delete(id.key);
+    try {
+      sending = send.broadcast(raw as Hex);
+    } catch (error) {
+      sending = Promise.reject(error);
+    }
+    return await afterBroadcast(id, io, deadlineAt, signed.hash, sending);
+  }
+
+  /** 意図の行の後、送る前に断った: `aborted_before_send` を書く（送っていない。nonce は使い直せる）。書けなければ鍵を保留にして閉じる。 */
+  async function abortBeforeSend(id: Identified, cause: string, deadlineAt: number): Promise<FacilitatorResponse> {
+    log({ event: "send_refused", network: id.network, key: id.key, cause, sent: false });
+    try {
+      // 中止の行も期限の内（止まった書き込みは drain が数える。この鍵は以後送らない: Codex 1b #4）。
+      await within(append({ type: "aborted_before_send", key: id.key, reason: cause, at: clock.now() }), deadlineAt);
+    } catch (error) {
+      hold(id.network, id.key, "journal_write_failed");
+      closeForever();
+      // 送っていないまま（`unsentKeys` に残す: この process は送らずに閉じる）。
+      return failure(500, error instanceof DeadlineExceeded ? "journal_timeout" : "journal_unavailable", id.network);
+    }
+    unsentKeys.delete(id.key);
+    return failure(503, "network_unavailable", id.network);
+  }
+
+  /**
+   * 意図の行と控えの後の、その場の読み直し（設計 §5.2「送る前の順序」の 3 つ目）: 準備の口、手数料・形・L1 の上限・残高を新しく読み、送る前と
+   * 同じ判定（この鍵の予約を除いた累計と勘定で）を通り、署名した値段と L1 の予約の内であること。変わっていれば原因。
+   */
+  async function readinessChangeOf(io: ChainIo, gasEstimate: bigint | undefined, reservation: MainnetReservation, deadlineAt: number): Promise<{ readonly cause?: string; readonly headTimestampSeconds?: unknown }> {
+    if (frame === undefined || frame.ready() !== true) return { cause: "readiness_changed" };
+    const facts = await mainnetGasFactsOf(frame.network, io, deadlineAt);
+    if (facts === undefined) return { cause: "readiness_changed" };
+    await holdWritesSettled(deadlineAt);
+    // 上限の累計からだけ、この鍵の予約を除く（判定が足し直す）。残高の範囲は `balanceLedgerOf` の 1 つの規則のまま（送っていない鍵は既に除いてある）。
+    const own = reservation.totalWei;
+    const spentWei = isUint(facts.spentWei) ? facts.spentWei - own : facts.spentWei;
+    const again = mainnetGasDecisionOf({ ...facts, spentWei, balanceHold: balanceHeld.get(frame.network) === true }, gasPolicy!, { kind: "settle", gasEstimate });
+    if (!again.ok) return { cause: again.cause };
+    if (again.reservation.maxFeePerGas > reservation.maxFeePerGas || again.reservation.l1Wei > reservation.l1Wei || again.reservation.gasLimit > reservation.gasLimit) return { cause: "readiness_changed" };
+    return { headTimestampSeconds: facts.headTimestampSeconds };
+  }
+
+  /**
+   * 送った後（1 回だけ）。答え（期限の後に返る答えも）は latch して、手元の hash と同じなら `submitted` に記録する（drain が数える。
+   * lock はこれが終わるまで放さない）。期限の内に答えが無い・失敗・別の hash → 鍵を保留にして 500（再送しない）。
+   * 記録の後、期限まで receipt を待つ。来なければ鍵を保留にして 500 `receipt_timeout`。
+   */
+  async function afterBroadcast(id: Identified, io: ChainIo, deadlineAt: number, hash: Hex, sending: Promise<unknown>): Promise<FacilitatorResponse> {
+    const network = id.network;
+    const sentAt = clock.now();
+    const answered = sending.then(
+      (result) => ({ ok: true as const, result }),
+      () => ({ ok: false as const }),
+    );
+    const recording = track(
+      answered.then(async (answer) => {
+        if (!answer.ok || typeof answer.result !== "string" || answer.result.toLowerCase() !== hash) return false;
+        try {
+          await append({ type: "submitted", key: id.key, hash, at: clock.now() });
+          return true;
+        } catch {
+          closeForever();
+          return false;
+        }
+      }),
+    );
+    let first: { readonly ok: true; readonly result: unknown } | { readonly ok: false } | undefined;
+    try {
+      first = await within(answered, deadlineAt);
+    } catch {
+      first = undefined;
+    }
+    if (first === undefined || !first.ok) {
+      hold(network, id.key, "send_outcome_unknown");
+      return failure(500, "send_outcome_unknown", network);
+    }
+    if (typeof first.result !== "string" || first.result.toLowerCase() !== hash) {
+      log({ event: "send_hash_mismatch", network, key: id.key });
+      hold(network, id.key, "send_hash_mismatch");
+      return failure(500, "send_outcome_unknown", network);
+    }
+    let recorded = false;
+    try {
+      recorded = await within(recording, deadlineAt);
+    } catch {
+      recorded = false;
+    }
+    if (!recorded) {
+      hold(network, id.key, "journal_write_failed");
+      return failure(500, "journal_timeout", network);
+    }
+    const polls = Math.max(1, Math.ceil((deadlineAt - clock.now()) / MAINNET_RECEIPT_POLL_MS));
+    for (let i = 0; i < polls && clock.now() < deadlineAt; i += 1) {
+      let receipt: unknown;
+      try {
+        receipt = await within(io.mainnetSend!.receipt(hash), deadlineAt);
+      } catch {
+        receipt = undefined;
+      }
+      if (receipt !== null && receipt !== undefined) return await liveOutcome(id, io, receipt, deadlineAt, clock.now() - sentAt);
+      // 待ちも期限を越えない（残りの時間と間隔の短い方）。
+      const wait = Math.min(MAINNET_RECEIPT_POLL_MS, deadlineAt - clock.now());
+      if (i + 1 < polls && wait > 0) await new Promise<void>((resolve) => timer(resolve, wait));
+    }
+    hold(network, id.key, "receipt_timeout");
+    return failure(500, "receipt_timeout", network);
+  }
+
+  /** 送った取引の receipt を結び付けて結果を記録する（送った process の中。finalized は待たない: 後の起動が読み直して比べる）。 */
+  async function liveOutcome(id: Identified, io: ChainIo, receipt: unknown, deadlineAt: number, latencyMs: number): Promise<FacilitatorResponse> {
+    const network = id.network;
+    const state = keys.get(id.key);
+    // 帳簿は、前の結び付け（起動の復旧と、この process の前の要求）の自分の取引の載り方から始める（Codex 10 #2）。
+    const ledger = new ObservationLedger(ownPlacements);
+    let bound: Awaited<ReturnType<typeof bindReceipt>>;
+    try {
+      bound = state === undefined ? { ok: false, kind: "unbound", cause: "intent_missing" } : await bindReceipt(state.intent, receipt, io, (work) => within(work(), deadlineAt), false, latencyMs, ledger, id.signature);
+    } catch {
+      bound = { ok: false, kind: "unavailable", cause: "receipt_unreadable" };
+    }
+    // 通った載り方を共有へ戻す（同期。写しの後に別の要求が戻した載り方と合わなければ食い違い）。
+    if (bound.ok && !ledger.commitTo(ownPlacements)) bound = { ok: false, kind: "inconsistent", cause: "observation_conflict" };
+    // 結び付かない・食い違い・答えが無い、のどれも結果の行を書かずに保留して 500（自分の取引は送った後: 推測で解かない）。
+    if (!bound.ok) {
+      log({ event: "receipt_unbound", network, key: id.key, cause: bound.cause });
+      hold(network, id.key, bound.cause);
+      return failure(500, "submission_unresolved", network);
+    }
+    try {
+      // 結果の行と控えも期限の内（止まった書き込みは drain が数える。予約は行が入るまで数えたまま: Codex 1b #4）。
+      await within(recordOutcome(id.key, bound.record, "receipt"), deadlineAt);
+    } catch (error) {
+      hold(network, id.key, "journal_write_failed");
+      return failure(500, error instanceof DeadlineExceeded ? "journal_timeout" : "journal_unavailable", network);
+    }
+    ownBound.add(id.key);
+    const settled = bound.record.outcome === "settled";
+    if (settled) return successReply(bound.record.transaction, network, id.authorization.from);
+    return failure(500, "submission_reverted", network);
+  }
+
+  /**
+   * 自分の取引の receipt の結び付け（1 つの関数。送った process・起動の復旧・記録した結果の読み直しの 3 つが使う: Codex 3 #3）:
+   * 同じ 1 つの receipt で、記録した hash（署名した生の取引の hash: nonce を含む）・起動で確かめた署名者・予約の内の費用
+   * （`mainnetCostRecordOf`）、block が正規（番号の block の hash が receipt と同じ）、復旧は finalized まで、そして log:
+   * 成功なら asset の `AuthorizationUsed` がちょうど 1 つで、期待の authorizer と authorization の nonce、かつ期待の from・to・値の支払いの
+   * log がちょうど 1 つ。失敗なら token の出来事が 1 つも無い。
+   * 証拠の読み方は `evidenceOf` だけ（Codex 4）。正規の block と finalized の答えは `blockHashAnswerOf`・`quantityAnswerOf` で確かめる
+   * （Codex 5）。結び付かない（`unbound`。署名者・hash・費用・まだ finalized でない・読み取りの間に列が替わった）は保留。
+   * 食い違い（`inconsistent`。証拠の形・log の取引と block・出来事の数と中身・答えの形・finalized の高さで正規でない block）は、
+   * 起動では起動しない（`recovery_inconsistent`）・記録した結果の読み直しでは `receipt_changed`・送った process では保留（結果の行を
+   * 書かない）。答えが無い（`unavailable`）は、起動では起動しない（`recovery_unavailable`）・送った process では保留。
+   */
+  async function bindReceipt(
+    intent: Extract<JournalRecord, { type: "submit_intent" }>,
+    receipt: unknown,
+    io: ChainIo,
+    read: <T>(work: () => Promise<T>) => Promise<T>,
+    requireFinalized: boolean,
+    latencyMs: number,
+    ledger: ObservationLedger,
+    signature?: Hex,
+  ): Promise<{ readonly ok: true; readonly record: MainnetCostRecord } | { readonly ok: false; readonly kind: "unbound" | "inconsistent" | "unavailable"; readonly cause: string }> {
+    const failed = (kind: "unbound" | "inconsistent" | "unavailable", cause: string) => ({ ok: false as const, kind, cause });
+    const reservation = intentReservationOf(intent);
+    if (reservation === undefined || intent.txHash === undefined || mainnetSigner === undefined) return failed("unbound", "reservation_unverifiable");
+    const evidence = evidenceOf(receipt, { asset: intent.asset });
+    if (evidence.kind === "unavailable") return failed("unavailable", "receipt_unavailable");
+    if (evidence.kind === "inconsistent") return failed("inconsistent", `evidence_${evidence.why}`);
+    // この判断のほかの観測（block・取引の位置・同じ取引の receipt）と合うこと（Codex 8）。
+    if (!ledger.receipt(evidence.tx)) return failed("inconsistent", "observation_conflict");
+    // 実行の量と値段は費用の記録の前に確かめる（Codex 8・9）。欄が無い → 読めない、欄があって形が違う（先頭の 0 など）→ 食い違い。
+    const raw = receipt as Record<string, unknown>;
+    for (const field of ["gasUsed", "effectiveGasPrice", "cumulativeGasUsed", "type"] as const) {
+      if (absentField(raw, field)) return failed("unavailable", `${field}_missing`);
+      if (rpcQuantityOf(raw[field]) === undefined) return failed("inconsistent", `${field}_shape`);
+    }
+    const gasUsed = rpcQuantityOf(raw["gasUsed"])!;
+    const effectiveGasPrice = rpcQuantityOf(raw["effectiveGasPrice"])!;
+    // 取引の型は署名した型（EIP-1559 = 2）、block の中のこの取引までの累計はこの取引の gas の量以上（Codex 12）。
+    if (rpcQuantityOf(raw["type"]) !== EIP1559_TX_TYPE) return failed("inconsistent", "tx_type");
+    const cumulativeGasUsed = rpcQuantityOf(raw["cumulativeGasUsed"])!;
+    if (cumulativeGasUsed < gasUsed) return failed("inconsistent", "cumulative_gas_below_gas_used");
+    // block の最初の取引（位置 0）は前に取引が無いので、累計 = この取引の gas の量（Codex 13）。
+    if (evidence.tx.transactionIndex === 0n && cumulativeGasUsed !== gasUsed) return failed("inconsistent", "cumulative_gas_at_first_tx");
+    // あり得ない量: 署名した calldata の intrinsic gas（`intrinsicGasFloorOf`。送った process は署名からちょうど、起動の復旧は下限）未満・
+    // 署名した gas の上限を超える（Codex 9・10 #5）。
+    // 意図の行に記録した値（送る前に署名した calldata から: Codex 11）があればそれがちょうどの下限（起動の復旧も）。
+    const floor = intent.intrinsicGas !== undefined ? BigInt(intent.intrinsicGas) : intrinsicGasFloorOf(intent, signature);
+    if (floor === undefined || gasUsed < floor || gasUsed > reservation.gasLimit) return failed("inconsistent", "execution_quantity");
+    // あり得ない値段: 署名した優先分未満・署名した上限を超える（EIP-1559: 実効の値段 = min(上限, base fee + 優先分)。Codex 9）。
+    // ここでは範囲だけ。実効の値段 = min(上限, base fee + 優先分) の等しさは、同じ block の自分の取引の base fee の区間（`ownFee`）と、
+    // 正規の block の答えに base fee があればその値（`blockAgreementOf` の `ownBaseFee`: Codex 12）で確かめる。答えに無ければ区間だけ（限界）。
+    if (effectiveGasPrice < reservation.maxPriorityFeePerGas || effectiveGasPrice > reservation.maxFeePerGas) return failed("inconsistent", "execution_price");
+    const cost = mainnetCostRecordOf({ receipt, expected: { network: intent.network, hash: intent.txHash, signer: mainnetSigner, reservation }, latencyMs });
+    if (!cost.ok) return failed("unbound", cost.cause);
+    // 自分の取引は署名者の nonce の順に載る（Codex 9）。記録した hash（nonce を含む）と署名者を費用の記録が確かめた後に帳簿へ。
+    if (intent.txNonce !== undefined && !ledger.ownTx(BigInt(intent.txNonce), evidence.tx)) return failed("inconsistent", "own_nonce_order");
+    // 同じ block の自分の取引の実効の値段は、1 つの base fee で説明できること（Codex 10 #5。署名した値段の欄の取引どうし）。
+    if (!ledger.ownFee(evidence.tx.blockHash, reservation, effectiveGasPrice)) return failed("inconsistent", "execution_price_block");
+    // 出来事の数と中身: 成功 = この authorization の実行ちょうど 1 つ（ほかの token の log なし）、失敗 = token の log 0。ほかは食い違い。
+    const events = executionEventsOf(evidence.events, intent);
+    if (evidence.tx.status === "success" ? events !== "exact" : events !== "none") return failed("inconsistent", "execution_events");
+    // 取引の宛先は token の contract（Codex 7。送った取引の宛先。署名者・hash・費用は `mainnetCostRecordOf` が比べ済み。取引の nonce は
+    // receipt に無く、記録した hash（nonce を含む署名した取引の hash）が結ぶ）。
+    if (evidence.tx.to !== intent.asset.toLowerCase()) return failed("inconsistent", "tx_to");
+    const blocks = await blockAgreementOf(io.mainnetSend!, read, evidence.tx, intent, requireFinalized ? "finalized" : "canonical", ledger, cumulativeGasUsed);
+    if (blocks.kind !== "ok") return failed(blocks.kind, blocks.cause);
+    if (!blocks.final) return { ok: true, record: cost.record };
+    // finalized を確かめた後にもう一度、その高さの正規の block が receipt の block であること（2 つの読み取りが同じ列を見たこと: Codex 1b #3）。
+    // 同じ番号の 2 つ目の観測なので帳簿が全ての欄を比べる（違えば食い違い: Codex 8。以前は hash の違いを「結び付かない」としていた）。
+    const after = blockAnswerOf(await read(() => io.mainnetSend!.blockAt(evidence.tx.blockNumber)));
+    if (after.kind !== "ok") return failed(after.kind, "canonical_block_answer");
+    if (!ledger.block(after.value)) return failed("inconsistent", "observation_conflict");
+    if (after.value.hash !== evidence.tx.blockHash) return failed("unbound", "block_not_canonical");
+    return { ok: true, record: cost.record };
+  }
+
+  /**
+   * 自分の取引の receipt の block と、正規の block・finalized の block の一致（Codex 7。別の取引の実行は確かめない: Codex 9 の後の決定）。
+   * - 番号の正規の block（`blockAnswerOf`）: 番号が receipt の高さと違う → 食い違い。hash が receipt と同じで取引が成功なら、その時刻が
+   *   authorization の範囲の内（`validAfter < 時刻 < validBefore`。外 → 食い違い）。
+   * - `"canonical"`（送った process）: 正規の block が receipt の block → `ok`（final でない）、違う → 結び付かない。
+   * - `"finalized"`（起動の復旧・記録の読み直し）: finalized の block（`blockAnswerOf`）が receipt より低い → 結び付かない。finalized の後は:
+   *   正規の block が receipt と違う、finalized が同じ高さで hash が違う、finalized がその次の高さで親の hash が receipt の block と違う →
+   *   食い違い（Codex 4・6・7）。それより高ければ、番号の正規の block（上で比べた）が受ける。
+   * 答えが無い → 読めない、形が違う → 食い違い。
+   */
+  async function blockAgreementOf(
+    send: MainnetEvidenceIo,
+    read: <T>(work: () => Promise<T>) => Promise<T>,
+    tx: EvidenceTx,
+    window: { readonly validAfter: string | bigint; readonly validBefore: string | bigint },
+    mode: "canonical" | "finalized",
+    ledger: ObservationLedger,
+    cumulativeGasUsed: bigint,
+  ): Promise<{ readonly kind: "ok"; readonly final: boolean } | { readonly kind: "unbound" | "inconsistent" | "unavailable"; readonly cause: string }> {
+    const canonical = blockAnswerOf(await read(() => send.blockAt(tx.blockNumber)));
+    if (canonical.kind !== "ok") return { kind: canonical.kind, cause: "canonical_block_answer" };
+    if (canonical.value.number !== tx.blockNumber) return { kind: "inconsistent", cause: "canonical_block_number" };
+    // block の観測は使う前に帳簿へ（同じ番号・hash の前の観測と全ての欄が同じこと: Codex 8）。
+    if (!ledger.block(canonical.value)) return { kind: "inconsistent", cause: "observation_conflict" };
+    const canonicalNow = canonical.value.hash === tx.blockHash;
+    // 自分の receipt の block は要求をまたいで覚え、前の自分の block との続きを比べる（Codex 11）。
+    if (canonicalNow && !ledger.ownBlock(canonical.value)) return { kind: "inconsistent", cause: "observation_conflict" };
+    // 正規の block の答えにある欄と receipt（Codex 12。無い欄は比べない: 限界）:
+    // - 取引の一覧: receipt の位置の取引がこの取引（block に載っていること）。
+    // - gas の量: receipt の累計以上（累計 > block の gas の量 → 食い違い）。
+    // - base fee: 実効の値段 = min(上限, base fee + 優先分)。その block の自分の取引の base fee の区間をこの値に縮める（`ownBaseFee`）。
+    if (canonicalNow) {
+      const block = canonical.value;
+      if (block.transactions !== undefined && block.transactions[Number(tx.transactionIndex)] !== tx.hash) return { kind: "inconsistent", cause: "block_membership" };
+      if (block.gasUsed !== undefined && cumulativeGasUsed > block.gasUsed) return { kind: "inconsistent", cause: "cumulative_gas_above_block" };
+      if (block.baseFeePerGas !== undefined && !ledger.ownBaseFee(tx.blockHash, block.baseFeePerGas)) return { kind: "inconsistent", cause: "execution_price_base_fee" };
+    }
+    // 範囲は成功した実行だけ（失敗の取引は範囲の外でもよい: 期限の後に載れば token の contract が断る）。
+    if (canonicalNow && tx.status === "success" && !withinAuthorizationWindow(canonical.value.timestamp, { validAfter: BigInt(window.validAfter), validBefore: BigInt(window.validBefore) })) {
+      return { kind: "inconsistent", cause: "outside_authorization_window" };
+    }
+    if (mode === "canonical") return canonicalNow ? { kind: "ok", final: false } : { kind: "unbound", cause: "block_not_canonical" };
+    const finalized = blockAnswerOf(await read(() => send.finalizedBlock()));
+    if (finalized.kind !== "ok") return { kind: finalized.kind, cause: "finalized_answer" };
+    if (!ledger.block(finalized.value)) return { kind: "inconsistent", cause: "observation_conflict" };
+    const at = finalized.value;
+    if (at.number < tx.blockNumber) return { kind: "unbound", cause: "receipt_not_finalized" };
+    if (!canonicalNow) return { kind: "inconsistent", cause: "block_not_canonical_at_finalized" };
+    if (at.number === tx.blockNumber && at.hash !== tx.blockHash) return { kind: "inconsistent", cause: "finalized_block_differs" };
+    if (at.number === tx.blockNumber + 1n && at.parentHash !== tx.blockHash) return { kind: "inconsistent", cause: "finalized_parent_differs" };
+    return { kind: "ok", final: true };
+  }
+
+  /** 結び付けた結果の行（記録した hash・block・成分つきの実費）を書き、費用の記録を log に出す。 */
+  async function recordOutcome(key: string, record: MainnetCostRecord, via: "receipt" | "startup"): Promise<void> {
+    await append({
+      type: record.outcome,
+      key,
+      hash: record.transaction,
+      blockNumber: record.blockNumber,
+      blockHash: record.blockHash,
+      via,
+      gasUsedWei: record.totalWei,
+      executionWei: record.executionWei,
+      l1FeeWei: record.l1FeeWei,
+      gasUsed: record.gasUsed,
+      effectiveGasPriceWei: record.effectiveGasPriceWei,
+      at: clock.now(),
+    } as JournalRecord);
+    log({ event: "cost", network: record.network, key, record });
+  }
+
   function answerFromState(id: Identified, state: KeyState): FacilitatorResponse | undefined {
     switch (state.status) {
       case "settled":
         if (state.intent.fingerprint !== id.fingerprint) return failure(500, "fingerprint_conflict", id.network);
+        // mainnet の形: 自分の結び付けた receipt の無い確定の行では 200 にしない（Codex 10 #1。自分でない実行と同じ扱い）。
+        if (frame !== undefined && !ownBound.has(id.key)) return usedUnmatched(id);
         return successReply(state.hash ?? "", id.network, state.intent.from);
       case "aborted":
         // 送出していない（`aborted_before_send` を fsync 済み）。続けて処理してよい。
@@ -2772,7 +4303,16 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
       return { status: 200, body: { isValid: false, invalidReason: "facilitator_not_ready", payer: id.authorization.from } };
     }
     try {
-      const result = await within(chainOf(id.network).verify(id.paymentPayload, id.requirements), receivedAt + deadlines.facilitatorMs);
+      const raw = await within(chainOf(id.network).verify(id.paymentPayload, id.requirements), receivedAt + deadlines.facilitatorMs);
+      // testnet は P-T9c の前のまま（答えを確かめずに使う: Codex 10 should-fix 2）。mainnet の形は欄を読む前に確かめ、答えが無い・
+      // 形が違う → 読めない時と同じ 502（Codex 6）。
+      let result: VerifyResult = raw;
+      if (frame !== undefined) {
+        const answer = verifyResultAnswerOf(raw, id.authorization.from);
+        const unusable = answer.kind !== "ok";
+        if (unusable) return { status: 502, body: { isValid: false, invalidReason: "verify_unavailable" } };
+        result = (answer as Extract<typeof answer, { readonly value: unknown }>).value;
+      }
       // 判定と固定の理由だけ返す（SDK の `invalidMessage` は RPC の生の文言を含み得るので出さない）。
       return {
         status: 200,
@@ -2810,7 +4350,7 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
     const facts = await mainnetGasFactsOf(frame.network, chainOf(frame.network), deadlineAt);
     if (facts === undefined) return false;
     // 勘定の範囲は残高を読み終えた時に確かめ済み（準備の口・verify でも。Codex R3 #1・R4 #2）。
-    await holdWritesSettled();
+    await holdWritesSettled(deadlineAt);
     if (isHeld(frame.network) || draining || boundSignerOf(chainOf(frame.network), frame.network) === undefined) return false;
     const now = clock.now();
     if (now - readAt > MAINNET_ESTIMATE_MAX_AGE_MS || now < readAt) return false;
@@ -2910,11 +4450,35 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
     if (frame !== undefined) {
       replayNegative = checkMainnetGasJournal(records, frame.network).negative;
       frameRecords.push(...records);
+      if (marked !== undefined) {
+        // 印と控え（P-T9c）: chain を読む前に、切り詰め・巻き戻し・別の配置の journal を断る。journal が控えより長ければ控えを進める。
+        let copy: unknown;
+        try {
+          copy = await within(marked.copy.read(), clock.now() + 60_000);
+        } catch {
+          throw new StartupError("journal_copy_unavailable");
+        }
+        const state = checkMainnetMarkAndCopy(records, markExpectedOf(), copy);
+        if (records.length > 0) copyDigest = mainnetDigestsOf(records)[records.length - 1];
+        if (state === "ahead") {
+          try {
+            await syncCopy({ v: 1, deploymentId: marked.deploymentId, seq: records.length - 1, digest: copyDigest! }, clock.now() + 60_000);
+          } catch {
+            throw new StartupError("journal_copy_unavailable");
+          }
+        }
+      } else if (records.length > 0 && mainnetMarkOf(records[0]) !== undefined) {
+        // 印のある journal を、控えを持たない核では使わない（控えの外の行を書かない）。
+        throw new StartupError("journal_copy_missing");
+      }
     }
     for (const record of records) {
       // mainnet の形の保留の行: 記録した範囲は、そこまでの再生の範囲と同じであること（書き換えた範囲を受けない）。
       if (frame !== undefined && record.type === "gas_cap_raise" && record.observedBalanceWei !== undefined) {
+        // 送っていない鍵を名指しした行は、書いた時と同じ 1 つの規則（その鍵を範囲に入れない）で比べる。
+        if (record.unsentKey !== undefined) unsentKeys.add(record.unsentKey);
         const range = expectedRangeOf(record.network);
+        if (record.unsentKey !== undefined) unsentKeys.delete(record.unsentKey);
         if (range === undefined || record.expectedLowWei !== range.low.toString() || record.expectedHighWei !== range.high.toString()) throw new StartupError("journal_transition_invalid");
       }
       applyRecord(record);
@@ -2951,7 +4515,9 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
         }
         if (!isUint(baseline)) throw new StartupError("gas_balance_unavailable");
         if (baseline > gasPolicy.maxFundedWei) throw new StartupError("gas_funded_over_frame");
-        await append({ type: "gas_cap_init", network, capWei: initialCapOf(network).toString(), fundedWei: baseline.toString(), signer: actualSigner, at: clock.now() });
+        // 印（P-T9c）: 控えのある核は、最初の行に配置の id・token・方針を足す（chain は network、署名者は signer）。
+        const mark = marked === undefined ? {} : { deploymentId: marked.deploymentId, asset: markExpectedOf().asset, policy: markExpectedOf().policy };
+        await append({ type: "gas_cap_init", network, capWei: initialCapOf(network).toString(), fundedWei: baseline.toString(), signer: actualSigner, ...mark, at: clock.now() });
       } else {
         // 入れた額は署名者に結び付く: 鍵から求めた署名者が初期の行の署名者と違えば、残高も読まずに起動しない（Codex R3 #3）。
         if (fundedSigner.get(network) !== actualSigner) throw new StartupError("gas_signer_mismatch");
@@ -2980,7 +4546,7 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
         }
         if (!isUint(balance)) throw new StartupError("gas_balance_unavailable");
         latchBalance(network, balance);
-        await holdWritesSettled();
+        await holdWritesSettled(clock.now() + 60_000);
         if (balanceHeld.get(network) === true) throw new StartupError("gas_balance_unexplained");
       }
     }
@@ -2998,6 +4564,8 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
       // chain id を遅れて確かめる network（Base）は、起動時に RPC を読まずに保留にし、復帰に任せる（listen を遅らせない。設計 §2.5）。
       // mainnet の形の核は、旧い起動時の照合（testnet の決まり）を使わない: chain を読まずに保留にする。保留を解くのは P-T9c の守られた復帰
       // （送る前に未使用を読み直す・hash の形と事実の一致・同じ鍵の送出は 1 回・journal の fsync の後に応答）で、それが入るまで解く道は無い。
+      // 送る口の意図（P-T9c）は、下の守られた復旧（`recoverAtStart`）が決める。
+      if (frame !== undefined && marked !== undefined && io.mainnetSend !== undefined && isSentIntent(state.intent)) continue;
       if (frame !== undefined || io.chainCheck !== undefined) {
         hold(network, key, "unresolved_at_startup");
         continue;
@@ -3005,10 +4573,166 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
       const resolved = await resolveUnresolved(key, state, io, clock.now() + 60_000, false).catch(() => false);
       if (!resolved) hold(network, key, "unresolved_at_startup");
     }
+    if (frame !== undefined && marked !== undefined && chainOf(frame.network).mainnetSend !== undefined) await recoverAtStart(frame.network);
     // 値は wei だけ（鍵・token は出さない）。
     for (const network of enabled) log({ event: "gas_budget", network, capWei: (effectiveCap(network) ?? 0n).toString(), spentWei: (spent.get(network) ?? 0n).toString() });
     log({ event: "started", held: [...held.keys()] });
     for (const network of chainState.keys()) checkChain(network);
+  }
+
+  /** 印の期待（配置の id・chain・token・方針）。 */
+  function markExpectedOf(): Omit<MainnetMark, "signer"> {
+    return { deploymentId: marked!.deploymentId, network: frame!.network, asset: STAGE_A_APPROVED.usdc.asset.toLowerCase(), policy: mainnetPolicyDigestOf() };
+  }
+
+  /**
+   * 起動の復旧（タスク P-T9c。設計 §5.2「復旧」）。chain の読み取りが 1 つでも読めなければ起動しない（`recovery_unavailable`）。送らない。
+   * 1. 記録した結果の行ごとに receipt を読み直し、記録と比べる（`mainnetCostChangeOf`。載り直し・置き換え・費用の変化）。block も正規であること。
+   *    違えば起動しない（`receipt_changed`。推測で書き換えない）。
+   * 2. 未解決の意図ごとに、自分の取引の結果と買い手の支払いの結果を別々に決める:
+   *    - receipt が無い: 署名者の nonce がその取引の nonce を越えていれば（自分の receipt の無い取引が載った）起動しない（`signer_nonce_unexplained`）。
+   *      越えていなければ未解決のまま（予約を数え、network を保留。期限は解かない）。
+   *    - receipt がある: 結び付け（`bindReceipt`。finalized まで）を通れば結果の行（自分の費用）。通らなければ未解決のまま（原因を log）。
+   *      買い手の支払い（authorization が使われたか）は別に読み、log に出す（他で先に使われ、自分の取引が失敗した時もそう読める）。
+   * 3. 未解決が無ければ、chain の nonce（`latest`・`pending`）= journal の次の nonce（違えば起動しない）。
+   */
+  async function recoverAtStart(network: string): Promise<void> {
+    const io = chainOf(network);
+    const send = io.mainnetSend!;
+    const deadline = clock.now() + 60_000;
+    const read = async <T>(work: () => Promise<T>): Promise<T> => {
+      try {
+        return await within(Promise.resolve().then(work), deadline);
+      } catch (error) {
+        // 確かめた答えの食い違い（`ReaderAnswerError` の inconsistent: 形の違う答え）→ 食い違い。ほか（無い答え・拒まれた読み取り・期限）→ 読めない。
+        throw new StartupError(isInconsistentAnswer(error) ? "recovery_inconsistent" : "recovery_unavailable");
+      }
+    };
+    /** 確かめた答え（Codex 5）: 無い → 起動しない（読めない）、形が違う → 起動しない（食い違い）。 */
+    const take = <T>(answer: ReaderAnswer<T>): T => {
+      if (answer.kind === "ok") return answer.value;
+      throw new StartupError(answer.kind === "unavailable" ? "recovery_unavailable" : "recovery_inconsistent");
+    };
+    const nonceNow = async (): Promise<{ readonly latest: bigint; readonly pending: bigint }> => take(signerNonceAnswerOf(await read(() => send.signerNonce())));
+    // この復旧（1 回の判断）の観測の帳簿: block・receipt の読み取りは全てここを通る（Codex 8）。
+    const ledger = new ObservationLedger(ownPlacements);
+    // 載ったと証明した自分の取引の nonce の最大（記録した結果の読み直しと、この起動で結び付けた取引。Codex 8: nonce はこれを説明する）。
+    let provenNonce: bigint | undefined;
+    const proven = (intent: Extract<JournalRecord, { type: "submit_intent" }>): void => {
+      const txNonce = BigInt(intent.txNonce as string);
+      if (provenNonce === undefined || txNonce > provenNonce) provenNonce = txNonce;
+    };
+    /**
+     * 買い手の側（自分の取引と別に決める。Codex 1b #2・2 #4・2 (b)）。読めなければ起動しない（`recovery_unavailable`）。
+     * 証拠が食い違えば（自分の成功の receipt にあるのに未使用と読める）起動しない（`recovery_inconsistent`。結果の行は書かない）。
+     * 決まる（`buyerFinal: true`）のは、自分の finalized の receipt にある（自分が実行した）時だけ。自分でない取引に使われた →
+     * `used_elsewhere_unverified`（`buyerFinal` なし。別の取引の実行は確かめず、final と読まない: Codex 9 の後の決定）。未使用 → 期限を
+     * finalized の block で確かめる口が無い（読めるのは latest の状態だけ）ので未決（厳しい読み）。
+     */
+    const buyerSideOf = async (
+      intent: Extract<JournalRecord, { type: "submit_intent" }>,
+      own: { readonly receipt: unknown; readonly outcome: "settled" | "reverted" } | undefined,
+    ): Promise<{ readonly buyer: string; readonly buyerFinal?: boolean }> => {
+      // 答えは mainnet の形の読み取りの口（`strictReaderOf`）が真偽として確かめ済み（無い → 読めない、形が違う → 食い違い）。
+      const used = await read(() => io.reader.authorizationState(intent.asset as Hex, intent.from as Hex, intent.nonce as Hex));
+      // 自分の receipt は `bindReceipt` を通った後だけ渡る（成功 ⇔ この authorization の実行ちょうど 1 つ、失敗 ⇔ token の出来事 0、は
+      // 結び付けが `evidenceOf` で確かめ済み。ここで receipt を読み直さない）。
+      const ownLog = own !== undefined && own.outcome === "settled";
+      if (ownLog && !used) throw new StartupError("recovery_inconsistent");
+      if (ownLog) return { buyer: "paid_by_own_tx", buyerFinal: true };
+      if (!used) return { buyer: "unused", buyerFinal: false };
+      // 自分の取引でない実行は決して final と読まない（Codex 9 の後の決定）: 確かめずに報告だけ（`buyerFinal` は付けない）。
+      // receipt の無い自分の意図は保留のまま（予約を数え、解くのは運用者）。
+      return { buyer: "used_elsewhere_unverified" };
+    };
+    const intents = new Map<string, Extract<JournalRecord, { type: "submit_intent" }>>();
+    for (const record of frameRecords) {
+      if (record.type === "submit_intent") intents.set(record.key, record);
+      if ((record.type === "settled" || record.type === "reverted") && intents.get(record.key)?.txHash !== undefined) {
+        const intent = intents.get(record.key)!;
+        const recorded = recordedCostOf(record, intent, network);
+        const reservation = intentReservationOf(intent);
+        if (recorded === undefined || reservation === undefined) throw new StartupError("receipt_changed");
+        const receipt = await read(() => send.receipt(record.hash as Hex));
+        // 記録した結果の読み直しも同じ結び付け（`bindReceipt`: Codex 3 #3）。結び付かない・記録と違う → 起動しない。
+        const again = receipt === null || receipt === undefined ? undefined : await bindReceipt(intent, receipt, io, read, false, recorded.latencyMs, ledger);
+        // 答えが無い（正規の block）→ 読めない（変わったとは読まない。Codex 5）。
+        if (again !== undefined && !again.ok && again.kind === "unavailable") throw new StartupError("recovery_unavailable");
+        if (again === undefined || !again.ok || again.record.outcome !== record.type) throw new StartupError("receipt_changed");
+        if (mainnetCostChangeOf(recorded, receipt, { network, hash: intent.txHash!, signer: mainnetSigner!, reservation }) !== undefined) throw new StartupError("receipt_changed");
+        proven(intent);
+        ownBound.add(record.key);
+        // 自分の取引が失敗した鍵の買い手の側は、結果の行の後も決まらないことがある（別の取引の実行・期限切れ）: 行は増やさず、
+        // 起動のたびに読み直して報告する（Codex 2 (b)。決まった後も、行が無いので毎回読む）。
+        if (record.type === "reverted") {
+          const side = await buyerSideOf(intent, { receipt, outcome: "reverted" });
+          log({ event: "buyer_recheck", network, key: record.key, ...side });
+        }
+      }
+    }
+    // receipt の無い未解決を保留にした時の nonce の上限（最初に読んだ時に説明できた範囲。最後の確かめで越えれば断る: Codex 2 (a)）。
+    let heldNonceCeiling: bigint | undefined;
+    // 決めてから書く（Codex 7）: 全ての意図の結果・買い手の側・署名者の nonce の確かめを先に決め、全て通った後にだけ結果の行を順に書く
+    // （どれかで断れば行は 0）。
+    const plan: Array<{ readonly key: string; readonly record: MainnetCostRecord; readonly side: Awaited<ReturnType<typeof buyerSideOf>> }> = [];
+    for (const [key, state] of keys) {
+      if (state.status !== "unresolved" || state.intent.network !== network || !isSentIntent(state.intent)) continue;
+      const intent = state.intent;
+      const answer = await read(() => send.receipt(intent.txHash as Hex));
+      // receipt の取引が自分の取引か（Codex 3 (b)）: 自分の署名者の別の hash → 自分の nonce を記録の無い取引が使った（起動しない）。
+      // 別の署名者 → 自分の取引の receipt は無いのと同じ（nonce の進みを説明しない）。証拠の形・log の食い違い → 起動しない（Codex 4）。
+      const identity = receiptIdentityOf(answer, intent.txHash as string, mainnetSigner, intent.asset);
+      if (identity === "inconsistent") throw new StartupError("recovery_inconsistent");
+      if (identity === "own_signer_other_tx") throw new StartupError("signer_nonce_unexplained");
+      const receipt = identity === "ours" ? answer : undefined;
+      if (receipt === undefined) {
+        const txNonce = BigInt(intent.txNonce);
+        // 最初の観測も latest ≤ pending ≤ この取引の nonce（Codex 10 should-fix 1。最後の確かめと同じ範囲）。
+        const first = await nonceNow();
+        if (first.latest > txNonce || first.pending > txNonce || first.pending < first.latest) throw new StartupError("signer_nonce_unexplained");
+        if (heldNonceCeiling === undefined || txNonce < heldNonceCeiling) heldNonceCeiling = txNonce;
+        // 自分の receipt が無くても、買い手の側は別に読んで報告する（予約は保留のまま。Codex 3 (a)）。
+        const side = await buyerSideOf(intent, undefined);
+        log({ event: "buyer_status", network, key, ...side });
+        hold(network, key, "unresolved_at_startup");
+        continue;
+      }
+      const bound = await bindReceipt(intent, receipt, io, read, true, 0, ledger);
+      // 証拠の食い違い（出来事の数・finalized の高さで正規でない block など）→ 起動しない、結果の行なし（Codex 4。保留とは読まない）。
+      // 答えが無い（正規の block・finalized）→ 起動しない（`recovery_unavailable`。Codex 5）。
+      if (!bound.ok && bound.kind === "inconsistent") throw new StartupError("recovery_inconsistent");
+      if (!bound.ok && bound.kind === "unavailable") throw new StartupError("recovery_unavailable");
+      if (!bound.ok) {
+        log({ event: "receipt_unbound", network, key, cause: bound.cause });
+        hold(network, key, bound.cause);
+        continue;
+      }
+      // 買い手の側は結果の行の前に決める（食い違い・読めない → 起動しない。結果の行も書かない）。
+      const side = await buyerSideOf(intent, { receipt, outcome: bound.record.outcome });
+      plan.push({ key, record: bound.record, side });
+      proven(intent);
+    }
+    // 署名者の nonce（保留があっても: Codex 1b (c)）: chain の `latest`・`pending` は journal の次の nonce を越えない（越えれば、自分の記録の
+    // 無い取引がある）。保留が無ければ、ちょうど次の nonce。receipt の無い未解決を保留にした後に `latest` がその nonce を越えた
+    // （最初に読んだ時には無かった進み）も断る（Codex 2 (a)）。結果の行の前に確かめる（Codex 7: 結果の行は nonce の進みを変えない）。
+    const now = await nonceNow();
+    const next = mainnetNextTxNonceOf(frameRecords);
+    if (now.latest > next || now.pending > next) throw new StartupError("signer_nonce_unexplained");
+    // latest ≤ pending ≤ 保留の上限（Codex 9 (a): pending も上限の内。上限を越える pending は、receipt の無い保留の取引より後の
+    // 説明のつかない取引がある、または保留の取引がまだ待ち行列にある。どちらも運用者が解く）。
+    if (now.pending < now.latest) throw new StartupError("signer_nonce_unexplained");
+    if (heldNonceCeiling !== undefined && (now.latest > heldNonceCeiling || now.pending > heldNonceCeiling)) throw new StartupError("signer_nonce_unexplained");
+    // 載ったと証明した自分の取引は、保留の有無に関わらず chain の nonce が越えていること（Codex 8: 保留は上限までの幅を許すだけ）。
+    if (provenNonce !== undefined && (now.latest <= provenNonce || now.pending <= provenNonce)) throw new StartupError("signer_nonce_unexplained");
+    if (!isHeld(network) && (now.latest !== next || now.pending !== next)) throw new StartupError("signer_nonce_unexplained");
+    // 全て決まった: 結果の行を順に書く（1 行ずつ fsync と控え。`append` の検査を通る）。
+    // 自分の取引の載り方（記録した結果と、この起動で結び付けた取引）を共有へ（以後の送った process の結び付けが比べる: Codex 10 #2）。
+    if (!ledger.commitTo(ownPlacements)) throw new StartupError("recovery_inconsistent");
+    for (const step of plan) {
+      await recordOutcome(step.key, step.record, "startup");
+      ownBound.add(step.key);
+      log({ event: "recovered", network, key: step.key, own: step.record.outcome, ...step.side });
+    }
   }
 
   /** 未解決の鍵の照合（起動時と、Base の復帰）。解けたら終端を追記して true。`boundAppend`: 追記も期限で打ち切る（復帰。追記は裏で続き、次の回で解ける）。 */
@@ -3373,8 +5097,14 @@ function parseMainnetGasCapLine(value: Record<string, unknown>, lineNo: number, 
   const init = value["type"] === "gas_cap_init";
   const own = Object.keys(value);
   const required = init ? ["type", "network", "capWei", "fundedWei", "signer", "at"] : ["type", "network", "signer", "addWei", "reason", "at"];
-  const optional = init ? [] : ["addFundedWei", "lossWei", "observedBalanceWei", "expectedLowWei", "expectedHighWei"];
+  const optional = init ? MAINNET_MARK_FIELDS : ["addFundedWei", "lossWei", "observedBalanceWei", "expectedLowWei", "expectedHighWei", "unsentKey"];
+  // 保留の行の送っていない意図の鍵（P-T9c）: 見た残高と一緒の時だけ、空でない文字列。
+  if (!init && own.includes("unsentKey") && (typeof value["unsentKey"] !== "string" || value["unsentKey"] === "" || !own.includes("observedBalanceWei"))) {
+    throw new Error(`journal line ${lineNo}: malformed gas_cap_raise`);
+  }
   if (!required.every((k) => own.includes(k)) || !own.every((k) => required.includes(k) || optional.includes(k))) throw new Error(`journal line ${lineNo}: malformed ${String(value["type"])}`);
+  // 印の欄（P-T9c）は 3 つ揃って、形どおり（揃わない・形の違う印は、印の照合を待たずに読まない）。
+  if (init && MAINNET_MARK_FIELDS.some((k) => own.includes(k)) && mainnetMarkOf(value) === undefined) throw new Error(`journal line ${lineNo}: malformed journal mark`);
   if (value["network"] !== network) throw new Error(`journal line ${lineNo}: unknown network`);
   if (typeof value["signer"] !== "string" || !MAINNET_SIGNER_PATTERN.test(value["signer"])) throw new Error(`journal line ${lineNo}: malformed signer`);
   const amounts = init
@@ -3495,6 +5225,34 @@ export interface JournalFs {
   fsyncDir(target: string): Promise<void>;
 }
 
+/** journal のファイルの書き口が使う、開いたファイルの操作（`FileHandle` の一部。試験は差し替える）。 */
+export interface JournalFileHandle {
+  write(buffer: Uint8Array, offset: number, length: number): Promise<{ readonly bytesWritten: number }>;
+  sync(): Promise<void>;
+  close(): Promise<void>;
+}
+
+/**
+ * 開いたファイルの journal の書き口。`write` は全てのバイトを書き終えるまで繰り返す（短い書き込みを残して返らない）。
+ * 1 回で 1 バイトも進まなければ失敗にする（同じ行を書き続けない）。失敗は journal の失敗（mainnet の形では `createFileJournal` が以後の
+ * 追記を全て断る）。繰り返しは testnet にも掛かる（意図した変更: P-T9c の前は短い書き込みの残りを黙って失っていた。Codex 12）。
+ */
+export function journalFileOf(handle: JournalFileHandle): JournalFile {
+  return {
+    write: async (text) => {
+      const bytes = Buffer.from(text, "utf8");
+      let offset = 0;
+      while (offset < bytes.length) {
+        const { bytesWritten } = await handle.write(bytes, offset, bytes.length - offset);
+        if (!Number.isInteger(bytesWritten) || bytesWritten <= 0 || bytesWritten > bytes.length - offset) throw new Error("journal write made no progress");
+        offset += bytesWritten;
+      }
+    },
+    sync: () => handle.sync(),
+    close: () => handle.close(),
+  };
+}
+
 export const nodeJournalFs: JournalFs = {
   exists(target) {
     return existsSync(target);
@@ -3516,13 +5274,7 @@ export const nodeJournalFs: JournalFs = {
   },
   async openAppend(target) {
     const handle: FileHandle = await open(target, "a", 0o600);
-    return {
-      write: async (text) => {
-        await handle.write(text);
-      },
-      sync: () => handle.sync(),
-      close: () => handle.close(),
-    };
+    return journalFileOf(handle);
   },
   async fsyncDir(target) {
     const handle = await open(target, "r");
@@ -3542,6 +5294,7 @@ export const nodeJournalFs: JournalFs = {
 export function createFileJournal(file: string, fs: JournalFs = nodeJournalFs, mode: JournalParseMode = {}): FacilitatorJournal & { close(): Promise<void> } {
   const target = path.resolve(file);
   let handle: JournalFile | undefined;
+  let broken = false;
   let chain: Promise<void> = Promise.resolve();
   return {
     async load(): Promise<readonly JournalRecord[]> {
@@ -3555,7 +5308,12 @@ export function createFileJournal(file: string, fs: JournalFs = nodeJournalFs, m
         current = parent;
       }
       for (const d of created) fs.mkdir(d);
-      const records = (fs.readText(target) ?? "")
+      const text = fs.readText(target) ?? "";
+      // 行の区切り（Codex 3 #2）: 空でないファイルは改行で終わること。終わっていなければ最後の行は途中（追記がその行に続き、壊れた行の
+      // 後に書き足すことになる）なので、開かない（追記 0・起動しない）。読めない行も下の `parseJournalLine` が断る。
+      // mainnet の形だけ（testnet は P-T9c の前のまま: Codex 10 should-fix 2）。
+      if (mode.mainnetNetwork !== undefined && text !== "" && !text.endsWith("\n")) throw new Error("journal is not newline-terminated");
+      const records = text
         .split("\n")
         .map((line, index) => ({ line, index }))
         .filter(({ line }) => line.trim() !== "")
@@ -3579,8 +5337,16 @@ export function createFileJournal(file: string, fs: JournalFs = nodeJournalFs, m
     append(record: JournalRecord): Promise<void> {
       const next = chain.then(async () => {
         if (handle === undefined) throw new Error("journal is not open");
-        await handle.write(`${JSON.stringify(record)}\n`);
-        await handle.sync();
+        // 一度でも書き込みか fsync が失敗したら、以後の追記を全て断る（部分の行の後に行を書き足さない。次の起動の読み取りが壊れた行で止まる）。
+        if (broken) throw new Error("journal is broken");
+        try {
+          await handle.write(`${JSON.stringify(record)}\n`);
+          await handle.sync();
+        } catch (error) {
+          // mainnet の形だけ（testnet は P-T9c の前のまま、次の追記は書く: Codex 11 should-fix）。
+          if (mode.mainnetNetwork !== undefined) broken = true;
+          throw error;
+        }
       });
       chain = next.catch(() => {});
       return next;

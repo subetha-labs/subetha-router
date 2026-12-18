@@ -6,12 +6,14 @@
  * - 鍵はその場で作る試験用の鍵だけ。網には出ない（listen は 127.0.0.1 の使い捨ての port）。
  * - 送信（P-T9c）と gas・費用（P-T9b）は作らない: 送る口は閉じたまま（503 `network_unavailable`）で、準備の口は試験が差し込まない限り「準備なし」。
  */
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { stableJson } from "../../src/core/intent.js";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 
 import {
@@ -108,9 +110,10 @@ interface Reads {
   sdk: () => Promise<VerifyResult>;
 }
 
-function transferReceipt(o: { to?: string; value?: bigint; count?: number } = {}): ReceiptView {
+function transferReceipt(o: { to?: string; value?: bigint; count?: number; block?: bigint } = {}): ReceiptView {
   const log = { address: MAINNET_USDC, topics: [TRANSFER_TOPIC, topicOf(FROM), topicOf(o.to ?? ROUTER_PAYTO)], data: `0x${(o.value ?? 100_000n).toString(16).padStart(64, "0")}` };
-  return { status: "success", blockNumber: LATEST - 10n, gasUsed: 86_000n, effectiveGasPrice: 10_000_000n, logs: Array.from({ length: o.count ?? 1 }, () => log) };
+  // receipt の block は log の block と同じ（P-T9c: 別の取引の実行の証明は 2 つが違えば食い違いとする）。
+  return { status: "success", blockNumber: o.block ?? LATEST - 10n, gasUsed: 86_000n, effectiveGasPrice: 10_000_000n, logs: Array.from({ length: o.count ?? 1 }, () => log) };
 }
 
 function reads(): Reads {
@@ -153,7 +156,7 @@ function markUsed(r: Reads, nonce: Hex, o: { to?: string; value?: bigint; count?
   const hash = hashOf(Number(BigInt(nonce) % 1000n));
   r.used.add(nonce.toLowerCase());
   r.usedLogs.push({ transactionHash: hash, blockNumber: o.block ?? LATEST - 10n });
-  r.receipts.set(hash, transferReceipt(o));
+  r.receipts.set(hash, transferReceipt({ ...o, block: o.block ?? LATEST - 10n }));
   return hash;
 }
 
@@ -523,7 +526,7 @@ describe("核の API: 枠の network・上限・bind・token は核が決める"
       // 入れた額（P-T9b R1 #1）= 合成の chain の残高（未解決の予約は勘定の範囲の内）。
       // 署名者（P-T9b R3 #3）= 直接組んだ核の writer。
       { type: "gas_cap_init", network: NETWORK, capWei: TEST_MAINNET_SHAPE_CONSTANTS.mainnetShape!.gas.maxCumulativeSpendWei.toString(), fundedWei: "1000000000000000", signer: TESTNET_SIGNER, at: NOW_MS },
-      { type: "submit_intent", key, fingerprint: "sha256:x", network: NETWORK, asset: MAINNET_USDC, from: FROM, to: ROUTER_PAYTO, value: "100000", nonce, validAfter: "0", validBefore: String(NOW_S + 3000), gasReservedWei: "2", executionReservedWei: "1", l1ReservedWei: "1", at: NOW_MS },
+      { type: "submit_intent", key, fingerprint: `sha256:${"00".repeat(32)}`, network: NETWORK, asset: MAINNET_USDC, from: FROM, to: ROUTER_PAYTO, value: "100000", nonce, validAfter: "0", validBefore: String(NOW_S + 3000), gasReservedWei: "2", executionReservedWei: "1", l1ReservedWei: "1", at: NOW_MS },
       { type: "submitted", key, hash: hashOf(43), at: NOW_MS },
     ]);
     const r = reads();
@@ -537,17 +540,41 @@ describe("核の API: 枠の network・上限・bind・token は核が決める"
     expect(journal.records.length).toBe(3);
   });
 
-  test("照合した tx の hash: 大文字の hex は小文字の 0x と 64 桁にそろえて返し、形の違う hash は成功にしない（500 → unknown）", async () => {
+  // P-T9c（Codex 10 #1）: mainnet の形の 200 は、この process の自分の結び付けた receipt（送った process の結び付け・起動の復旧の結び直し）
+  // だけ。印の無い journal の結果の行（旧い形・別の取引の hash）は勘定には入るが、その hash で 200 を返さない。
+  test("印の無い journal の意図と、別の取引の hash の `settled`、authorization は使用済み → settle は 500 `authorization_used_unmatched`（200 にしない）", async () => {
+    const nonce = nonceOf(48);
+    const key = [NETWORK, MAINNET_USDC.toLowerCase(), FROM.toLowerCase(), nonce].join("|");
+    // 記録の指紋は、この要求の指紋（`identify` と同じ求め方。同じ要求の再送として結果の行を引く）。
+    const paid = body({ nonce }) as Record<string, unknown>;
+    const fingerprint = `sha256:${createHash("sha256").update(stableJson({ paymentPayload: paid["paymentPayload"], paymentRequirements: paid["paymentRequirements"] }), "utf8").digest("hex")}`;
+    const journal = fakeJournal([
+      // 入れた額 = 合成の chain の残高 + 記録した実費（勘定の範囲の内: 断る理由は印の無いことだけ）。
+      { type: "gas_cap_init", network: NETWORK, capWei: TEST_MAINNET_SHAPE_CONSTANTS.mainnetShape!.gas.maxCumulativeSpendWei.toString(), fundedWei: "1000000000000002", signer: TESTNET_SIGNER, at: NOW_MS },
+      { type: "submit_intent", key, fingerprint, network: NETWORK, asset: MAINNET_USDC, from: FROM, to: ROUTER_PAYTO, value: "100000", nonce, validAfter: "0", validBefore: String(NOW_S + 3000), gasReservedWei: "2", executionReservedWei: "1", l1ReservedWei: "1", at: NOW_MS },
+      { type: "settled", key, hash: hashOf(48), blockNumber: String(LATEST - 10n), via: "receipt", gasUsedWei: "2", executionWei: "1", l1FeeWei: "1", at: NOW_MS },
+    ] as JournalRecord[]);
     const r = reads();
+    r.used.add(nonce.toLowerCase());
+    const core = coreOf({ r, journal });
+    await core.start();
+    const reply = await core.handle(request("POST", "/settle", paid, OP_TOKEN), coreGuard());
+    expect(reply).toEqual({ status: 500, body: { success: false, errorReason: "authorization_used_unmatched", network: NETWORK } });
+    expect(journal.records.length).toBe(3);
+  });
+
+  // P-T9c（Codex 9 の後の決定）: mainnet の形の核は自分でない取引の実行を成功にしない（以前は大文字の hash を小文字にそろえて 200）。
+  test("照合した tx の hash: 大文字の hex でも、形の違う hash でも、成功にしない（500 → unknown）", async () => {
+    const r = reads();
+    const upper = `0x${"AB".repeat(32)}` as Hex;
     const core = coreOf({ r });
     await core.start();
-    const upper = `0x${"AB".repeat(32)}` as Hex;
     r.used.add(nonceOf(46).toLowerCase());
     r.usedLogs.push({ transactionHash: upper, blockNumber: LATEST - 10n });
     r.receipts.set(upper, transferReceipt());
     const reply = await core.handle(request("POST", "/settle", body({ nonce: nonceOf(46) }), OP_TOKEN), coreGuard());
-    expect(reply).toEqual({ status: 200, body: { success: true, transaction: upper.toLowerCase(), network: NETWORK, payer: FROM } });
-    expect(readSettleReply(reply, expectation)).toEqual({ kind: "acknowledged", transaction: upper.toLowerCase() });
+    expect(reply).toEqual({ status: 500, body: { success: false, errorReason: "authorization_used_unmatched", network: NETWORK } });
+    expect(readSettleReply(reply, expectation).kind).toBe("unknown");
     const r2 = reads();
     const core2 = coreOf({ r: r2 });
     await core2.start();
@@ -1038,6 +1065,18 @@ describe("額の上限 103,000（`approvedHandoverLimitsOf` から。新しい l
   });
 });
 
+// P-T9c（Codex 6）: SDK の verify の答えは欄を読む前に確かめる。無い・形が違う → 読めない時と同じ 502（internal_error にしない）。
+describe("SDK の verify の答えの確かめ", () => {
+  test.each([
+    ["null", null],
+    ["形が違う（`isValid` が無い）", { invalidReason: "x" }],
+  ])("verify: SDK の答えが %s → 502 `verify_unavailable`", async (_label, answer) => {
+    const f = await frame({ ready: true });
+    f.r.sdk = async () => answer as never;
+    expect(await f.verify(body())).toEqual({ status: 502, body: { isValid: false, invalidReason: "verify_unavailable" } });
+  });
+});
+
 /* ═════════════════════════ 6. 準備ができていない時の verify・送る口は閉じたまま */
 
 describe("準備ができていない時の verify は 503（Router は「決済を始めない」と読む）", () => {
@@ -1091,13 +1130,13 @@ describe("条件の検査を照合の前に（不変の同一性と方針を確�
     expect(f.r.calls).not.toContain("authorizationState");
   });
 
-  test("期限の切れた authorization の照合はできるまま（使用済み・ちょうど 1 つの一致 → 200）", async () => {
+  // P-T9c（Codex 9 の後の決定）: mainnet の形の核は自分でない取引の実行を成功にしない（以前は生の receipt で証明すれば 200）。
+  test("期限の切れた使用済みの authorization（ちょうど 1 つの一致）→ 500 `authorization_used_unmatched`（unknown）、送信 0", async () => {
     const f = await frame({ ready: true });
-    // 期限（今の 100 秒前）より前の block で使われた（block の時刻は 5 block で 1 秒進む合成の chain: 1,000 block 前 = 200 秒前）。
-    const hash = markUsed(f.r, nonceOf(10), { block: LATEST - 1_000n });
+    markUsed(f.r, nonceOf(10), { block: LATEST - 1_000n });
     const reply = await f.settle(body({ nonce: nonceOf(10), validBefore: NOW_S - 100 }));
-    expect(reply).toEqual({ status: 200, body: { success: true, transaction: hash, network: NETWORK, payer: FROM } });
-    expect(readSettleReply(reply, expectation)).toEqual({ kind: "acknowledged", transaction: hash });
+    expect(reply).toEqual({ status: 500, body: { success: false, errorReason: "authorization_used_unmatched", network: NETWORK } });
+    expect(readSettleReply(reply, expectation).kind).toBe("unknown");
     expect(f.created.sendSeamAttempts()).toBe(0);
   });
 
@@ -1154,7 +1193,7 @@ describe("応答の決まり（版 1。records §5）: facilitator の答えを 
     const journal = fakeJournal([
       // 入れた額（P-T9b R1 #1）= 合成の chain の残高 + 確定した実費 1 wei。署名者（P-T9b R3 #3）= この起動の鍵のアドレス。
       { type: "gas_cap_init", network: NETWORK, capWei: TEST_MAINNET_SHAPE_CONSTANTS.mainnetShape!.gas.maxCumulativeSpendWei.toString(), fundedWei: "1000000000000001", signer: s.address.toLowerCase(), at: NOW_MS },
-      { type: "submit_intent", key, fingerprint: "sha256:other", network: NETWORK, asset: MAINNET_USDC, from: FROM, to: ROUTER_PAYTO, value: "100000", nonce, validAfter: "0", validBefore: String(NOW_S + 3000), gasReservedWei: "2", executionReservedWei: "1", l1ReservedWei: "1", at: NOW_MS },
+      { type: "submit_intent", key, fingerprint: `sha256:${"ab".repeat(32)}`, network: NETWORK, asset: MAINNET_USDC, from: FROM, to: ROUTER_PAYTO, value: "100000", nonce, validAfter: "0", validBefore: String(NOW_S + 3000), gasReservedWei: "2", executionReservedWei: "1", l1ReservedWei: "1", at: NOW_MS },
       { type: "settled", key, hash: hashOf(13), blockNumber: "1", via: "receipt", gasUsedWei: "1", executionWei: "1", l1FeeWei: "0", at: NOW_MS },
     ]);
     const f = await frame({ ready: true, journal, s });

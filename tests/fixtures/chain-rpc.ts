@@ -366,6 +366,8 @@ export class ChainRpcStub {
   /** 呼び出しごとに答える node を選ぶ。既定は最初の node。 */
   route: (call: { readonly index: number; readonly method: string; readonly params: unknown }) => string;
   readonly overrides: StubOverride[] = [];
+  /** 答えの `result` を返す前に書き換える（override の答えにも掛かる。既定は無し）。 */
+  decorate: ((call: RecordedCall, result: unknown) => unknown) | undefined;
   /** `eth_getLogs` の番号の範囲（両端を含む block の数）の上限。越えたら error。 */
   logRangeLimit: number | undefined;
 
@@ -375,6 +377,7 @@ export class ChainRpcStub {
     const first = entries[0]![0];
     this.route = () => first;
     this.logRangeLimit = undefined;
+    this.decorate = undefined;
   }
 
   node(name = "a"): StubChain {
@@ -420,10 +423,11 @@ export class ChainRpcStub {
         return this.#answer(request, call, answer.then);
       }
       if ("error" in answer) return JSON.stringify({ jsonrpc: "2.0", id: request.id, error: answer.error });
-      return JSON.stringify({ jsonrpc: "2.0", id: request.id, result: answer.result });
+      return JSON.stringify({ jsonrpc: "2.0", id: request.id, result: this.decorate === undefined ? answer.result : this.decorate(call, answer.result) });
     }
     try {
-      const result = this.#dispatch(this.node(call.node), request.method, request.params);
+      const dispatched = this.#dispatch(this.node(call.node), request.method, request.params);
+      const result = this.decorate === undefined ? dispatched : this.decorate(call, dispatched);
       return JSON.stringify({ jsonrpc: "2.0", id: request.id, result });
     } catch (error) {
       const failure = error instanceof RpcFailure ? error : new RpcFailure(-32603, "internal error");
