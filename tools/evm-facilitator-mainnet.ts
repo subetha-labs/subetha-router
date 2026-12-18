@@ -14,19 +14,30 @@
  *   送るのは 1 回の `eth_sendRawTransaction` だけで、再試行・再送・置き換えをしない）。渡さなければ今までどおり閉じた口（核は 503
  *   `network_unavailable`）。どちらでも testnet の writer は呼ばれたら送らずに reject する。準備の口の既定は「準備なし」（verify は 503）。
  * - 停止中の運用者の解決の道具（`runMainnetResolveForTest`）と上限の道具は、印のある journal では控えを確かめ、行 → 控えの順で書く。
+ * - その 2 つの道具のコマンドの入口（`runMainnetToolCli`。P-T11）だけはプロセスから起動できる。束は本番の束だけで、env を読む前に拒む
+ *   （段階 A の束を本番に渡すのは P-T12）。facilitator 本体の本番の入口は作らない。
  */
+import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
 import { domainSeparator, toFunctionSelector } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 
 import { DOMAIN_SEPARATOR_SELECTOR, LEGACY_IMPLEMENTATION_SLOT, type EvidenceRpcTransport } from "../src/adapters/chain/evm-evidence-reader.js";
 import { mainnetApprovedLimitsOf } from "../src/config-mainnet.js";
 import { DRAIN_TIMEOUT_MS } from "../src/shared/drain.js";
-import { STAGE_A_APPROVED, type DeploymentConstants, type MainnetShapeConstants } from "../src/deployment-constants.js";
+import { nodeDurableFs, writeCheckpointDurably } from "../src/core/journal.js";
+import { PRODUCTION_DEPLOYMENT_CONSTANTS, STAGE_A_APPROVED, type DeploymentConstants, type MainnetShapeConstants } from "../src/deployment-constants.js";
 import { evmChainIdOf, KNOWN_NETWORKS, knownAssetOf, knownNetworkOf } from "../src/shared/networks.js";
 import { FACILITATOR_MAINNET_REFUSAL, MAINNET_FACILITATOR_ENV, MAINNET_FACILITATOR_ENV_PREFIX, SELF_FACILITATOR_NETWORKS } from "../src/shared/self-facilitator.js";
 import {
+  acquireFacilitatorLock,
   checkGasJournal,
   checkMainnetAppend,
+  createFileJournal,
+  facilitatorLockPathOf,
   checkMainnetMarkAndCopy,
   MAINNET_DEPLOYMENT_ID_PATTERN,
   mainnetCopyOf,
@@ -283,7 +294,7 @@ function mainnetGasReadsOf(
 }
 
 /**
- * 起動時の手数料の形（確かめた頭の block の hash に固定）。Jovian で運用者の手数料が 0 でなければ、読めなければ `l1_fee_form_unverified`
+ * 起動時の手数料の形（確かめた頭の block の hash に固定）。Jovian でない・運用者の手数料が 0 でなければ `l1_fee_form_unverified`、読めなければ `l1_fee_form_unavailable`
  * （P-T0 (5): 上限の前提は Jovian で測った。運用者の手数料は receipt に額が載らないので 0 でなければ送らない）。
  */
 async function startFeeFormOf(transport: EvidenceRpcTransport, head: CheckedHead): Promise<MainnetFeeForm> {
@@ -293,7 +304,8 @@ async function startFeeFormOf(transport: EvidenceRpcTransport, head: CheckedHead
   try {
     form = await readFeeForm(call, { blockHash: head.hash });
   } catch {
-    throw new StartupError("l1_fee_form_unverified");
+    // 読めない・形の違う答え（期限・失敗・語でない・真偽でない）は一時の `l1_fee_form_unavailable`（P-T11）。読めて受けない形だけが下の恒久の理由。
+    throw new StartupError("l1_fee_form_unavailable");
   }
   if (!isAcceptedFeeForm(form) || form.operatorFeeScalar !== 0n || form.operatorFeeConstant !== 0n) throw new StartupError("l1_fee_form_unverified");
   return form;
@@ -465,17 +477,20 @@ export async function preflightMainnet(transport: EvidenceRpcTransport, shape: M
   checkFresh(head, clock);
   const at = { blockHash: head.hash };
   const proxy = shape.usdc.asset.toLowerCase();
+  // 答えの形が違う（1 語でない）は読めない（一時の `preflight_rpc_unavailable`）。読めて承認した値と違う時だけ、確かめた違いの理由（P-T11）。
   const implementation = await call("eth_getStorageAt", [proxy, LEGACY_IMPLEMENTATION_SLOT, at]);
-  if (typeof implementation !== "string" || !WORD.test(implementation)) throw new StartupError("preflight_implementation");
+  if (typeof implementation !== "string" || !WORD.test(implementation)) throw new StartupError("preflight_rpc_unavailable");
   const word = implementation.toLowerCase();
   if (word.slice(2, 26) !== "0".repeat(24) || `0x${word.slice(26)}` !== shape.usdc.expectedImplementation.toLowerCase()) throw new StartupError("preflight_implementation");
   const eip1967 = await call("eth_getStorageAt", [proxy, EIP1967_IMPLEMENTATION_SLOT, at]);
-  if (typeof eip1967 !== "string" || eip1967.toLowerCase() !== ZERO_WORD) throw new StartupError("preflight_proxy");
+  if (typeof eip1967 !== "string" || !WORD.test(eip1967)) throw new StartupError("preflight_rpc_unavailable");
+  if (eip1967.toLowerCase() !== ZERO_WORD) throw new StartupError("preflight_proxy");
   const separator = await call("eth_call", [{ to: proxy, data: DOMAIN_SEPARATOR_SELECTOR }, at]);
   const expected = domainSeparator({
     domain: { name: shape.usdc.domain.name, version: shape.usdc.domain.version, chainId: shape.chainId, verifyingContract: shape.usdc.asset as Hex },
   }).toLowerCase();
-  if (typeof separator !== "string" || separator.toLowerCase() !== expected) throw new StartupError("preflight_domain");
+  if (typeof separator !== "string" || !WORD.test(separator)) throw new StartupError("preflight_rpc_unavailable");
+  if (separator.toLowerCase() !== expected) throw new StartupError("preflight_domain");
   return head;
 }
 
@@ -761,6 +776,8 @@ export interface MainnetRaiseCapDeps {
   /** 印のある journal の控えと配置の id（P-T9c）。印のある journal は控えが無ければ書かない。 */
   readonly copy?: FacilitatorCopy;
   readonly deploymentId?: string;
+  /** 印のある journal と合う控えだけを受ける（コマンドの入口は常に true。試験の入口の既定は印の無い journal も受ける）。 */
+  readonly requireMarkedJournal?: boolean;
 }
 
 const POSITIVE_WEI_TEXT = /^[1-9][0-9]{0,77}$/;
@@ -911,6 +928,8 @@ export async function runMainnetRaiseCapForTest(args: readonly string[], deps: M
       const state = checkMainnetGasJournal(records, shape.network);
       // 印のある journal（P-T9c）: 控えを確かめてから書き、行 → 控えの順で書く（核と同じ照合と順）。
       const marked = await toolCopyOf(records, shape, deps);
+      // コマンドの入口（P-T11）は印のある journal だけ（印の無い P-T9b の形を受けるのは試験の入口だけ）。
+      if (deps.requireMarkedJournal === true && marked === undefined) throw new StartupError("journal_mark_mismatch");
       const written = [...records];
       // 残高の保留の行がある journal と署名者は以後ずっと使わない: 何も読まずに断る（解く道は無い。進むには新しい署名者と journal: Codex R6 A）。
       if (state.retired) throw new StartupError("gas_balance_unexplained");
@@ -1162,4 +1181,94 @@ export async function startMainnetFacilitatorForTest(options: MainnetFacilitator
     // 閉じるのは試験の入口の戻らない停止だけ（listener・drain・許可・lock の順は `created.close`）。
     close: () => created.close(),
   };
+}
+
+/* ── 停止中の運用者の道具のコマンドの入口（タスク P-T11。運用書 §5） ── */
+
+export const MAINNET_TOOL_USAGE = "usage: evm-facilitator-mainnet <resolve|raise-cap> ...";
+
+/** コマンドの入口の差し替え（試験）。束の既定は本番の束（`mainnetShape` が無いので、env を読む前に拒む）。 */
+export interface MainnetToolCliDeps {
+  readonly constants?: DeploymentConstants;
+  /** 上限の道具の、入れた額・損失の記録の残高の読み取り。入口は既定の transport を作らない（無ければ `gas_balance_unavailable`。本番の transport は P-T13）。 */
+  readonly transportOf?: (rpcUrl: string) => EvidenceRpcTransport;
+  readonly clock?: Clock;
+}
+
+/** 控えのファイル（`EVM_FACILITATOR_MAINNET_CHECKPOINT`）: 読みは JSON（形は核が確かめる。無ければ `undefined`）、書きは Router と同じ置き換えの書き方。 */
+function fileCopyOf(file: string): FacilitatorCopy {
+  return {
+    read: async () => {
+      let text: string;
+      try {
+        text = await readFile(file, "utf8");
+      } catch (error) {
+        if ((error as { code?: unknown }).code === "ENOENT") return undefined;
+        throw error;
+      }
+      return JSON.parse(text) as unknown;
+    },
+    write: (checkpoint) => writeCheckpointDurably(nodeDurableFs, file, checkpoint),
+  };
+}
+
+/**
+ * 停止中の運用者の道具（`resolve`・`raise-cap`）のコマンドの入口。順: 束の拒否（本番の束は env を 1 つも読む前に `FACILITATOR_MAINNET_REFUSAL`）→
+ * 道具の名前 → journal・控え・配置の id の env（facilitator と同じ名前）→ 無い journal は作らない → 道具の本体（lock・検査・行 → 控え）。
+ * 失敗は固定の文言で 1（道具の本体の文言と同じ形）。
+ */
+export async function runMainnetToolCli(argv: readonly string[], env: Readonly<Record<string, string | undefined>>, out: CliOutput, deps: MainnetToolCliDeps = {}): Promise<number> {
+  const fail = (message: string): number => {
+    out.stderr(`evm-facilitator-mainnet: ${message}\n`);
+    return 1;
+  };
+  const constants = deps.constants ?? PRODUCTION_DEPLOYMENT_CONSTANTS;
+  const shape = constants.mainnetShape;
+  if (shape === undefined) return fail(FACILITATOR_MAINNET_REFUSAL);
+  const [tool, ...args] = argv;
+  if (tool !== "resolve" && tool !== "raise-cap") return fail(MAINNET_TOOL_USAGE);
+  const file = env[MAINNET_FACILITATOR_ENV.journal];
+  if (file === undefined || file === "") return fail(`${MAINNET_FACILITATOR_ENV.journal} must be set`);
+  // 両方の道具とも、印のある journal と合う控えだけを受ける（控えと配置の id が要る）。
+  const checkpoint = env[MAINNET_FACILITATOR_ENV.checkpoint];
+  const deploymentId = env[MAINNET_FACILITATOR_ENV.deploymentId];
+  if (checkpoint === undefined || checkpoint === "" || deploymentId === undefined || deploymentId === "") return fail("journal_copy_missing");
+  if (!existsSync(path.resolve(file))) return fail("journal_unavailable");
+  const journal = createFileJournal(file, undefined, { mainnetNetwork: shape.network });
+  // facilitator と同じ lock（journal の隣の `facilitator.lock`）。差し替えの口は無い。
+  const lockPath = facilitatorLockPathOf(file);
+  const lock = (): FacilitatorLock => acquireFacilitatorLock(lockPath);
+  const copy = fileCopyOf(checkpoint);
+  const clock = deps.clock === undefined ? {} : { clock: deps.clock };
+  try {
+    if (tool === "resolve") return await runMainnetResolveForTest(args, { constants, env, journal, copy, deploymentId, lock, ...clock, out });
+    return await runMainnetRaiseCapForTest(args, {
+      constants,
+      env,
+      journal,
+      lock,
+      out,
+      copy,
+      deploymentId,
+      requireMarkedJournal: true,
+      ...(deps.transportOf === undefined ? {} : { transportOf: deps.transportOf }),
+      ...clock,
+    });
+  } finally {
+    await journal.close().catch(() => {});
+  }
+}
+
+if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const out: CliOutput = { stdout: (text) => process.stdout.write(text), stderr: (text) => process.stderr.write(text) };
+  const fatal = (): void => {
+    process.stderr.write("evm-facilitator-mainnet: internal_error\n");
+    process.exit(1);
+  };
+  process.on("uncaughtException", fatal);
+  process.on("unhandledRejection", fatal);
+  // 本番の束だけ（差し替えの口は無い）。lock と journal を閉じた後は自然に終わる。
+  void runMainnetToolCli(process.argv.slice(2), process.env, out).then((code) => {
+    process.exitCode = code;
+  });
 }

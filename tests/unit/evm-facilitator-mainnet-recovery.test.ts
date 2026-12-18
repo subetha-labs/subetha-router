@@ -236,20 +236,37 @@ describe("止まった所ごと: 送らずに、十分な証拠で決めるか�
         return w.stub.calls.slice(first).filter((c) => c.method === "eth_getTransactionCount").length > 2 ? 1n : 0n;
       },
     });
-    expect(await startError(w)).toBe("signer_nonce_unexplained");
+    // P-T11: receipt の無い取引の nonce の進み（次の観測で receipt が見えれば変わり得る）は `signer_nonce_unreceipted`（起動しないことは同じ）。
+    expect(await startError(w)).toBe("signer_nonce_unreceipted");
     expect(w.journal.records.length).toBe(2);
   });
 
   test("未解決が保留のままでも、chain の nonce が journal の次の nonce を越えていれば起動しない", async () => {
     // 意図は nonce 0（次は 1）、receipt は結び付かない（別の署名者）、latest = pending = 2。
     const { w } = scene({ receipt: { from: "0x9999999999999999999999999999999999999999" }, chainNonce: 2n, balance: DEFAULT_BALANCE - COST });
+    // P-T11: journal が説明できる上限（次の nonce）を越えた進みは、receipt が無くても確かめた食い違い（最初の観測でも恒久の理由）。
     expect(await startError(w)).toBe("signer_nonce_unexplained");
     expect(w.journal.records.length).toBe(2);
   });
 
-  test("署名者の nonce が、自分の receipt 無しに進んだ → 起動しない（`signer_nonce_unexplained`）、行 0、送信 0", async () => {
-    const { w } = scene({ receipt: "none", chainNonce: 1n });
+  // P-T11（R-j 4 回目）: 上限の内の pending < latest は遅れた provider の観測 → 一時の `signer_nonce_lagging`（最後の確かめと同じ扱い）。
+  test("receipt の無い未解決: 最初の観測で pending < latest（上限の内）→ 一時の `signer_nonce_lagging`", async () => {
+    const { w } = scene({ receipt: "none", chainNonce: 0n });
+    w.oracle.nonceAnswers.set("latest", "0x1");
+    w.oracle.nonceAnswers.set("pending", "0x0");
+    expect(await startError(w)).toBe("signer_nonce_lagging");
+  });
+
+  test("receipt の無い未解決: 最初の観測で latest が journal の次の nonce を越え、pending < latest → 恒久の `signer_nonce_unexplained`（上限が先）", async () => {
+    const { w } = scene({ receipt: "none", chainNonce: 0n });
+    w.oracle.nonceAnswers.set("latest", "0x2");
+    w.oracle.nonceAnswers.set("pending", "0x0");
     expect(await startError(w)).toBe("signer_nonce_unexplained");
+  });
+
+  test("署名者の nonce が、自分の receipt 無しに進んだ → 起動しない（`signer_nonce_unreceipted`）、行 0、送信 0", async () => {
+    const { w } = scene({ receipt: "none", chainNonce: 1n });
+    expect(await startError(w)).toBe("signer_nonce_unreceipted");
     expect(w.journal.records.length).toBe(2);
     expect(broadcastsOf(w)).toBe(0);
   });
@@ -265,12 +282,13 @@ describe("止まった所ごと: 送らずに、十分な証拠で決めるか�
 describe("receipt は記録した hash・署名者・block に結び付ける。食い違いは推測で解かない", () => {
   // 記録した hash の receipt が、自分の署名者の別の取引（別の hash）→ 自分の nonce を記録の無い取引が使った。別の署名者の receipt →
   // 自分の取引の receipt は無いのと同じ（nonce の進みを説明しない）。どちらも chain の nonce 1 > 意図の nonce 0 で起動しない（Codex 3 (b)）。
+  // P-T11: 別の署名者の receipt は「自分の receipt が無い」と同じなので `signer_nonce_unreceipted`。自分の署名者の別の取引は確かめた食い違い（`signer_nonce_unexplained`）。
   test.each([
-    ["別の署名者", { from: "0x9999999999999999999999999999999999999999" }],
-    ["別の取引の hash", { hash: `0x${"7b".repeat(32)}` }],
-  ] as Array<[string, ReceiptPatch]>)("%s → 起動しない（`signer_nonce_unexplained`。行 0）", async (_label, patch) => {
+    ["別の署名者", { from: "0x9999999999999999999999999999999999999999" }, "signer_nonce_unreceipted"],
+    ["別の取引の hash", { hash: `0x${"7b".repeat(32)}` }, "signer_nonce_unexplained"],
+  ] as Array<[string, ReceiptPatch, string]>)("%s → 起動しない（%s。行 0）", async (_label, patch, reason) => {
     const { w } = scene({ receipt: patch, chainNonce: 1n, balance: DEFAULT_BALANCE - COST });
-    expect(await startError(w)).toBe("signer_nonce_unexplained");
+    expect(await startError(w)).toBe(reason);
     expect(w.journal.records.length).toBe(2);
   });
 
@@ -557,13 +575,14 @@ describe("receipt は記録した hash・署名者・block に結び付ける。
   });
 
   // Codex 9 (a): `pending` も保留の上限の内（latest ≤ pending ≤ 上限）。
-  test("nonce 0 の receipt が無い、latest = 0・pending = 1 → 起動しない（`signer_nonce_unexplained`）", async () => {
+  // P-T11: receipt の無い取引の後の pending（次の観測で変わり得る）は `signer_nonce_unreceipted`。
+  test("nonce 0 の receipt が無い、latest = 0・pending = 1 → 起動しない（`signer_nonce_unreceipted`）", async () => {
     const { w } = scene({ receipt: "none", chainNonce: 0n });
     w.oracle.nonceAnswers.set("pending", "0x1");
-    expect(await startError(w)).toBe("signer_nonce_unexplained");
+    expect(await startError(w)).toBe("signer_nonce_unreceipted");
   });
   // Codex 10 should-fix 1: 最初の観測（receipt の無い取引を保留にする時）も latest ≤ pending ≤ 上限。
-  test("nonce 0 の receipt が無い、最初の観測が latest = 0・pending = 1、後の観測が (0, 0) → 起動しない（`signer_nonce_unexplained`）", async () => {
+  test("nonce 0 の receipt が無い、最初の観測が latest = 0・pending = 1、後の観測が (0, 0) → 起動しない（`signer_nonce_unreceipted`）", async () => {
     const { w } = scene({ receipt: "none", chainNonce: 0n });
     const answers = w.oracle.nonceAnswers;
     const pendingAfterReceipt = (): number => {
@@ -574,13 +593,19 @@ describe("receipt は記録した hash・署名者・block に結び付ける。
     answers.has = (k: string) => k === "pending";
     // この読み取り（呼ばれた後に数える）が receipt の後の最初の pending なら 1、ほかは 0。
     answers.get = () => (pendingAfterReceipt() === 1 ? "0x1" : "0x0");
-    expect(await startError(w)).toBe("signer_nonce_unexplained");
+    expect(await startError(w)).toBe("signer_nonce_unreceipted");
   });
 
-  test("latest = 1・pending = 0（pending が latest より小さい）→ 起動しない", async () => {
+  // P-T11（R-j 4 回目）: journal の上限の内の pending < latest は、遅れた provider の観測（2 つの読み取りは別々）。起動はしないが一時の
+  // `signer_nonce_lagging`（以前は `signer_nonce_unexplained` を期待していた。名前のある期待の変更）。次の観測 (1, 1) で起動する。
+  test("latest = 1・pending = 0（pending が latest より小さい）→ 起動しない（一時の `signer_nonce_lagging`）。遅れが直った (1, 1) で起動する", async () => {
     const { w } = scene({ receipt: {}, chainNonce: 1n, balance: DEFAULT_BALANCE - COST, used: true });
     w.oracle.nonceAnswers.set("pending", "0x0");
-    expect(await startError(w)).toBe("signer_nonce_unexplained");
+    expect(await startError(w)).toBe("signer_nonce_lagging");
+    expect(w.journal.records.length).toBe(2);
+    w.oracle.nonceAnswers.delete("pending");
+    await run(w);
+    expect(rowsOf(w, "settled").length).toBe(1);
   });
 
   // Codex 9 (b): 欄があって形の違う数量（先頭の 0 など）は食い違い。欄が無い時だけ読めない。
@@ -786,16 +811,33 @@ describe("receipt は記録した hash・署名者・block に結び付ける。
     expect(await f.settle(paid())).toEqual({ status: 200, body: { success: true, transaction: TX, network: NETWORK, payer: expect.any(String) } });
   });
 
+  // P-T11: 記録した receipt が今は見えない（次の観測で戻り得る）は `receipt_missing`。見えて記録と違うは `receipt_changed`（起動しないことは同じ）。
   test.each([
-    ["receipt が消えた（載り直し）", "none" as const],
-    ["別の block に載り直した", { blockNumber: 30_000_000n - 1n }],
-    ["実費が変わった", { gasUsed: 81_000n }],
-    ["結果が変わった", { status: "0x0" as const }],
-  ])("記録した結果が変わった（%s）→ 起動しない（`receipt_changed`）", async (_label, receipt) => {
+    ["receipt が消えた（載り直し）", "none" as const, "receipt_missing"],
+    ["別の block に載り直した", { blockNumber: 30_000_000n - 1n }, "receipt_changed"],
+    ["実費が変わった", { gasUsed: 81_000n }, "receipt_changed"],
+    ["結果が変わった", { status: "0x0" as const }, "receipt_changed"],
+  ])("記録した結果が変わった（%s）→ 起動しない（%s）", async (_label, receipt, reason) => {
     const s = signer();
     const probe = world({ s });
     const { w } = scene({ s, rows: (x) => settledRows(x, probe.chain.head()), receipt, chainNonce: 1n, balance: DEFAULT_BALANCE - COST });
-    expect(await startError(w)).toBe("receipt_changed");
+    expect(await startError(w)).toBe(reason);
+  });
+
+  // P-T11（R-j 4 回目）: 記録した receipt の費用の証拠が欠けた・読めない形（次の観測で揃い得る）は一時の `receipt_incomplete`。
+  // 読めて違う値（上の「実費が変わった」・L1 の分が予約を超える）は `receipt_changed` のまま。
+  test.each([
+    ["L1 の欄が無い", (r: Record<string, unknown>) => void delete r["l1Fee"], "receipt_incomplete"],
+    ["L1 の欄が数でない", (r: Record<string, unknown>) => void (r["l1Fee"] = "abc"), "receipt_incomplete"],
+    ["`gasUsed` の形が違う（`0x00`）", (r: Record<string, unknown>) => void (r["gasUsed"] = "0x00"), "receipt_incomplete"],
+    ["L1 の分が予約を超える（読めて違う）", (r: Record<string, unknown>) => void (r["l1Fee"] = `0x${(10n ** 18n).toString(16)}`), "receipt_changed"],
+  ] as Array<[string, (r: Record<string, unknown>) => void, string]>)("記録した receipt: %s → 起動しない（%s）", async (_label, edit, reason) => {
+    const s = signer();
+    const probe = world({ s });
+    const { w } = scene({ s, rows: (x) => settledRows(x, probe.chain.head()), receipt: {}, chainNonce: 1n, balance: DEFAULT_BALANCE - COST });
+    edit(w.send.receipts.get(TX) as Record<string, unknown>);
+    expect(await startError(w)).toBe(reason);
+    expect(w.journal.records.length).toBe(4);
   });
 
   test("記録した成功の receipt の `AuthorizationUsed` が別の authorization の nonce（支払いの log は同じ）→ 起動しない（`receipt_changed`）", async () => {

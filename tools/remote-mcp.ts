@@ -31,6 +31,7 @@ import { buildServer, sourceOfRequest } from "../src/mcp/server.js";
 import { startListening, type Listening } from "../tests/fixtures/loopback.js";
 import { diagnosticsChildEnvOf } from "./router-diagnostics.js";
 import { facilitatorEnvSelectsMainnet, networkListSelectsMainnet } from "../src/shared/self-facilitator.js";
+import { FACILITATOR_PERMANENT_ADVICE, FACILITATOR_STARTUP_REASONS, facilitatorStartupReasonOf, type FacilitatorPermanentReason, type FacilitatorStartupReason } from "./evm-facilitator-startup-reasons.js";
 import { HOSTED_HANDOVER, hostedHandoverOf, HOSTED_EXACT, HOSTED_EXACT_ETH_PRICE_AT_ENV, HOSTED_EXACT_ETH_PRICE_ENV, baseFacilitatorOf, subethaExactOf, hostedExactOf, INBOUND, OUTBOUND_X402, RAILS_ACTIVATION, routerConfigOf, subethaFacilitatorUrlOf, type RailsActivation, MAINNET_PUBLIC, MAINNET_PUBLIC_REFUSED_ENTRY, mainnetPublicConfigOf, RAILS_NONE, EVM_CHAINS_ENV, EVM_FACILITATOR_URL_ENV, EVM_PROVIDER_PAYTO_ENV, EVM_TESTNET_CHAINS, EVM_TESTNETS, evmOf, evmProviderUrlEnvOf, evmTestnetsConfigOf, HOSTED_EVM_CHAINS, type EvmTestnetChain, type HostedEvmChain, EVM_MATRIX_ACTIVATION } from "./remote-mcp-config.js";
 import { activationToEnv, MAINNET_WITNESS_ENV, railsChildEnvOf, railsOptionsOf, railsProvidersOf, railsReceiversOf } from "./rails-entry.js";
 import { connect as netConnect } from "node:net";
@@ -980,18 +981,27 @@ export function launcherSelectsMainnet(options: Pick<HostOptions, "mainnetFirstR
  * 足す env は計画の env を上書きしない）。
  * 本番の入口（`start`・`tools/rails-acceptance-run.ts`・`tools/evm-testnets-run.ts`）は渡さない（静的検査で固定する）。
  */
-export async function startHost(
-  options: HostOptions,
-  overrides: {
-    readonly childScriptForTest?: string;
-    readonly childEnvExtraForTest?: Readonly<Record<string, string>>;
-    /** facilitator の子の script と、足す env（計画の env を上書きしない）。試験専用（上と同じ規則）。 */
-    readonly facilitatorScriptForTest?: string;
-    readonly facilitatorEnvExtraForTest?: Readonly<Record<string, string>>;
-    /** drain の上限（ms）。試験専用（上と同じ規則。本番は `DRAIN_TIMEOUT_MS`）。 */
-    readonly drainTimeoutMsForTest?: number;
-  } = {},
-): Promise<RunningHost> {
+/** 起動の試験専用の差し替え（`startHost`・`startMainnetShapeHostForTest`）。本番の入口は渡さない。 */
+export interface HostOverridesForTest {
+  readonly childScriptForTest?: string;
+  readonly childEnvExtraForTest?: Readonly<Record<string, string>>;
+  /** facilitator の子の script と、足す env（計画の env を上書きしない）。試験専用（上と同じ規則）。 */
+  readonly facilitatorScriptForTest?: string;
+  readonly facilitatorEnvExtraForTest?: Readonly<Record<string, string>>;
+  /** drain の上限（ms）。試験専用（上と同じ規則。本番は `DRAIN_TIMEOUT_MS`）。 */
+  readonly drainTimeoutMsForTest?: number;
+  /** mainnet の形の facilitator の子を立て直す間隔（ms）。試験専用（本番は `MAINNET_FACILITATOR_RESTART_MS`）。 */
+  readonly facilitatorRestartMsForTest?: number;
+}
+
+/** 計画を作れなかった時の固定文（理由の code で選ぶ。値は出さない）。 */
+function planRefusalNoteOf(options: HostOptions, error: unknown): string {
+  const code = error instanceof HostPlanError ? error.code : undefined;
+  const refusal = error instanceof HostPlanError && error.reason !== undefined ? error.reason : "refused";
+  return code === "mainnet" ? `the mainnet public plan was refused (${refusal})` : code === "env" ? "SUBETHA_OUTBOUND_PRIVATE_KEY and SUBETHA_ROUTER_RECEIVER are required." : code === "evm_facilitator" ? "an EVM testnet rail is activated: SUBETHA_EVM_FACILITATOR_KEY, SUBETHA_EVM_FACILITATOR_TOKEN (32+ characters of [A-Za-z0-9_-]), SUBETHA_EVM_FACILITATOR_GAS_CAP_<chainId> for each active chain and SUBETHA_EVM_PROVIDER_PAYTO are required" : options.evmTestnets !== undefined ? "evm testnets config could not be generated (check SUBETHA_EVM_FACILITATOR_URL / SUBETHA_EVM_PROVIDER_URL_<CHAIN> / SUBETHA_EVM_PROVIDER_PAYTO and the loopback bind)" : code === "rails" ? "rails receivers could not be derived (check SUBETHA_ARC_RECEIVER_KEY / SUBETHA_SOLANA_RECEIVER)" : "router config could not be generated (check the rails receivers)";
+}
+
+export async function startHost(options: HostOptions, overrides: HostOverridesForTest = {}): Promise<RunningHost> {
   // 本番の拒否（タスク P-T9a）: mainnet を選ぶ起動は、鍵・ほかの env の値を読む前、子・一時ディレクトリ・listen・送信の前に止める。
   if (launcherSelectsMainnet(options, process.env)) {
     note(LAUNCHER_MAINNET_REFUSAL);
@@ -1001,12 +1011,185 @@ export async function startHost(
   try {
     plan = hostPlanOf(options, process.env);
   } catch (error) {
-    // 固定文のみ（理由の code で選ぶ。値は出さない）。
-    const code = error instanceof HostPlanError ? error.code : undefined;
-    const refusal = error instanceof HostPlanError && error.reason !== undefined ? error.reason : "refused";
-    note(code === "mainnet" ? `the mainnet public plan was refused (${refusal})` : code === "env" ? "SUBETHA_OUTBOUND_PRIVATE_KEY and SUBETHA_ROUTER_RECEIVER are required." : code === "evm_facilitator" ? "an EVM testnet rail is activated: SUBETHA_EVM_FACILITATOR_KEY, SUBETHA_EVM_FACILITATOR_TOKEN (32+ characters of [A-Za-z0-9_-]), SUBETHA_EVM_FACILITATOR_GAS_CAP_<chainId> for each active chain and SUBETHA_EVM_PROVIDER_PAYTO are required" : options.evmTestnets !== undefined ? "evm testnets config could not be generated (check SUBETHA_EVM_FACILITATOR_URL / SUBETHA_EVM_PROVIDER_URL_<CHAIN> / SUBETHA_EVM_PROVIDER_PAYTO and the loopback bind)" : code === "rails" ? "rails receivers could not be derived (check SUBETHA_ARC_RECEIVER_KEY / SUBETHA_SOLANA_RECEIVER)" : "router config could not be generated (check the rails receivers)");
+    note(planRefusalNoteOf(options, error));
     process.exit(2);
   }
+  return runHost(plan, options, overrides);
+}
+
+/** 試験の入口の拒否の固定文（試験の束が無い・本番の束・mainnet の branch でない）。 */
+export const MAINNET_SHAPE_HOST_TEST_REFUSAL = "the mainnet shape host test entry needs a test-only deployment bundle with a mainnet shape (the production bundle is refused)";
+
+/**
+ * **試験の入口だけ**（タスク P-T11。設計 §6）: 試験用の束（mainnet の形を持つ。`tests/fixtures/` だけが作る）で、mainnet の branch の計画を作り、
+ * 本番と同じ組み立て（`runHost`: facilitator の子の見守りと立て直し・回復だけの状態・運用者の口を先に・drain）で起動する。
+ * 入口の本番の拒否（`launcherSelectsMainnet`）は通らない代わりに、束が無い・本番の束・mainnet の形の無い束・mainnet の branch でない呼び出しを、
+ * env を読む前・子を作る前に拒む（計画も本番の束を `production_bundle` で拒む）。本番の入口（`start`）はこの関数を呼ばない（静的検査で固定する）。
+ * 本物の RPC への transport はどこにも無い（子は試験の fixture が渡す）。
+ */
+export async function startMainnetShapeHostForTest(options: HostOptions, overrides: HostOverridesForTest = {}): Promise<RunningHost> {
+  const bundle = options.deploymentConstantsForTest;
+  if (bundle === undefined || bundle === PRODUCTION_DEPLOYMENT_CONSTANTS || bundle.mainnetShape === undefined || options.mainnetPublic !== true) {
+    note(MAINNET_SHAPE_HOST_TEST_REFUSAL);
+    process.exit(2);
+  }
+  let plan: HostPlan;
+  try {
+    plan = hostPlanOf(options, process.env);
+  } catch (error) {
+    note(planRefusalNoteOf(options, error));
+    process.exit(2);
+  }
+  if (plan.mainnet === undefined) {
+    note(MAINNET_SHAPE_HOST_TEST_REFUSAL);
+    process.exit(2);
+  }
+  return runHost(plan, options, overrides);
+}
+
+/** mainnet の形の facilitator の子を立て直す間隔（ms。設計 §6「facilitator だけを決めた間隔で立て直す」）。 */
+export const MAINNET_FACILITATOR_RESTART_MS = 5_000;
+
+/** mainnet の形の facilitator の子の見守り（`superviseMainnetFacilitator`）。 */
+export interface MainnetFacilitatorSupervisor {
+  /** 最初の起動の試み（成功でも失敗でも解ける。Router の起動はこれを待たない）。 */
+  readonly firstAttempt: Promise<void>;
+  /** 今動いている子（無ければ `undefined`）。 */
+  current(): Listening | undefined;
+  /** 起動を試みた回数。 */
+  attempts(): number;
+  /** 立て直しをやめる（動いている子・起動中の試みはそのまま。片付けは呼ぶ側）。 */
+  halt(): void;
+  /**
+   * 立て直しをやめ、起動中の試みがあればその結果を `deadlineAt` まで待ち、動いている子（その試みで立った子を含む）を `drain` で止めて結果を返す。
+   * 子が無ければ true。起動中の試みが期限までに終わらなければ false（呼ぶ側の片付けが取り消す）。止め始めた後に drain で止めていない子が自分で
+   * 落ちたら false（静止を確かめられない）。
+   */
+  stop(drain: (child: Listening) => Promise<boolean>, deadlineAt: number): Promise<boolean>;
+}
+
+/** 一時の理由で立て直す間隔の上限（ms。`MAINNET_FACILITATOR_RESTART_MS` から倍にしてここで止める。約 5 分）。 */
+export const MAINNET_FACILITATOR_RESTART_MAX_MS = 300_000;
+
+/**
+ * 子の出力の行（`evm-facilitator: <文>` か `evm-facilitator-mainnet: <文>`）から、facilitator の側の分類（`FACILITATOR_STARTUP_REASONS`）にある理由を探す。
+ * 見つからなければ `unrecognized`（一時として扱う）。返すのは閉じた一覧の語だけ（子の文は返さない）。
+ */
+export function mainnetFacilitatorReasonOf(output: string): FacilitatorStartupReason | "unrecognized" {
+  for (const line of output.split("\n")) {
+    const match = /^evm-facilitator(?:-mainnet)?: (.*)$/.exec(line);
+    if (match === null) continue;
+    const reason = facilitatorStartupReasonOf(match[1]!);
+    if (reason !== undefined) return reason;
+  }
+  return "unrecognized";
+}
+
+/**
+ * mainnet の形の facilitator の子の見守り（設計 §6、タスク P-T11）。facilitator が立たない（listen の前に落ちる）・途中で落ちる時は、入口も Router の子も
+ * 止めず、**新しいプロセス**で立て直す（送り直しはしない: 新しいプロセスは journal から復旧するだけで、送る口は facilitator が決める）。
+ * 準備ができていない・上限を使い切った facilitator は、動いたまま verify を 503 で断る（Router は購入ごとにその応答で決済の前に断る）。
+ * 立て直すかは facilitator の側の分類（`FACILITATOR_STARTUP_REASONS`）だけで決める:
+ * - 恒久の理由: 立て直しをやめ、その理由の運用者の作業（`FACILITATOR_PERMANENT_ADVICE`）を示す固定の 1 行
+ * - 一時の理由と知らない出力: `restartMs` から倍にして `maxRestartMs` まで待って立て直す（listen できたら最初の間隔に戻る）。試みごとに理由の語を載せた固定の 1 行
+ * 落ちた子は `release` で参照を放す。出力は固定の文と閉じた一覧の語だけ（子の出力は出さない）。
+ * 止め始めた後（`halt` の後）に、drain で止めていない子が自分で落ちたら、その停止は失敗として `stop` が false を返す（静止を確かめられない）。
+ */
+export function superviseMainnetFacilitator(deps: {
+  readonly spawn: () => Promise<Listening>;
+  readonly restartMs: number;
+  readonly maxRestartMs?: number;
+  readonly note: (message: string) => void;
+  readonly release?: (child: Listening) => void;
+}): MainnetFacilitatorSupervisor {
+  let stopped = false;
+  let child: Listening | undefined;
+  let draining: Listening | undefined;
+  let lostWhileStopping = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let inFlight: Promise<void> | undefined;
+  let count = 0;
+  const maxRestartMs = deps.maxRestartMs ?? MAINNET_FACILITATOR_RESTART_MAX_MS;
+  let nextDelayMs = deps.restartMs;
+  const recoveryOnly = "the Router keeps running in recovery-only mode (new purchases are refused before settle)";
+  const retry = (what: string, output: string): void => {
+    if (stopped) return;
+    const reason = mainnetFacilitatorReasonOf(output);
+    if (reason !== "unrecognized" && FACILITATOR_STARTUP_REASONS[reason] === "permanent") {
+      stopped = true;
+      deps.note(`mainnet facilitator: not restarting (${reason}); operator action required: ${FACILITATOR_PERMANENT_ADVICE[reason as FacilitatorPermanentReason]}; ${recoveryOnly}`);
+      return;
+    }
+    const delayMs = nextDelayMs;
+    nextDelayMs = Math.min(delayMs * 2, maxRestartMs);
+    deps.note(`mainnet facilitator: ${what} (${reason}); ${recoveryOnly}; restarting in ${String(delayMs)} ms`);
+    timer = setTimeout(() => {
+      timer = undefined;
+      inFlight = attempt();
+    }, delayMs);
+  };
+  const attempt = async (): Promise<void> => {
+    if (stopped) return;
+    count += 1;
+    let started: Listening;
+    try {
+      started = await deps.spawn();
+    } catch (failure) {
+      // 止め始めた後に、起動中の立て直しが listen の前に落ちた: その停止も失敗（drain の complete にしない）。
+      if (stopped) lostWhileStopping = true;
+      // 起動の失敗の文（子の出力を含む）は、閉じた一覧との照合にだけ使う。出さない（出すのは一覧の語と固定の文だけ）。
+      retry("could not start", failure instanceof Error ? failure.message : "");
+      return;
+    }
+    // 止めている途中に立った子も今の子にする（`stop` が drain する。ここでは止めない）。
+    child = started;
+    if (!stopped) {
+      nextDelayMs = deps.restartMs;
+      deps.note(`mainnet facilitator: listening on port ${String(started.port)}`);
+    }
+    void started.exited.then(() => {
+      if (child === started) child = undefined;
+      // 止め始めた後に、drain で止めていない子が落ちた: その停止は失敗（drain の complete にしない）。
+      if (stopped && draining !== started) lostWhileStopping = true;
+      deps.release?.(started);
+      retry("exited", started.stderr());
+    });
+  };
+  const halt = (): void => {
+    stopped = true;
+    if (timer !== undefined) clearTimeout(timer);
+    timer = undefined;
+  };
+  inFlight = attempt();
+  return {
+    firstAttempt: inFlight,
+    current: () => child,
+    attempts: () => count,
+    halt,
+    stop: async (drain, deadlineAt) => {
+      halt();
+      const pendingAttempt = inFlight;
+      if (pendingAttempt !== undefined) {
+        let expire: ReturnType<typeof setTimeout> | undefined;
+        const timedOut = await Promise.race([
+          pendingAttempt.then(() => false),
+          new Promise<boolean>((resolve) => (expire = setTimeout(() => resolve(true), Math.max(0, deadlineAt - Date.now())))),
+        ]);
+        if (expire !== undefined) clearTimeout(expire);
+        if (timedOut) return false;
+      }
+      if (lostWhileStopping) return false;
+      const running = child;
+      if (running === undefined) return true;
+      draining = running;
+      const drained = await drain(running);
+      return drained && !lostWhileStopping;
+    },
+  };
+}
+
+/** 計画から子を起動して入口を開く（`startHost` と試験の入口 `startMainnetShapeHostForTest` の共通の続き）。 */
+async function runHost(plan: HostPlan, options: HostOptions, overrides: HostOverridesForTest): Promise<RunningHost> {
 
   /**
    * 子の所有と片付け（H-4 のレビュー）: signal の handler と取り消し（`lifecycle`）は **子を起動する前に** 入れる。
@@ -1045,12 +1228,17 @@ export async function startHost(
     if (!shuttingDown) {
       shuttingDown = true;
       if (message !== undefined) note(message);
-      lifecycle.abort();
+      // mainnet の形: facilitator の立て直しを先にやめる（片付けの間に新しい子を作らない）。
+      mainnetSupervisor?.halt();
       drain.close();
       http?.close();
+      // mainnet の形: Router の子を、起動中・動いている facilitator より先に止める（取り消しの前。起動中の facilitator はその後で取り消すか止める）。
+      if (mainnetSupervisor !== undefined && routerChild !== undefined) await routerChild.stop().catch(() => {});
+      lifecycle.abort();
       await Promise.allSettled([...pending]);
-      // Router の子（後に起動した）を先に、facilitator を後に止める（終了を待ってから次）。
-      for (const child of [...owned].reverse()) await child.stop().catch(() => {});
+      // Router の子を先に、facilitator（立て直した子を含む）を後に止める（終了を待ってから次）。testnet は今までどおり（後に起動した Router の子が先）。
+      const order = routerChild === undefined ? [...owned].reverse() : [routerChild, ...[...owned].reverse().filter((child) => child !== routerChild)];
+      for (const child of order) await child.stop().catch(() => {});
       if (finalLine !== undefined) note(`${finalLine} ${runId}`);
       process.exit(code);
     }
@@ -1062,6 +1250,8 @@ export async function startHost(
   const expectedExits = new Set<Listening>();
   let routerChild: Listening | undefined;
   let facilitatorChild: Listening | undefined;
+  /** mainnet の形の facilitator の見守り（計画が facilitator を持つ時だけ）。 */
+  let mainnetSupervisor: MainnetFacilitatorSupervisor | undefined;
   /** 子を残りの時間まで drain させて止める。固定の行 `<label> drain: complete` を SIGTERM の後に出して exit 0 で終わったときだけ true。 */
   const drainChild = async (child: Listening, label: string, deadline: number): Promise<boolean> => {
     expectedExits.add(child);
@@ -1072,6 +1262,8 @@ export async function startHost(
   const drainThenShutdown = async (): Promise<void> => {
     if (draining || shuttingDown) return;
     draining = true;
+    // mainnet の形: drain の間は facilitator を立て直さない。
+    mainnetSupervisor?.halt();
     const deadline = Date.now() + drainTimeoutMs;
     drain.close();
     http?.close();
@@ -1085,7 +1277,12 @@ export async function startHost(
     // Router の子 → facilitator の順に、それぞれ残りの時間まで drain させる（facilitator は Router の子の終了の後: 進行中の settle が使い得る）。
     const routerDrained = routerChild === undefined ? true : await drainChild(routerChild, "router", deadline);
     if (shuttingDown) return;
-    const facilitatorDrained = facilitatorChild === undefined ? true : await drainChild(facilitatorChild, "facilitator", deadline);
+    const facilitatorDrained =
+      mainnetSupervisor !== undefined
+        ? await mainnetSupervisor.stop((child) => drainChild(child, "facilitator", deadline), deadline)
+        : facilitatorChild === undefined
+          ? true
+          : await drainChild(facilitatorChild, "facilitator", deadline);
     if (shuttingDown) return;
     const complete = routerDrained && facilitatorDrained;
     await shutdown(complete ? 0 : 1, undefined, complete ? "drain: complete" : "drain: timeout");
@@ -1150,12 +1347,34 @@ export async function startHost(
     note(`evm facilitator: listening on port ${facilitator.port} (${plan.facilitator.networks.join(",")})`);
   }
 
+  /**
+   * mainnet の形（設計 §6、タスク P-T11）: facilitator の子は Router の子より先に立てようとするが、**立つこと・準備ができていることを Router の起動の条件に
+   * しない**。最初の試みの結果（listen した・listen の前に落ちた）を待ってから Router の子へ進む（成否は問わない）。落ちた・立たない facilitator は
+   * 見守りが決めた間隔で新しいプロセスに立て直す（入口も Router の子も止めない）。facilitator が使えない計画（gas の鍵・送信の RPC が無い）は子を作らない。
+   */
+  const mainnetFacilitator = plan.mainnet?.facilitator;
+  if (mainnetFacilitator !== undefined) {
+    mainnetSupervisor = superviseMainnetFacilitator({
+      spawn: () => spawnChild(overrides.facilitatorScriptForTest ?? mainnetFacilitator.script, { ...(overrides.facilitatorEnvExtraForTest ?? {}), ...mainnetFacilitator.env }, FACILITATOR_LISTEN_TIMEOUT_MS, "the mainnet facilitator", false),
+      restartMs: overrides.facilitatorRestartMsForTest ?? MAINNET_FACILITATOR_RESTART_MS,
+      note,
+      // 落ちた facilitator の子の参照を放す（立て直しのたびに `owned` が増え続けない）。
+      release: (child) => {
+        const index = owned.indexOf(child);
+        if (index !== -1) owned.splice(index, 1);
+      },
+    });
+    await mainnetSupervisor.firstAttempt;
+  } else if (plan.mainnet?.facilitatorUnavailable !== undefined) {
+    note(`mainnet facilitator: not configured (${plan.mainnet.facilitatorUnavailable}); the Router runs in recovery-only mode (new purchases are refused before settle)`);
+  }
+
   let router: Listening;
   try {
     // 起動待ちは 120 秒: 子の Router は listen の前に Solana の起動時の検査（`/supported`・ATA、各 10 秒まで）、MPP 送信のプロファイルごとの Tempo の probe（各 6 秒まで、最大 3 本）、
     // journal の replay を行う。上限に達すると子は殺され、入口は固定文で止まる。
-    // 終了を見るのは facilitator があるときだけ（無いときは今までと同じ: Router の子が落ちても入口は残る）。
-    router = await spawnChild(overrides.childScriptForTest ?? plan.childScript, { ...(overrides.childEnvExtraForTest ?? {}), ...plan.childEnv, ROUTER_CONFIG_PATH: configPath }, 120_000, "the Router", facilitator !== undefined);
+    // 終了を見るのは facilitator があるときと mainnet の計画（無いときは今までと同じ: Router の子が落ちても入口は残る）。
+    router = await spawnChild(overrides.childScriptForTest ?? plan.childScript, { ...(overrides.childEnvExtraForTest ?? {}), ...plan.childEnv, ROUTER_CONFIG_PATH: configPath }, 120_000, "the Router", facilitator !== undefined || plan.mainnet !== undefined);
   } catch {
     // 固定文のみ（起動失敗の例外は子プロセスの出力を丸ごと含む）。原因は Router を単体で起動して調べる。
     return startupFailed("could not start the Router");
@@ -1222,7 +1441,8 @@ export async function startHost(
   if (shuttingDown) return shutdown(0);
   ready = true;
   note(`subetha-router remote MCP on ${bound.address}:${bound.port}/mcp (inbound payer: the caller's own key)`);
-  return { mcpPort: bound.port, mcpAddress: bound.address, routerPort: router.port, journalPath, ...(facilitator === undefined ? {} : { facilitatorPort: facilitator.port }), stop: () => void shutdown(0) };
+  const facilitatorPort = facilitator?.port ?? mainnetSupervisor?.current()?.port;
+  return { mcpPort: bound.port, mcpAddress: bound.address, routerPort: router.port, journalPath, ...(facilitatorPort === undefined ? {} : { facilitatorPort }), stop: () => void shutdown(0) };
 }
 
 /** 公開の入口: 多レールは定数 `RAILS_ACTIVATION`（G-4 で両方 true）、0.0.0.0、`PORT`（既定 8787）、journal は固定パス。 */

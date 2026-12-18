@@ -2,7 +2,7 @@
 
 対象: `SUBETHA_MAINNET_PUBLIC=1` の branch（`tools/remote-mcp.ts`、タスク P-T10）で動かす、Base の USDC の 1 つの口（入口の名前 `usdc`、署名を返す形）と、その受信の自前の facilitator（`tools/evm-facilitator-mainnet.ts`）。設計は `docs/mainnet-public-i1-design.md`、記録の書式は `docs/mainnet-public-i1-records.md`。
 
-**今の状態**: 入口の本番の拒否（`launcherSelectsMainnet`）と Router の子の拒否は残っている。外すのは P-T13（オーナーの承認）。facilitator の子を立てて見張る組み立ては P-T11。この文書は、それらが入った後の手順を先に決めておくもの。手順の中の値（鍵・token・RPC の URL）はこの文書にもログにも書かない。
+**今の状態**: 入口の本番の拒否（`launcherSelectsMainnet`）と Router の子の拒否は残っている。外すのは P-T13（オーナーの承認）。facilitator の子を立てて見張り、落ちたら立て直す組み立ては P-T11 で入った（試験の束でだけ動く。§1）。この文書は、それらが入った後の手順を先に決めておくもの。手順の中の値（鍵・token・RPC の URL）はこの文書にもログにも書かない。
 
 ## 1. 起動側の env（root だけが読める env のファイル）
 
@@ -31,7 +31,17 @@
 
 Router の mainnet の読み込みが拒む env（`src/config-mainnet.ts` の `isMainnetForbiddenEnvName` の一覧: SubEtha・`subetha-exact`・84532 の受信の facilitator・MPP の受信・Solana の RPC・MPP と Solana の送信の鍵・Tempo の RPC・`SUBETHA_RAILS_ACTIVATION`・`ROUTER_CANONICAL_BASE_URL`）も、起動側の env に名前があるだけで計画を作らない（`other_branch_env`。子へ渡さずに捨てることはしない）。一覧は 1 か所だけにある。
 
-**facilitator が使えない起動**: gas の鍵（`SUBETHA_MAINNET_GAS_KEY`）か送信の RPC（`SUBETHA_MAINNET_SEND_RPC_URL`）が無い時、計画は Router だけで作る（`facilitatorUnavailable` = `gas_key_missing` / `send_rpc_missing`）。Router の子（回復・見届け・返金の運用者の口）は立ち、新しい決済は facilitator の不在で断る。与えた値どうしの食い違い（鍵が同じ・署名者の違い・token の重なり・同じ RPC の host・形の違う値）は、facilitator が使えない時も拒む。facilitator の子を立てて見張るのは P-T11。
+**facilitator が使えない起動**: gas の鍵（`SUBETHA_MAINNET_GAS_KEY`）か送信の RPC（`SUBETHA_MAINNET_SEND_RPC_URL`）が無い時、計画は Router だけで作る（`facilitatorUnavailable` = `gas_key_missing` / `send_rpc_missing`）。Router の子（回復・見届け・返金の運用者の口）は立ち、新しい決済は facilitator の不在で断る。与えた値どうしの食い違い（鍵が同じ・署名者の違い・token の重なり・同じ RPC の host・形の違う値）は、facilitator が使えない時も拒む。
+
+**facilitator の子（P-T11）**: 入口は facilitator の子を Router の子より先に立てるが、その成否・準備（`/ready`）を起動の条件にしない。listen の前に落ちた・途中で落ちた時は、入口と Router の子は動いたまま（回復だけの状態: 新しい購入は決済の前に `source_verify_unavailable` で断り、取り直し・背景の見届け・見届けと返金の運用者の口は動く）。立て直すかは facilitator の側の分類（`tools/evm-facilitator-startup-reasons.ts` の `FACILITATOR_STARTUP_REASONS`。facilitator の 2 つのモジュールの起動の断りの理由の全て）だけで決める。標準エラーの行は理由の語だけを載せる（子の文は出さない）。
+- **一時の理由**（chain・RPC・ファイルの観測で、次の読み取りでは変わり得る: `preflight_rpc_unavailable`（読めない答えと、実装・proxy・domain の形の違う答え）・`l1_fee_form_unavailable`（手数料の形が読めない・形の違う答え）・`recovery_unavailable`・`receipt_missing`（記録した receipt が今は見えない）・`receipt_incomplete`（記録した receipt の費用の証拠が欠けた・読めない形）・`signer_nonce_lagging`（journal の上限の内で pending < latest: 遅れた provider）・`signer_nonce_unreceipted`（receipt の無い取引の後に署名者の nonce が進んだ）・`journal_unavailable` など。知らない出力は `unrecognized`）: `mainnet facilitator: could not start (<語>)` / `mainnet facilitator: exited (<語>)` と `restarting in <ms> ms` の 1 行を出し、facilitator だけを新しいプロセスで立て直す。間隔は 5 秒から倍にして約 5 分（300 秒）で頭打ち、listen できたら 5 秒に戻る。立て直しは断った購入を送り直さない。戻れば `mainnet facilitator: listening on port …` を出し、次の購入から通る。
+- **恒久の理由**（立て直しても変わらない）: `mainnet facilitator: not restarting (<語>); operator action required: <作業>` の 1 行を出して立て直しをやめる（入口と Router の子は回復だけの状態のまま）。その作業の後で入口ごと立て直す。作業の文は理由ごとに決まっている:
+  - 決まった設定の拒否（`mainnet_env_invalid`・`deployment_id_invalid`・`signer_not_fresh`・`gas_signer_mismatch`・`mainnet_bundle_mismatch`・`facilitator_mainnet_refused`・chain の形を読めて承認した値と違う `preflight_chain_id`/`preflight_proxy`/`preflight_implementation`/`preflight_domain`/`l1_fee_form_unverified` など）: 設定・束・鍵を直す、または chain の形を調べる。
+  - 残る journal の状態: 退役 `gas_balance_unexplained`（新しい署名者と journal。§7）、印と控え `journal_mark_mismatch`（journal と控えのパスを確かめる）・`journal_copy_mismatch`・`journal_copy_missing`（運用者の戻しの手順）、古い形式 `journal_old_format`。
+  - 読み直しでは変わらない journal の食い違い（`gas_funded_over_frame`・`gas_correction_inconsistent`・`journal_malformed`・`journal_transition_invalid`・`journal_gas_cap_invalid`・`journal_cost_unverifiable`・`journal_network_mismatch`）: 入口ごと止め、運用者の戻しの手順。
+  - 確かめた食い違い: `recovery_inconsistent`（記録と chain が食い違う）と `receipt_changed`（記録した結果が chain で変わった）は**止めて調べる**。記録は原因が分かるまで変えない。§5 の解決の道具は未解決の鍵だけを受けるので、記録した結果（`receipt_changed`）には使えない。`signer_nonce_unexplained`（署名者の chain の nonce が記録と合わない。原因は、記録に無い取引が nonce を使った・nonce が journal の次の nonce を越えた、のほか、証拠の提供者の遅れや、解決したが送っていなかった意図のこともある。receipt が無くても同じ）は止めて調べ、未解決の鍵があれば確かめた後でだけ §5 の解決を書く。
+  - lock `facilitator_locked`: 見守りは自分の子の終了を待ってから立て直すので、lock を持つのはほかのプロセス（運用者の道具・別の facilitator）。それを止めてから入口を立て直す。
+準備ができていない（gas の上限を使い切った・署名者の nonce が止まった）facilitator は動いたまま verify を 503 で断るので、立て直しはしない（上限は §5 の道具で、停止中に）。止める時は facilitator の立て直しを止め、Router の子を先に止めてから、起動中の facilitator はその起動を待ち、動いている facilitator と一緒に drain する（その drain の結果が最後の行 `drain: complete` / `drain: timeout` に入る）。止め始めた後に facilitator が自分で落ちた時（Router の子の drain の間を含む。起動中の立て直しが listen の前に落ちた時も）は、静止を確かめられないので `drain: timeout`（exit 1）。
 
 **gas の上限の出どころ**: gas の方針（累計の支出の上限・入れる額の上限・gas の値段と 1 取引の gas の上限・準備の余裕）は、承認した組の定数（`src/deployment-constants.ts` の `STAGE_A_APPROVED.gas`。**仮の値**で P-T13 で出し直す）と、L1 の予約のコードの定数から、facilitator が自分で取る（`mainnetGasPolicyOf`）。env では与えない（testnet の `EVM_FACILITATOR_GAS_CAP_<chainId>` に当たる env は mainnet の形に無い。設計 §6 の「gas の上限の env」はこの形に読み替える）。方針の digest は journal の印（`gas_cap_init.policy`）に書かれ、方針の値が変わった起動は印の違いで断る。記録の上限を上げるのは停止中の `raise-cap` と、オーナーの承認だけ。
 
@@ -85,15 +95,15 @@ Authorization: Bearer <運用者の token>
 
 ## 5. facilitator の未解決の送信と「ほかの取引が使った（未確認）」
 
-- **未解決の送信**: 意図の行（`submit_intent`）があり、結果（`settled`・`reverted`）・中止・運用者の解決が無い鍵。予約の額で gas の累計に数えたまま。facilitator を止めて、送った取引の hash（意図の行の `txHash`）を確定した block で確かめ、receipt があれば次の起動の復旧が結果を書く。receipt が無く、署名者の nonce がその取引の nonce を越えた（ほかの取引で埋まった）ことを確かめた時だけ、停止中に解決を書く:
+- **未解決の送信**: 意図の行（`submit_intent`）があり、結果（`settled`・`reverted`）・中止・運用者の解決が無い鍵。予約の額で gas の累計に数えたまま。入口ごと止めて（facilitator の子だけを止めると見守りが立て直す）、送った取引の hash（意図の行の `txHash`）を確定した block で確かめ、receipt があれば次の起動の復旧が結果を書く。receipt が無く、署名者の nonce がその取引の nonce を越えた（ほかの取引で埋まった）ことを確かめた時だけ、停止中に解決を書く:
 
   ```
   resolve --key <key> --gas-used-wei <確かめた実費、無ければ 0> --reason <原因>
   ```
 
-  **コマンドの入口はまだ無い（P-T11 で足す。保留）**: 操作そのものは `tools/evm-facilitator-mainnet.ts` の `runMainnetResolveForTest` にあるが、`tsx tools/evm-facilitator-mainnet.ts resolve …` として走らせる入口（引数の振り分け）は、この版のファイルに無い。`raise-cap`（`runMainnetRaiseCapForTest`）も同じ。入口ができるまで、mainnet の運用者の解決と上限の補充はできない。
+  **コマンドの入口（P-T11）**: `tsx tools/evm-facilitator-mainnet.ts resolve …` と `tsx tools/evm-facilitator-mainnet.ts raise-cap …`（`runMainnetToolCli`）。facilitator と同じ env の名前（`EVM_FACILITATOR_MAINNET_JOURNAL`・`EVM_FACILITATOR_MAINNET_CHECKPOINT`・`EVM_FACILITATOR_MAINNET_DEPLOYMENT_ID` と鍵などの値）を読み、facilitator と同じ lock（journal の隣の `facilitator.lock`）を取る。facilitator が動いている間は、標準エラーに `evm-facilitator-mainnet: facilitator_locked: another facilitator or raise-cap holds the journal lock` を出して何も書かない。**道具を使う前に入口ごと止める**（drain の `drain: complete <id>` を確かめる）: facilitator の子だけを止めると、入口の見守りが新しい facilitator を立て直し、lock を取り直す。両方の道具とも、印のある journal と、それに合う控え・配置の id だけを受ける（印の無い journal は `journal_mark_mismatch`、控えか配置の id の env が無い時は `journal_copy_missing`、控えが合わない時は `journal_copy_mismatch`）。無い journal は作らない。**この版の入口は本番の束だけを使い、env を 1 つも読む前に `facilitator_mainnet_refused` で拒む**（段階 A の束を入口に渡すのは P-T12）。そのため、まだ mainnet の運用者の解決と上限の補充はできない。また、入れた額・損失の記録（`raise-cap --add-funded-wei`・`--add-loss-wei`）に要る残高の読み取りの transport を入口は作らない（`gas_balance_unavailable`。本番の transport は P-T13）。上限だけを上げる `--add-wei` は残高を読まない。
 
-  結果の確かめ方（入口ができた後）: 成功すると終了の符号 0 で、標準出力に `{"event":"resolved_by_operator","network":"eip155:8453","gasUsedWei":"…"}` の 1 行を出す。失敗は 0 でない符号と、標準エラーに決まった語（`resolve_refused: the key is not unresolved` など）。その後の facilitator の起動が通り、準備の口（`/ready`）が ready を返し、その鍵が未解決として数えられていないこと（journal の最後の行が `resolved_by_operator` で、控えがその行まで進んでいること）を確かめる。
+  結果の確かめ方: 成功すると終了の符号 0 で、標準出力に `{"event":"resolved_by_operator","network":"eip155:8453","gasUsedWei":"…"}` の 1 行を出す。失敗は 0 でない符号と、標準エラーに決まった語（`resolve_refused: the key is not unresolved` など）。その後の facilitator の起動が通り、準備の口（`/ready`）が ready を返し、その鍵が未解決として数えられていないこと（journal の最後の行が `resolved_by_operator` で、控えがその行まで進んでいること）を確かめる。
 
   累計は予約と実費の大きい方を数え続ける（下げない）。その鍵とその nonce は二度と使わない。
 - **`used_elsewhere_unverified`**（起動の復旧の買い手の側）: 自分の取引の記録が無いまま、authorization がほかの取引で使われていた。mainnet ではこれを確定にしない。動いている間の settle は 500 `authorization_used_unmatched` を返す。Router の側の注文は見届けが確定した block の証拠で決める（`source_reconciled` か `source_reconcile_escalated`）。facilitator の側で運用者がすることは、自分の意図の鍵が残っていれば上の「未解決の送信」と同じ手順で閉じることだけ。買い手の支払いの成否を facilitator の記録で決めない。
@@ -171,9 +181,8 @@ Router の診断の符号の一覧（`src/shared/diagnostics.ts` の `DIAG_CODES
 
 ## 11. この版に無いもの
 
-- facilitator の子を立てる・見張る・立て直す組み立て（P-T11）。
 - 本番の拒否を外すこと、実際の RPC への接続、本物の値での起動（P-T13。オーナーの承認）。
-- facilitator の運用者の道具（`resolve`・`raise-cap`）のコマンドの入口（§5。保留、P-T11）。
+- facilitator の運用者の道具（`resolve`・`raise-cap`）の入口に段階 A の束を渡すこと（§5。入口は P-T11 で足したが、本番の束で拒む。P-T12）と、残高の読み取りの transport（P-T13）。
 - 停止を解く道具の証拠の読み手（§6a。P-T13）。
 - 発行して使われなかった・期限切れの authorization の返金の扱い（§7。オーナーの決定待ち）。
 - **持ち越し（未解決）**: 返金の送信の側の読み取り（`readRefundOutbound`）の再利用（P-T5d から持ち越し）。P-T10 では小さな再利用の場所が見つからず、手を付けていない。次に返金か facilitator の復旧を触るタスクで、使い回すか、使い回さない理由を書いて閉じる。

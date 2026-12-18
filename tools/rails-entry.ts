@@ -12,7 +12,7 @@
 import { DEFAULT_SOLANA_RPC_URL, type RouterCapabilities } from "../src/main.js";
 import { readConfigDocument, routerEnvironmentOf } from "../src/config.js";
 import { createRealEvmCapability } from "./real-evm-capability.js";
-import { KNOWN_NETWORKS, knownNetworkOf } from "../src/shared/networks.js";
+import { KNOWN_NETWORKS, knownNetworkOf, type KnownNetwork } from "../src/shared/networks.js";
 import { networkListSelectsMainnet } from "../src/shared/self-facilitator.js";
 import { createRealMppCapability, defaultTempoRpcUrl, TEMPO_MODERATO_CHAIN_ID } from "./real-mpp-capability.js";
 import { createRealSvmCapability } from "./real-svm-capability.js";
@@ -375,9 +375,11 @@ function mainnetWitnessOf(raw: string | undefined): { readonly intervalMs: numbe
 export function mainnetRouterProcessCapabilitiesOf(
   env: Readonly<Record<string, string | undefined>>,
   evidence?: { readonly reader: NonNullable<RouterCapabilities["mainnetEvidence"]>["reader"]; readonly monotonicNow: () => number; readonly sleep?: (ms: number) => Promise<void> },
+  /** network の表（既定は本番の表。84532 の試験の束の Router の子（`tests/fixtures/`）だけが、試験の表を渡す。タスク P-T11）。 */
+  networks: readonly KnownNetwork[] = KNOWN_NETWORKS,
 ): RouterCapabilities {
   const network = (env[X402_OUTBOUND_NETWORK_ENV] ?? "").trim();
-  const entry = knownNetworkOf(KNOWN_NETWORKS, network);
+  const entry = knownNetworkOf(networks, network);
   if (entry === undefined || entry.environment !== "mainnet" || entry.family !== "evm" || !entry.outbound.includes("x402")) throw new ProcessEntryError("x402_network");
   const witness = mainnetWitnessOf(env[MAINNET_WITNESS_ENV]);
   const key = env["SUBETHA_OUTBOUND_X402_KEY"];

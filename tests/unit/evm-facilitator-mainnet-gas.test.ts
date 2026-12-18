@@ -772,12 +772,21 @@ describe("起動: 手数料の形を確かめる、入れた額の枠を超え�
       (o: GasOracleState) => void (o.ecotone = false),
       (o: GasOracleState) => void (o.operatorFeeScalar = 7n),
       (o: GasOracleState) => void (o.operatorFeeConstant = 7n),
-      (o: GasOracleState) => void o.failing.add("isJovian"),
-      (o: GasOracleState) => void o.raw.set("operatorFeeScalar", "0x"),
     ]) {
       const error = await startError({ prepare: ({ oracle }) => prepare(oracle) });
       expect(error).toBeInstanceOf(StartupError);
       expect((error as Error).message).toBe("l1_fee_form_unverified");
+    }
+    // P-T11（R-j 3 回目）: 読めない・形の違う答え（期限・失敗・語でない・真偽でない）は、確かめた違いと分けて一時の `l1_fee_form_unavailable`
+    // （起動しないことは同じ）。この 2 つは以前 `l1_fee_form_unverified` を期待していた（名前のある期待の変更）。
+    for (const prepare of [
+      (o: GasOracleState) => void o.failing.add("isJovian"),
+      (o: GasOracleState) => void o.raw.set("operatorFeeScalar", "0x"),
+      (o: GasOracleState) => void o.raw.set("isJovian", `0x${"0".repeat(63)}2`),
+    ]) {
+      const error = await startError({ prepare: ({ oracle }) => prepare(oracle) });
+      expect(error).toBeInstanceOf(StartupError);
+      expect((error as Error).message).toBe("l1_fee_form_unavailable");
     }
   });
 

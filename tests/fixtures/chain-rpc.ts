@@ -117,12 +117,13 @@ export function upgradedLog(implementation: string, address = STUB_PROXY): StubL
 }
 
 /** `transferWithAuthorization` の成功した取引（`AuthorizationUsed` → `Transfer`）。 */
-export function authorizationTx(input: { readonly label: string; readonly from: string; readonly to: string; readonly value: bigint; readonly nonce: string; readonly status?: "0x1" | "0x0" }): StubTx {
+export function authorizationTx(input: { readonly label: string; readonly from: string; readonly to: string; readonly value: bigint; readonly nonce: string; readonly status?: "0x1" | "0x0"; readonly token?: string }): StubTx {
   const status = input.status ?? "0x1";
+  const token = input.token ?? STUB_PROXY;
   return {
     hash: hashOf(`tx:${input.label}`),
     status,
-    logs: [usedLog(input.from, input.nonce), transferLog(input.from, input.to, input.value)],
+    logs: [usedLog(input.from, input.nonce, token), transferLog(input.from, input.to, input.value, token)],
     marksUsed: status === "0x1" ? [[input.from, input.nonce]] : [],
   };
 }
@@ -171,7 +172,10 @@ export class StubChain {
   readonly label: string;
   readonly firstNumber: bigint;
 
-  constructor(options: { readonly label?: string; readonly firstNumber?: bigint; readonly firstTimestamp?: bigint } = {}) {
+  /**
+   * `implementation`・`domainSeparator` は最初の block の状態（既定は Base mainnet の USDC の値。84532 の試験の束の chain だけが替える。タスク P-T11）。
+   */
+  constructor(options: { readonly label?: string; readonly firstNumber?: bigint; readonly firstTimestamp?: bigint; readonly implementation?: string; readonly domainSeparator?: string } = {}) {
     this.label = options.label ?? "main";
     this.firstNumber = options.firstNumber ?? 1_000_000n;
     this.blocks = new Map();
@@ -185,7 +189,7 @@ export class StubChain {
       parentHash: hashOf(`block:${this.label}:${this.firstNumber - 1n}:before`),
       timestamp: options.firstTimestamp ?? 1_800_000_000n,
       txs: [],
-      state: Object.freeze({ implementationWord: wordOfAddress(STUB_IMPLEMENTATION), used: new Set<string>(), domainSeparator: STUB_DOMAIN_SEPARATOR }),
+      state: Object.freeze({ implementationWord: wordOfAddress(options.implementation ?? STUB_IMPLEMENTATION), used: new Set<string>(), domainSeparator: options.domainSeparator ?? STUB_DOMAIN_SEPARATOR }),
     });
     this.blocks.set(genesis.hash, genesis);
     this.canonical.push(genesis.hash);
@@ -371,7 +375,13 @@ export class ChainRpcStub {
   /** `eth_getLogs` の番号の範囲（両端を含む block の数）の上限。越えたら error。 */
   logRangeLimit: number | undefined;
 
-  constructor(nodes: Record<string, StubChain> | StubChain) {
+  /** 答える chain id と token の proxy（既定は Base mainnet の値。84532 の試験の束の chain だけが替える。タスク P-T11）。 */
+  readonly #chainId: number;
+  readonly #proxy: string;
+
+  constructor(nodes: Record<string, StubChain> | StubChain, identity: { readonly chainId: number; readonly proxy: string } = { chainId: STUB_CHAIN_ID, proxy: STUB_PROXY }) {
+    this.#chainId = identity.chainId;
+    this.#proxy = identity.proxy.toLowerCase();
     const entries = nodes instanceof StubChain ? [["a", nodes] as const] : Object.entries(nodes);
     for (const [name, chain] of entries) this.nodes.set(name, chain);
     const first = entries[0]![0];
@@ -464,7 +474,7 @@ export class ChainRpcStub {
   #dispatch(chain: StubChain, method: string, params: unknown[]): unknown {
     switch (method) {
       case "eth_chainId":
-        return hex(STUB_CHAIN_ID);
+        return hex(this.#chainId);
       case "eth_getBlockByNumber": {
         try {
           return chain.blockJson(this.#blockOf(chain, params[0]));
@@ -487,7 +497,7 @@ export class ChainRpcStub {
           blockHash: found.block.hash,
           blockNumber: hex(found.block.number),
           from: addressOf("sender"),
-          to: STUB_PROXY,
+          to: this.#proxy,
           status: tx.status,
           gasUsed: "0x151e4",
           cumulativeGasUsed: "0x151e4",
@@ -506,7 +516,7 @@ export class ChainRpcStub {
         const block = this.#stateOf(chain, params[2]);
         const address = String(params[0]).toLowerCase();
         const slot = String(params[1]).toLowerCase();
-        if (address === STUB_PROXY && slot === STUB_IMPLEMENTATION_SLOT) return block.state.implementationWord;
+        if (address === this.#proxy && slot === STUB_IMPLEMENTATION_SLOT) return block.state.implementationWord;
         return ZERO_WORD;
       }
       case "eth_call": {
@@ -515,13 +525,13 @@ export class ChainRpcStub {
         const to = call.to.toLowerCase();
         const data = call.data.toLowerCase();
         // calldata の長さは厳密に（実際の contract と同じく、長さの違う calldata は受けない）。
-        if (to === STUB_PROXY && data.startsWith(SELECTOR_AUTHORIZATION_STATE)) {
+        if (to === this.#proxy && data.startsWith(SELECTOR_AUTHORIZATION_STATE)) {
           if (data.length !== 10 + 128) throw new RpcFailure(3, "execution reverted");
           const from = `0x${data.slice(10 + 24, 10 + 64)}`;
           const nonce = `0x${data.slice(10 + 64, 10 + 128)}`;
           return block.state.used.has(usedKey(from, nonce)) ? ONE_WORD : ZERO_WORD;
         }
-        if (to === STUB_PROXY && data === SELECTOR_DOMAIN_SEPARATOR) return block.state.domainSeparator;
+        if (to === this.#proxy && data === SELECTOR_DOMAIN_SEPARATOR) return block.state.domainSeparator;
         if (to === STUB_HISTORY_CONTRACT) {
           if (data.length !== 66) throw new RpcFailure(3, "execution reverted");
           const wanted = BigInt(data);

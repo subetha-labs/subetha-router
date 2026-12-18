@@ -4658,7 +4658,14 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
         const again = receipt === null || receipt === undefined ? undefined : await bindReceipt(intent, receipt, io, read, false, recorded.latencyMs, ledger);
         // 答えが無い（正規の block）→ 読めない（変わったとは読まない。Codex 5）。
         if (again !== undefined && !again.ok && again.kind === "unavailable") throw new StartupError("recovery_unavailable");
-        if (again === undefined || !again.ok || again.record.outcome !== record.type) throw new StartupError("receipt_changed");
+        // 記録した receipt が今は見えない（次の観測で戻り得る: P-T11）は `receipt_missing`。見えて記録と違う → `receipt_changed`。どちらも起動しない。
+        if (again === undefined) throw new StartupError("receipt_missing");
+        // 費用の証拠が欠けた・読めない形（L1 の欄が無い・数でない・数量の形の違い）は、次の観測で揃い得る（P-T11: 一時の `receipt_incomplete`）。
+        // 読めて記録と違う値だけが `receipt_changed`。
+        if (!again.ok && ((again.kind === "unbound" && (again.cause === "l1_fee_missing" || again.cause === "receipt_shape_unverifiable")) || (again.kind === "inconsistent" && again.cause.endsWith("_shape")))) {
+          throw new StartupError("receipt_incomplete");
+        }
+        if (!again.ok || again.record.outcome !== record.type) throw new StartupError("receipt_changed");
         if (mainnetCostChangeOf(recorded, receipt, { network, hash: intent.txHash!, signer: mainnetSigner!, reservation }) !== undefined) throw new StartupError("receipt_changed");
         proven(intent);
         ownBound.add(record.key);
@@ -4672,6 +4679,7 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
     }
     // receipt の無い未解決を保留にした時の nonce の上限（最初に読んだ時に説明できた範囲。最後の確かめで越えれば断る: Codex 2 (a)）。
     let heldNonceCeiling: bigint | undefined;
+    const journalNextNonce = mainnetNextTxNonceOf(frameRecords);
     // 決めてから書く（Codex 7）: 全ての意図の結果・買い手の側・署名者の nonce の確かめを先に決め、全て通った後にだけ結果の行を順に書く
     // （どれかで断れば行は 0）。
     const plan: Array<{ readonly key: string; readonly record: MainnetCostRecord; readonly side: Awaited<ReturnType<typeof buyerSideOf>> }> = [];
@@ -4689,7 +4697,12 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
         const txNonce = BigInt(intent.txNonce);
         // 最初の観測も latest ≤ pending ≤ この取引の nonce（Codex 10 should-fix 1。最後の確かめと同じ範囲）。
         const first = await nonceNow();
-        if (first.latest > txNonce || first.pending > txNonce || first.pending < first.latest) throw new StartupError("signer_nonce_unexplained");
+        // journal が説明できる上限（次の nonce）を越えた進みと pending < latest は、receipt が無くても確かめた食い違い（最後の確かめと同じ恒久の理由）。
+        if (first.latest > journalNextNonce || first.pending > journalNextNonce) throw new StartupError("signer_nonce_unexplained");
+        // 上限の内の pending < latest は遅れた provider の観測（2 つの読み取りは別々: P-T11）→ 一時の `signer_nonce_lagging`。起動しないことは同じ。
+        if (first.pending < first.latest) throw new StartupError("signer_nonce_lagging");
+        // その内側で、receipt の無い取引の nonce の進み（次の観測で receipt が見えれば変わり得る: P-T11）は `signer_nonce_unreceipted`。起動しないことは同じ。
+        if (first.latest > txNonce || first.pending > txNonce || first.pending < first.latest) throw new StartupError("signer_nonce_unreceipted");
         if (heldNonceCeiling === undefined || txNonce < heldNonceCeiling) heldNonceCeiling = txNonce;
         // 自分の receipt が無くても、買い手の側は別に読んで報告する（予約は保留のまま。Codex 3 (a)）。
         const side = await buyerSideOf(intent, undefined);
@@ -4720,8 +4733,10 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
     if (now.latest > next || now.pending > next) throw new StartupError("signer_nonce_unexplained");
     // latest ≤ pending ≤ 保留の上限（Codex 9 (a): pending も上限の内。上限を越える pending は、receipt の無い保留の取引より後の
     // 説明のつかない取引がある、または保留の取引がまだ待ち行列にある。どちらも運用者が解く）。
-    if (now.pending < now.latest) throw new StartupError("signer_nonce_unexplained");
-    if (heldNonceCeiling !== undefined && (now.latest > heldNonceCeiling || now.pending > heldNonceCeiling)) throw new StartupError("signer_nonce_unexplained");
+    // 上限（次の nonce）の内の pending < latest は遅れた provider の観測（P-T11: 一時の `signer_nonce_lagging`）。
+    if (now.pending < now.latest) throw new StartupError("signer_nonce_lagging");
+    // receipt の無い保留の取引の上限を越えた進み（P-T11: `signer_nonce_unreceipted`）。
+    if (heldNonceCeiling !== undefined && (now.latest > heldNonceCeiling || now.pending > heldNonceCeiling)) throw new StartupError("signer_nonce_unreceipted");
     // 載ったと証明した自分の取引は、保留の有無に関わらず chain の nonce が越えていること（Codex 8: 保留は上限までの幅を許すだけ）。
     if (provenNonce !== undefined && (now.latest <= provenNonce || now.pending <= provenNonce)) throw new StartupError("signer_nonce_unexplained");
     if (!isHeld(network) && (now.latest !== next || now.pending !== next)) throw new StartupError("signer_nonce_unexplained");

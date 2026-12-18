@@ -648,6 +648,11 @@ describe("listen before preflight（起動の確かめが全て通るまで、�
     ["listen before preflight: implementation differs", (s: Signer) => ({ s }), (stub: ChainRpcStub) => void stub.node().mine({ implementation: OTHER_PAYTO, timestamp: BigInt(NOW_S) }), "preflight_implementation", 3],
     ["listen before preflight: the EIP-1967 slot is set", (s: Signer) => ({ s }), (stub: ChainRpcStub) => stub.override((call) => (call.method === "eth_getStorageAt" && (call.params as string[])[1] === EIP1967_IMPLEMENTATION_SLOT ? { result: wordOfAddress(OTHER_PAYTO) } : undefined)), "preflight_proxy", 4],
     ["listen before preflight: the token domain differs", (s: Signer) => ({ s }), (stub: ChainRpcStub) => void stub.node().mine({ domainSeparator: wordOfUint(1n), timestamp: BigInt(NOW_S) }), "preflight_domain", 5],
+    // P-T11（R-j 3 回目）: 読めない・形の違う答えは、確かめた違い（上の 3 つ）と分けて一時の `preflight_rpc_unavailable`。
+    ["listen before preflight: implementation unreadable", (s: Signer) => ({ s }), (stub: ChainRpcStub) => stub.override((call) => (call.method === "eth_getStorageAt" && (call.params as string[])[1] !== EIP1967_IMPLEMENTATION_SLOT ? { fail: true } : undefined)), "preflight_rpc_unavailable", 3],
+    ["listen before preflight: implementation answer malformed", (s: Signer) => ({ s }), (stub: ChainRpcStub) => stub.override((call) => (call.method === "eth_getStorageAt" && (call.params as string[])[1] !== EIP1967_IMPLEMENTATION_SLOT ? { result: "0x12" } : undefined)), "preflight_rpc_unavailable", 3],
+    ["listen before preflight: EIP-1967 answer malformed", (s: Signer) => ({ s }), (stub: ChainRpcStub) => stub.override((call) => (call.method === "eth_getStorageAt" && (call.params as string[])[1] === EIP1967_IMPLEMENTATION_SLOT ? { result: 7 } : undefined)), "preflight_rpc_unavailable", 4],
+    ["listen before preflight: domain answer malformed", (s: Signer) => ({ s }), (stub: ChainRpcStub) => stub.override((call) => (call.method === "eth_call" ? { result: "0x" } : undefined)), "preflight_rpc_unavailable", 5],
   ])("%s → 固定の文、listen 0 回", async (_label, optionsOf, mutate, message, rpcCalls) => {
     const s = signer();
     const stub = preflightStub();
