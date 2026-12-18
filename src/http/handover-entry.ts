@@ -24,6 +24,7 @@ import type {
 import { sourceTagOf } from "../core/orchestrator.js";
 import { maySaySettled } from "../core/mainnet-records.js";
 import { decodePaymentSignature, standardRequirementsOf, X402_ENTRY_PREFIX } from "./x402-entry.js";
+import { HANDOVER_ENTRY_NAME_PATTERN } from "../shared/handover-entry-name.js";
 
 /** この口のパスの 3 つ目の部分（`/x402/v1/handover`）。 */
 export const HANDOVER_ENTRY_SEGMENT = "handover";
@@ -37,7 +38,7 @@ export function isHandoverEntryPath(segments: readonly string[]): boolean {
  * `{pay}`（入口の名前）の形。どのプロファイルがあるかは core が決める。設定の入口の名前と同じ形
  *（`docs/handover-mpp-upstream-design.md` §3: `usdc-mpp` などの `-` を含む名前を通す）。
  */
-const PAY = /^[a-z0-9][a-z0-9-]{0,31}$/;
+const PAY = HANDOVER_ENTRY_NAME_PATTERN;
 /** `{order}`: 小文字の hex ちょうど 64 字。 */
 const ORDER = /^[0-9a-f]{64}$/;
 const BASE64URL = /^[A-Za-z0-9_-]+$/;

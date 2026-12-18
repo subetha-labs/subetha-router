@@ -191,7 +191,10 @@ reviewer は全て Codex CLI `gpt-6.3-astra`（read-only）。
 | P-T9b 10 回目 | 2026-12-17 | **APPROVE**（必須なし、推奨なし）。受け入れた限界の外に、入れた額より多く gas を使う道も、閉じた送信の口に不当に届く道も無いと結論 |
 | P-T9c 1 回目 | 2026-12-18 | 最初の依頼は OpenAI の側でサイバーセキュリティの危険の可能性として止められ、結果が空だった。中身を変えずに、普通のコードの正しさのレビューとして頼み方を書き直して取り直した（記録 `impl-r-i-review-1b-*`）。**REVISE**、必須 4（引退の決まりの抜け、買い手の証拠の扱い、確定と正規の別の履歴、期限の無い待ち） |
 | P-T9c 2〜13 回目 | 2026-12-18 | 全て **REVISE**。必須の数は 5 → 4 → 3 → 2 → 2 → 3 → 5 → 6 → 5 → 3 → 3 → 2。1 回目から最後まで、1 つの注文の 2 回目の送信、意図の行と控えの前の送信、入れた額を超える支出の道は見つからなかった。指摘の大半は、外から来る答えを確かめる前に使う箇所、答えどうしの辻褄（受領書・ログ・ブロック・nonce・費用）、ほかの取引による実行を確定とする経路、testnet の動きの変化。直し方を、場面ごとから決まりごとの 1 つの関数（`evidenceOf`、`bindReceipt`、観測の台帳、自分の取引の位置の台帳、復旧の「先に決めてから書く」）へ切り替えた。9 回目の後に、ほかの取引による実行を mainnet では確定にしない決まりにした（下の「決めたこと」）。13 回目の後に、1 つの証拠の提供者の答えどうしのさらなる辻褄（P）を実装しない範囲とし、自分のコードの誤り（L）だけを直すことにした |
-| P-T9c 14〜15 回目 | 2026-12-18 | L に絞った確かめ。どちらも **APPROVE WITH CHANGES**（testnet の動きの残りの違い各 1 点。直して確かめた）。L の必須なし。3 つの中心の性質の道は無いと明言 |
+| P-T9c 14〜18 回目 | 2026-12-18〜19 | L に絞った確かめ。全て **APPROVE WITH CHANGES**（testnet の動きの残りの違いと、本書の記録の書き方の不正確さ、各 1〜3 点。直して確かめた）。L の必須なし。3 つの中心の性質の道は無いと毎回明言。18 回目で、残るコードの誤りも testnet の意図しない違いも無く、新しい P の点も無いと結論。2026-12-19 にオーナーが P の 4 点を限界として受け入れ、コミット（`ad887e5`） |
+| P-T10 1 回目 | 2026-12-19 | **REVISE**、必須 4（ほかの分岐の環境変数の 3 つを黙って捨てる、facilitator が無いと Router も立たない、RPC の事業者が別であることの記録の欄が無い、停止を解く手順が無い）、推奨 6 |
+| P-T10 2 回目 | 2026-12-19 | **REVISE**、必須 2（公開の入口と facilitator の port の重なり、停止を解いた直後に落ちた時の手順）、推奨 2（既存の golden の比べ方、ほかの試験のソースの文字列の確かめ） |
+| P-T10 3 回目 | 2026-12-19 | **APPROVE**（必須なし、推奨なし）。鍵の両向きの分離、token の分離、運用者の口が公開の入口から届かないこと、運用者の口を先に listen、本番の拒否、testnet と通常の生成が 10 月の実証の退役を除いて変わらないこと、手順書の返金がオーナーの方針どおりであることを確かめた |
 | R-e3（P-T5c）5 回目 | 2026-12-17 | **APPROVE**（必須なし、推奨なし）。4 回目の直しで処理の組み立てが変わったため、確かめのために回した。確かめ直しの経路で `verifyFinalized` を飛ばしても安全、との判定 |
 
 P-T1 で触ったファイル: 新規 `docs/mainnet-public-i1-records.md`、`src/core/mainnet-records.ts`、`src/shared/facilitator-profile.ts`、`tests/unit/mainnet-facilitator-profile.test.ts`、`tests/unit/mainnet-records.test.ts`（最後の 1 つはタスクの表に無い追加。記録の決まりの型の試験）。既存の試験の期待は変えていない。
@@ -387,6 +390,22 @@ P-T5c で決めたこと:
 - **P-T13**: 停止を解く道具と運用者の解決の口に、本物の読み取りの部品を渡す（今は渡されなければ断る）。
 - **文書**: 設計書と記録の文書に、`halt_unrecorded`・`recovery_owned`・回復中の止め・停止の印・`journal_failed` を書き足す（オーナーの了承の後）。
 
+P-T10 で触ったファイル: `tools/remote-mcp.ts`、`tools/remote-mcp-config.ts`、`tools/rails-entry.ts`、`src/mcp/ingress.ts`、`src/mcp/x402-proxy.ts`、新規 `tests/fixtures/config-golden/mainnet-public.json`、新規 `tests/unit/mainnet-entry-config.test.ts`。タスクの表に無い追加: 新規 `src/shared/handover-entry-name.ts`（入口の名前の文法）、`src/config.ts`・`src/config-mainnet.ts`（拒む環境変数の名前の 1 つの源）、`src/http/handover-entry.ts`、`src/shared/self-facilitator.ts`、`src/shared/diagnostics.ts`（`upstream_not_approved` を符号の一覧に）、`docs/mainnet-public-i1-records.md`（§9、P-T9c の欄の追加）、新規 `docs/mainnet-self-facilitator-runbook.md`（運用の手順書）。表に挙げた `src/main.ts` と `src/http/app.ts` は触っていない（運用者の口を先に listen する順は既にあった）。書き手は Opus。既存の試験の期待を変えたのは、表に挙げた 3 つ（10 月の実証の退役）だけ。`config-golden.test.ts` には、既存の 3 つの設定の 1 バイト単位の比べを足した（期待の値は変えていない）。
+
+P-T10 で決めたこと:
+
+- **起動の分岐**: `SUBETHA_MAINNET_PUBLIC=1` は専用の計画（`mainnetPublicPlanOf`）を作る。拒むもの: 本番の束、loopback 以外の bind、Router の mainnet の読み込みが拒む全ての環境変数（`src/config-mainnet.ts` の 1 つの一覧から）、鍵の共有と重なり、token の共有、送信と証拠の同じ RPC の host、入口・運用者・facilitator の port の重なり、出力先の重なり（ファイルとディレクトリの重なりを含む）、入口 `usdc-mpp`。
+- **facilitator が使えない時も Router は立つ**: gas の鍵か送信の RPC が無い時は、Router だけの計画を作り、facilitator を `gas_key_missing`・`send_rpc_missing` と印す。食い違う値は引き続き拒む。子の起動と見守りは P-T11。
+- **設計からの違い**: gas の上限は環境変数ではなく束から取る。証人の設定は設定の型ではなく子の環境変数（`SUBETHA_MAINNET_WITNESS`）で渡す。facilitator の環境変数の名前を 4 つ足した。`upstream_not_approved` は文書だけでなくコードの符号の一覧に足した。
+- **10 月の実証の構成の生成と起動の分岐を退役**: その指定は「退役した」として拒む。
+- **手順書**: 配備の記録に、送信と証拠の RPC の事業者が別であることの欄（オーナーが請求の口座と会社の記録で確かめる。host の名前が違うだけでは足りない）。停止を解く手順（解いた直後に落ちた時の手順を含む）。返金は「上流に払っていない場合だけ手作業で返す」。使われずに期限が切れた承認はオーナーの判断待ちで、運用者は返さない。
+
+**後のタスクで閉じる項目**（P-T10）:
+
+- **P-T11**: facilitator の子の起動と見守り。運用者の道具（`resolve`・`raise-cap`）のコマンドの入口。
+- **P-T13**: 停止を解く道具は、証拠の読み取りがつながるまで拒む。`remote-router-process.ts` は mainnet を拒んだまま。
+- **未実施**: `readRefundOutbound` の再利用（小さく使える箇所が無かった。手順書に未実施として残した）。
+
 P-T9c で触ったファイル: `tools/evm-facilitator.ts`、`tools/evm-facilitator-mainnet.ts`、新規 `tests/unit/evm-facilitator-mainnet-send.test.ts`・`tests/unit/evm-facilitator-mainnet-recovery.test.ts`。タスクの表に無い追加: 新規 `tests/fixtures/mainnet-send.ts`（合成の chain と送信の偽物）、`tests/fixtures/chain-rpc.ts`・`tests/fixtures/mainnet-gas-oracle.ts`（ブロックの答えの欄と nonce の答えの追加）、`tests/unit/evm-facilitator-mainnet-frame.test.ts`・`evm-facilitator-mainnet-gas.test.ts`（材料の欄の追加と、ほかの取引による実行の期待の変更）、`tests/unit/evm-facilitator.test.ts`（testnet の動きを固定する試験）、`src/shared/payment-reasons.ts`（行の番号の固定だけ）。書き手は Opus。試験を先に書く決まりを、一部の直しで崩した（その都度、検査を外して落ちることで確かめた）。7 回目と 8 回目の直しで、mainnet 用の確かめが testnet の経路に効いて 5 件の既存の試験を落とした。全体の試験で見つけて戻した。
 
 P-T9c で変えた試験: testnet の facilitator の試験の期待は変えていない（足したのは、以前の動きを固定する試験だけ）。この増分の mainnet の試験では、ほかの取引による実行の扱いを変えたため、以前は 200 だった 5 件ほどが 500 に、細かい証拠の表（16 件ほど）を削った。材料には、受領書の `type`・`cumulativeGasUsed`・`transactionIndex`・`to`・ログの番号、ブロックの `parentHash`・時刻、意図の `intrinsicGas` を足した。
@@ -541,6 +560,8 @@ P-T5d で決めたこと:
 - **P-T6**: `tools/refunds` が返金の環境を渡すようにする（渡さないと署名は `chain_unverified`）。
 - **P-T9a**: 出ていった側の読み取りは、新しい部品を足さずに `readRefundOutbound` を使う。
 - **オーナーの判断**: 承認に署名したが使われないまま期限が切れた注文を返金するか（今は、署名の前の記録だけの注文は返金の対象、発行まで進んだ注文は対象外）。
+
+P-T10 の後の全体の試験（書き手を止めた状態）: 型は通る。7,730 件のうち 7,662 件が通り、落ちたのは `guarded-transport` の既知の 3 件だけ。
 
 P-T9c の後の全体の試験（書き手を止めた状態）: 型は通る。7,653 件のうち 7,585 件が通り、落ちたのは `guarded-transport` の既知の 3 件だけ。reviewer の側では、一時ディレクトリと loopback の権限で一部の試験が走らなかった。その分は、この全体の実行で確かめた。
 

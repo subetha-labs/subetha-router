@@ -191,3 +191,18 @@ body の欄は `success`（必須、真偽）・`network`（必須）・`transac
 - 印のある journal の `source_credential_bound` は、今の欄に加えて `network`・`asset`・`from`・`to`・`value`・`validAfter`・`validBefore`・`nonce` を持つ。全て文字列: 時刻は秒の整数の 10 進（先頭の 0 なし）、額は 10 進、アドレスは小文字の hex、nonce は 32 バイトの小文字の hex。`validAfter < validBefore`、額は 0 でない。
 - 10 進の文字列を使うのは印のある journal だけ。既存の数値の境界（`validBefore` を数値で持つ所）へ渡す時は、安全な整数に収まることを確かめて変換する。収まらなければ、その注文は読めない注文（丸めない）。testnet の journal の行と再生は変えない。
 - authorization の持ち主の索引の鍵: `eip3009|<network>|<asset>|<from>|<nonce>`。発行の予約の鍵: `x402-auth|<network>|<asset>|<from>|<nonce>`。どちらも取引の hash を含まない（載り直しをまたいで同じ鍵）。
+
+## 9. facilitator の journal の任意の欄（P-T9c。タスク P-T10 で記す）
+
+自前の facilitator（`tools/evm-facilitator-mainnet.ts`）の journal に、P-T9c で欄を足した。**行の種類は足していない**（`submit_intent`・`gas_cap_init`・`gas_cap_raise` は既存の行）。どれも testnet の journal には書かず、testnet の再生は変えない。型は `tools/evm-facilitator.ts` の `JournalRecord`。
+
+| 行 | 欄 | いつ書くか | 中身と検査 |
+|---|---|---|---|
+| `gas_cap_init`（最初の行。journal の印） | `deploymentId` | 印のある journal の最初の起動 | 配備の id。32 桁の小文字の hex。Router の journal の見出しと同じ値（起動側の `SUBETHA_MAINNET_DEPLOYMENT_ID`） |
+| 同上 | `asset` | 同上 | 承認した USDC のアドレス（小文字） |
+| 同上 | `policy` | 同上 | 方針の digest: `sha256:` + 64 桁の小文字の hex（`mainnetPolicyDigestOf`。束の gas の上限・L1 の倍率など、方針の値から求める） |
+| `submit_intent`（意図の行） | `intrinsicGas` | 印のある journal では必須（送る口の意図の行） | 署名した取引の calldata の intrinsic gas（10 進）。起動の復旧が、receipt の gas の量のちょうどの下限として使う |
+| `gas_cap_raise` の**保留の行**（`observedBalanceWei` を持つ行） | `unsentKey` | 保留の行を書いた時に、意図の行を書いたがまだ送っていない鍵があった時だけ | その鍵。その鍵の予約は勘定の範囲に入れていない（送っていない予約は残高を減らさない）。再生も同じ規則で範囲を確かめ、以後その鍵の送った証拠の行を受けない |
+
+- 印の 3 つの欄（`deploymentId`・`asset`・`policy`）は**揃って**書く。1 つでも欠ける・形が違う時は journal を読まない（`journal_malformed`）。chain は既存の `network`、署名者は既存の `signer` が印を兼ねる。
+- 控え（`EVM_FACILITATOR_MAINNET_CHECKPOINT`）は Router と同じ形と連鎖（見出し = 最初の行、seq = その後の行の数）。

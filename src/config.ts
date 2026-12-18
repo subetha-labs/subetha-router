@@ -54,6 +54,7 @@ import {
 } from "./shared/subetha-exact.js";
 import { parseEthPrice, parseExactPricing, pricingTermsOf, type EthPrice, type ExactPricingConfig } from "./shared/exact-pricing.js";
 import { PRODUCTION_DEPLOYMENT_CONSTANTS, type DeploymentConstants } from "./deployment-constants.js";
+import { HANDOVER_ENTRY_NAME_PATTERN } from "./shared/handover-entry-name.js";
 // mainnet の形の設定は別の型と別の module（`src/config-mainnet.ts`）。ここは `router.environment` で振り分けるだけ（循環 import は関数の中でだけ使う）。
 import { mainnetConfigNotTestnetError, mainnetRuntimeConfigOfDocument, parseMainnetRouterConfig } from "./config-mainnet.js";
 
@@ -1919,8 +1920,8 @@ function configuredRecipientsOf(routes: Readonly<Record<string, RouteConfig>>, d
  */
 const HANDOVER_KEYS: readonly string[] = ["profiles", "budget", "limits", "acceptSeconds", "issueGraceMs", "minCredentialLifetimeMs", "vaultDir", "maxStoredCredentials", "maxStoredBytes", "tempo"];
 
-/** 入口の名前（設計 §2: 小文字の英数字と `-`、32 字まで）。 */
-const HANDOVER_ENTRY_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
+/** 入口の名前（設計 §2: 小文字の英数字と `-`、32 字まで）。公開の入口の proxy と同じ 1 つの文法（`src/shared/handover-entry-name.ts`）。 */
+const HANDOVER_ENTRY_PATTERN = HANDOVER_ENTRY_NAME_PATTERN;
 
 /** `handover.tempo`（設計 §2）。欄はどれも safe integer、省けば既定。範囲は両端を含む。 */
 function parseHandoverTempo(raw: unknown): HandoverTempoConfig {

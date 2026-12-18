@@ -19,7 +19,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { expect, test } from "vitest";
-import { hostPlanOf } from "../../tools/remote-mcp.js";
+import { hostPlanOf, HostPlanError } from "../../tools/remote-mcp.js";
 import { EVM_NONE, RAILS_ACTIVATION_BEFORE_EXACT as RAILS_ACTIVATION, RAILS_NONE, type RailsActivation } from "../../tools/remote-mcp-config.js";
 
 const key = "0x" + "11".repeat(32);
@@ -51,6 +51,18 @@ test.each([
     expect(plan.facilitator).toBeUndefined();
   }
   expect(JSON.stringify(plan.config) + JSON.stringify(plan.childEnv)).not.toContain("44".repeat(32));
+});
+
+// bytes での比較（タスク P-T10 の Codex review 2）: 上の構造の比較に加えて、golden のファイルの書き方（冒頭の説明のとおり
+// `JSON.stringify({ config, childEnvKeys, childEnv }, null, 1)`、末尾の改行なし）でファイルとちょうど同じ bytes になること。期待の値は変えない。
+test.each([
+  ["public", RAILS_ACTIVATION, { ...base, ...evmFacilitatorEnv }],
+  ["public-pre-evm", { ...RAILS_ACTIVATION, evm: EVM_NONE }, base],
+  ["none", RAILS_NONE, base],
+] as const)("公開の生成（%s）は golden のファイルと bytes で一致する", (name, activation, env) => {
+  const plan = planOf(activation, env);
+  const text = JSON.stringify({ config: plan.config, childEnvKeys: Object.keys(plan.childEnv).sort(), childEnv: plan.childEnv }, null, 1);
+  expect(text).toBe(readFileSync(path.join(import.meta.dirname, "../fixtures/config-golden", `${name}.json`), "utf8"));
 });
 
 test("mainnet 用の env（chain id・mainnet RPC・CID）を与えても、公開の生成は変わらない", () => {
@@ -86,7 +98,15 @@ test.each([
   expect(planOf(activation, { ...env, SUBETHA_DIAGNOSTICS: "on" }).childEnv).toEqual(expected.childEnv);
 });
 
-test("診断の記録の env: mainnet の 1 経路の計画には足さない", () => {
-  const mainnet = hostPlanOf({ activation: RAILS_NONE, bind: "127.0.0.1", port: 0, journalPath: "/tmp/golden-mainnet.ndjson", mainnetFirstRoute: true }, { ...base });
-  expect(mainnet.childEnv["SUBETHA_DIAGNOSTICS_PATH"]).toBeUndefined();
+// 10 月の実証の構成（mainnet の 1 経路）は P-T10 で退役した（`docs/mainnet-public-i1-design.md` §10 D6）。計画そのものを作らない。
+// mainnet の形の計画の診断の出力先は `tests/unit/mainnet-entry-config.test.ts` が見る。
+test("診断の記録の env: mainnet の 1 経路の選択肢は退役し、計画を作らない", () => {
+  let error: unknown;
+  try {
+    hostPlanOf({ activation: RAILS_NONE, bind: "127.0.0.1", port: 0, journalPath: "/tmp/golden-mainnet.ndjson", mainnetFirstRoute: true }, { ...base });
+  } catch (caught) {
+    error = caught;
+  }
+  expect(error).toBeInstanceOf(HostPlanError);
+  expect((error as HostPlanError).reason).toBe("retired");
 });

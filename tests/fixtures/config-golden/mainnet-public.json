@@ -1,0 +1,146 @@
+{
+ "config": {
+  "router": {
+   "environment": "mainnet",
+   "routes": {},
+   "deploymentId": "0123456789abcdef0123456789abcdef",
+   "timing": {
+    "buyerWaitMs": 150000
+   },
+   "refunds": {
+    "policy": "manual",
+    "contact": "refunds@example.invalid"
+   },
+   "handover": {
+    "profiles": [
+     {
+      "id": "usdc-base",
+      "pay": "usdc",
+      "sourceRail": "x402",
+      "rail": "x402",
+      "entry": "usdc",
+      "source": {
+       "network": "eip155:8453",
+       "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+       "decimals": 6,
+       "payTo": "0xABcdEFABcdEFabcdEfAbCdefabcdeFABcDEFabCD"
+      },
+      "destination": {
+       "scheme": "exact",
+       "network": "eip155:8453",
+       "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+       "decimals": 6,
+       "tokenDomain": {
+        "name": "USD Coin",
+        "version": "2"
+       }
+      },
+      "par": true,
+      "maxUpstreamAmount": "100000",
+      "fee": {
+       "flat": "3000",
+       "bps": 0,
+       "min": "0"
+      }
+     }
+    ],
+    "budget": {
+     "maxPurchases": 200,
+     "buckets": [
+      {
+       "network": "eip155:8453",
+       "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+       "maxTotal": "40600000",
+       "maxPerPurchase": "203000"
+      }
+     ]
+    },
+    "limits": {
+     "maxUnsettledPromotionsPerDay": 5
+    },
+    "acceptSeconds": 120,
+    "issueGraceMs": 120000,
+    "minCredentialLifetimeMs": 40000,
+    "vaultDir": "/tmp/golden-mainnet/handover-vault",
+    "maxStoredCredentials": 64,
+    "maxStoredBytes": 1048576,
+    "upstreams": [
+     {
+      "profile": "usdc-base",
+      "origin": "https://upstream.example",
+      "payTo": [
+       "0x2222222222222222222222222222222222222222"
+      ]
+     }
+    ]
+   }
+  },
+  "x402": {
+   "inboundFacilitators": {
+    "eip155:8453": {
+     "kind": "x402",
+     "url": "http://127.0.0.1:18402"
+    }
+   },
+   "inboundEvidence": {
+    "eip155:8453": {
+     "confirmations": 20,
+     "pollMs": 500,
+     "budgetMs": 30000,
+     "searchReserveMs": 8000,
+     "rpcTimeoutMs": 5000,
+     "blockSkewToleranceSeconds": 30,
+     "logWindowBlocks": 2000,
+     "logChunkBlocks": 500,
+     "maxAncestryBlocks": 64,
+     "expectedImplementation": "0x2Ce6311ddAE708829bc0784C967b7d77D19FD779"
+    }
+   }
+  }
+ },
+ "routerEnv": {
+  "SUBETHA_OUTBOUND_X402_KEY": "0x5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+  "SUBETHA_X402_OUTBOUND_NETWORK": "eip155:8453",
+  "ROUTER_ADAPTER_MODE": "real",
+  "ROUTER_HTTP_HOST": "127.0.0.1",
+  "ROUTER_HTTP_PORT": "0",
+  "ROUTER_X402_ENTRY_BASE_URL": "https://router.example",
+  "ROUTER_REFUND_OPERATOR_PORT": "8510",
+  "ROUTER_REFUND_OPERATOR_TOKEN": "refund-operator-token-0123456789abcdef",
+  "ROUTER_INBOUND_FACILITATOR_TOKEN": "facilitator-settle-token_0123456789abcdef",
+  "ROUTER_INBOUND_EVIDENCE_RPC_URL": "https://evidence-rpc.example/v1/evidence-key",
+  "ROUTER_JOURNAL_PATH": "/tmp/golden-mainnet/journal.ndjson",
+  "ROUTER_JOURNAL_CHECKPOINT_PATH": "/tmp/golden-mainnet/journal.checkpoint.json",
+  "ROUTER_PRINCIPAL_TOKENS": "proxy:proxy-principal-token-0123456789abcdef",
+  "SUBETHA_MAINNET_WITNESS": "{\"intervalMs\":60000,\"maxOrdersPerPass\":16,\"maxBackoffMs\":900000,\"escalatedIntervalMs\":1800000}",
+  "SUBETHA_DIAGNOSTICS_PATH": "/tmp/golden-mainnet/diagnostics/router.ndjson"
+ },
+ "facilitatorEnv": {
+  "EVM_FACILITATOR_MAINNET_NETWORKS": "eip155:8453",
+  "EVM_FACILITATOR_MAINNET_BIND": "127.0.0.1",
+  "EVM_FACILITATOR_MAINNET_RPC_URL": "https://send-rpc.example/v1/send-key",
+  "EVM_FACILITATOR_MAINNET_TOKEN": "facilitator-settle-token_0123456789abcdef",
+  "EVM_FACILITATOR_MAINNET_READINESS_TOKEN": "facilitator-ready-token_0123456789abcdef",
+  "EVM_FACILITATOR_MAINNET_KEY": "0x6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b",
+  "EVM_FACILITATOR_MAINNET_EXPECTED_SIGNER": "0x9494488e0f29C3D705439EEA285530aaabf01e69",
+  "EVM_FACILITATOR_MAINNET_PAYTO": "0xABcdEFABcdEFabcdEfAbCdefabcdeFABcDEFabCD",
+  "EVM_FACILITATOR_MAINNET_ROUTER_ADDRESSES": "0xa8049bB68181799124F98E467DD749e120abFA64,0xABcdEFABcdEFabcdEfAbCdefabcdeFABcDEFabCD",
+  "EVM_FACILITATOR_MAINNET_TESTNET_ADDRESSES": "0x3333333333333333333333333333333333333333",
+  "EVM_FACILITATOR_MAINNET_JOURNAL": "/tmp/golden-mainnet/facilitator/journal.ndjson",
+  "EVM_FACILITATOR_MAINNET_CHECKPOINT": "/tmp/golden-mainnet/facilitator/journal.checkpoint.json",
+  "EVM_FACILITATOR_MAINNET_DEPLOYMENT_ID": "0123456789abcdef0123456789abcdef"
+ },
+ "journalInitEnv": {
+  "ROUTER_ADAPTER_MODE": "real",
+  "ROUTER_HTTP_HOST": "127.0.0.1",
+  "ROUTER_HTTP_PORT": "0",
+  "ROUTER_X402_ENTRY_BASE_URL": "https://router.example",
+  "ROUTER_REFUND_OPERATOR_PORT": "8510",
+  "ROUTER_REFUND_OPERATOR_TOKEN": "refund-operator-token-0123456789abcdef",
+  "ROUTER_INBOUND_FACILITATOR_TOKEN": "facilitator-settle-token_0123456789abcdef",
+  "ROUTER_INBOUND_EVIDENCE_RPC_URL": "https://evidence-rpc.example/v1/evidence-key",
+  "ROUTER_JOURNAL_PATH": "/tmp/golden-mainnet/journal.ndjson",
+  "ROUTER_JOURNAL_CHECKPOINT_PATH": "/tmp/golden-mainnet/journal.checkpoint.json",
+  "ROUTER_PRINCIPAL_TOKENS": "proxy:proxy-principal-token-0123456789abcdef"
+ }
+}

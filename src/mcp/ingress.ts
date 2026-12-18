@@ -40,8 +40,11 @@ const PROTOCOL_VERSION_PATTERN = /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/;
 
 export interface McpIngressOptions {
   readonly limits?: McpIngressLimits;
-  /** MCP の処理本体。`body` は JSON として読めた値（本文なし・JSON でないときは `undefined`）。 */
-  readonly handle: (request: IncomingMessage, response: ServerResponse, body: unknown) => Promise<void>;
+  /**
+   * MCP の処理本体。`body` は JSON として読めた値（本文なし・JSON でないときは `undefined`）。
+   * **渡さなければ MCP の口は無い**（`path` も知らないパスと同じ 404。本文は読まない）。mainnet の形の入口は渡さない（`docs/mainnet-public-i1-design.md` §6、タスク P-T10）。
+   */
+  readonly handle?: (request: IncomingMessage, response: ServerResponse, body: unknown) => Promise<void>;
   /** 運用者向けの固定文の出力先（stderr）。**例外の文字列・要求の内容は渡さない。** */
   readonly note?: (message: string) => void;
   /** MCP を受けるパス。 */
@@ -219,7 +222,9 @@ export function createMcpIngress(options: McpIngressOptions): Server {
       }
       // 標準の x402 入口（渡されたときだけ。生の URL の完全一致で自分の経路かを決める。違えば下の今までの 404 へ）。
       if (options.x402Proxy !== undefined && (await options.x402Proxy(request, response))) return;
-      if (url.pathname !== mcpPath) {
+      // MCP の handler が無い入口（mainnet の形）は、MCP のパスも知らないパスと同じ 404。
+      const handle = options.handle;
+      if (url.pathname !== mcpPath || handle === undefined) {
         finishWithoutBody(404, "not_found");
         return;
       }
@@ -264,7 +269,7 @@ export function createMcpIngress(options: McpIngressOptions): Server {
         sendJson(response, 400, "invalid_json");
         return;
       }
-      await options.handle(request, response, parsed);
+      await handle(request, response, parsed);
     })().catch(() => {
       // 例外の文字列は出さない（上流 URL・トークン・要求の内容が混ざり得る）。
       note("mcp ingress: request failed");

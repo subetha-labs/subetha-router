@@ -154,6 +154,22 @@ export const MAINNET_FORBIDDEN_PROCESS_ENV: readonly string[] = Object.freeze(["
  */
 export const RAILS_ACTIVATION_ENV_NAME = "SUBETHA_RAILS_ACTIVATION";
 
+/**
+ * mainnet の形の Router が拒む env の名前か（名前だけを見る。値は見ない）。上の一覧（`MAINNET_FORBIDDEN_ENV`・`ROUTER_SUBETHA_EXACT_` で始まる名前・
+ * `MAINNET_FORBIDDEN_PROCESS_ENV`・`SUBETHA_RAILS_ACTIVATION`・`ROUTER_CANONICAL_BASE_URL`）が**唯一の源**。起動側（`tools/remote-mcp.ts` の mainnet の
+ * branch）はこれを使い、名前があるだけで拒む（子へ渡さずに捨てることをしない。タスク P-T10 の Codex review 1 Must 1）。
+ * この module の読み込みの検査は、値の決まり（空文字は「無い」と同じ、`SUBETHA_RAILS_ACTIVATION` の空は許す）を持つので、同じ一覧を値つきで調べる。
+ */
+export function isMainnetForbiddenEnvName(name: string): boolean {
+  return (
+    MAINNET_FORBIDDEN_ENV.includes(name) ||
+    name.startsWith(MAINNET_FORBIDDEN_ENV_PREFIX) ||
+    MAINNET_FORBIDDEN_PROCESS_ENV.includes(name) ||
+    name === RAILS_ACTIVATION_ENV_NAME ||
+    name === MAINNET_CANONICAL_BASE_URL_ENV
+  );
+}
+
 /** 進み具合の控えのパスの env（mainnet の形では必須。既定は無い）。 */
 export const MAINNET_CHECKPOINT_PATH_ENV = "ROUTER_JOURNAL_CHECKPOINT_PATH";
 

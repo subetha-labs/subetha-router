@@ -18,6 +18,8 @@
  */
 import { request as httpRequest, type IncomingMessage, type ServerResponse } from "node:http";
 
+import { HANDOVER_ENTRY_NAME_PATTERN } from "../shared/handover-entry-name.js";
+
 export interface X402ProxyLimits {
   /** 子の応答を待つ上限（ミリ秒）。ingress の要求の寿命より短くする。 */
   readonly upstreamTimeoutMs: number;
@@ -56,7 +58,8 @@ const HANDOVER_DESCRIPTION_PATH = "/x402/v1/handover";
 export const X402_PROXY_HANDOVER_TARGET_MAX_CHARS = Math.ceil((2048 * 4) / 3);
 const HANDOVER_ORDER = /^[0-9a-f]{64}$/;
 const HANDOVER_TARGET = /^[A-Za-z0-9_-]+$/;
-const HANDOVER_PAY = /^[a-z0-9]{1,16}$/;
+/** 通す入口の名前の文法: 設定の入口の名前と同じ 1 つ（`src/shared/handover-entry-name.ts`。タスク P-T10）。どの名前を通すかは渡された `pays` だけ。 */
+const HANDOVER_PAY = HANDOVER_ENTRY_NAME_PATTERN;
 
 /**
  * credential handover の口のパスか（**生の文字列**で判定する。正規化しない: クエリ・符号化・dot segment・末尾の `/`・絶対 URL は合わない）。

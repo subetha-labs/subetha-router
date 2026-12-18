@@ -43,6 +43,18 @@ export const MAINNET_FACILITATOR_ENV = Object.freeze({
   testnetAddresses: "EVM_FACILITATOR_MAINNET_TESTNET_ADDRESSES",
   /** bind するアドレス（省略時 `127.0.0.1`。それ以外は拒む）。 */
   bind: "EVM_FACILITATOR_MAINNET_BIND",
+  /**
+   * 以下の 4 つは入口（`tools/remote-mcp.ts` の mainnet の branch。タスク P-T10）が facilitator の子に渡す名前。process の組み立て（P-T11）が読み、
+   * 試験の入口（`createMainnetFacilitator` の `journal`・`copy`・`deploymentId`・`initialFundedWei`）に渡す。
+   */
+  /** mainnet 専用の journal のパス（Router の journal とは別のディレクトリ）。 */
+  journal: "EVM_FACILITATOR_MAINNET_JOURNAL",
+  /** facilitator の進み具合の控えのパス。 */
+  checkpoint: "EVM_FACILITATOR_MAINNET_CHECKPOINT",
+  /** journal の印の配備の id（32 桁の小文字の hex。Router と同じ値）。 */
+  deploymentId: "EVM_FACILITATOR_MAINNET_DEPLOYMENT_ID",
+  /** 最初の入金の届け出（wei の 10 進。最初の起動だけが使い、確かめた頭の署名者の残高と同じでなければ起動しない）。 */
+  initialFundedWei: "EVM_FACILITATOR_MAINNET_INITIAL_FUNDED_WEI",
 });
 
 /** 実行ファイルの本番の拒否の固定の文（値・env の名前は入れない）。 */

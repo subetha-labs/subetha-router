@@ -321,10 +321,10 @@ describe("公開の入口には EVM testnet のものが無い（FR-E6・AC-E5�
     expect(text).not.toContain("44".repeat(32));
   });
 
-  test("mainnet の計画も公開の子のまま", () => {
-    const plan = hostPlanOf({ activation: RAILS_NONE, bind: "127.0.0.1", port: 0, journalPath: "/tmp/m.ndjson", mainnetFirstRoute: true }, { ...goldenEnv, ...evmEnv });
-    expect(plan.childScript).toBe(PUBLIC_ROUTER_PROCESS);
-    expect(JSON.stringify(plan)).not.toMatch(/SUBETHA_EVM_|localCounterparties/);
+  // 10 月の実証の構成（mainnet の 1 経路）は P-T10 で退役した（`docs/mainnet-public-i1-design.md` §10 D6）: 計画を作らない。
+  // mainnet の形の計画が公開の子（`PUBLIC_ROUTER_PROCESS`）で、testnet の EVM の env を持たないことは `tests/unit/mainnet-entry-config.test.ts` が見る。
+  test("退役した mainnet の 1 経路の選択肢は計画を作らない（testnet の EVM の env があっても）", () => {
+    expect(() => hostPlanOf({ activation: RAILS_NONE, bind: "127.0.0.1", port: 0, journalPath: "/tmp/m.ndjson", mainnetFirstRoute: true }, { ...goldenEnv, ...evmEnv })).toThrow(HostPlanError);
   });
 
   test("静的検査: 公開の子・能力の組み立て・公開の生成はローカル版の EVM testnet の env（Provider の URL・受取先・chain）と専用の子を参照しない。本番の入口は試験用の上書きを渡さない", () => {
