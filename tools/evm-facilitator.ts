@@ -1479,8 +1479,8 @@ export function blockAnswerOf(answer: unknown): ReaderAnswer<EvidenceBlock> {
  *   見ていれば、番号も同じ。
  * - 同じ block の取引の log（Codex 9）: block の hash と log の番号には取引が 1 つ（範囲が重ならない）。log の範囲は取引の位置の順
  *   （前の位置の取引の log は、後の位置の取引の log より前）。
- * - 時の順（Codex 9・12）: N < M の block の時刻は 時刻(M) ≥ 時刻(N) + (M − N)（block ごとに厳しく進む）。続く番号（N と N+1）の
- *   block は、N+1 の親の hash が N の hash（Codex 10 #3）。
+ * - 時の順（Codex 9・12。タスク P-T14b の b1 で「時刻は減らない」に置き換えた）: N < M の block の時刻は 時刻(M) ≥ 時刻(N)（同じ時刻の
+ *   続く block を受ける）。続く番号（N と N+1）の block は、N+1 の親の hash が N の hash（Codex 10 #3）。
  * - 自分の receipt の正規の block（Codex 12。`blockAgreementOf`）: 答えに取引の一覧があれば receipt の位置がその取引、gas の量があれば
  *   それが receipt の累計以上、base fee があれば区間をその値に縮める（`ownBaseFee`）。無い欄は比べない（限界）。
  * - 隣の位置の取引の log（Codex 10 #4）: 同じ block で続く位置（i と i+1。間に見ていない位置が無い）の取引は、log の番号も続く（log の
@@ -1533,13 +1533,13 @@ function sameBlock(a: EvidenceBlock, b: EvidenceBlock): boolean {
 }
 
 /**
- * 番号の違う 2 つの block の時の順。block の時刻は親より厳しく後なので、N < M なら 時刻(M) ≥ 時刻(N) + (M − N)（Codex 12: 離れた
- * block も）。N+1 は親の hash が N の hash。同じ番号は比べない。
+ * 番号の違う 2 つの block の時の順。時刻は減らない: N < M なら 時刻(M) ≥ 時刻(N)（離れた block も。Base は 1 秒に 5 block で、続く正規の
+ * block が同じ時刻を持つ: P-T14a の実測。限界: 時刻の進みが不自然に小さい組は拒まない）。N+1 は親の hash が N の hash。同じ番号は比べない。
  */
 function chronological(a: EvidenceBlock, b: EvidenceBlock): boolean {
   const [low, high] = a.number < b.number ? [a, b] : [b, a];
   if (low.number === high.number) return true;
-  if (high.timestamp < low.timestamp + (high.number - low.number)) return false;
+  if (high.timestamp < low.timestamp) return false;
   return !(high.number === low.number + 1n && high.parentHash !== low.hash);
 }
 

@@ -529,11 +529,14 @@ describe("receipt は記録した hash・署名者・block に結び付ける。
     expect(await startError(w)).toBe("recovery_inconsistent");
     expect(w.journal.records.length).toBe(3);
   });
-  // Codex 12: 番号の離れた block（N < M）でも、時刻は 1 つの block ごとに厳しく進む: 時刻(M) ≥ 時刻(N) + (M − N)。
+  // 番号の離れた block（N < M）の時刻は減らない: 時刻(M) ≥ 時刻(N)（Codex 12 の時は 時刻(M) ≥ 時刻(N) + (M − N) だった。P-T14b の b1 で
+  // 置き換えた: Base は 1 秒に 5 block で、続く正規の block が同じ時刻を持つ）。時刻が戻る組は拒む。
   test.each([
-    ["N+2 の時刻が N と同じ", 0n, "recovery_inconsistent"],
-    ["N+2 の時刻が N + 1（間の block の分が足りない）", 1n, "recovery_inconsistent"],
+    ["N+2 の時刻が N と同じ", 0n, undefined],
+    ["N+2 の時刻が N + 1（高さ 2 つに 1 秒）", 1n, undefined],
     ["N+2 の時刻が N + 2（対照）", 2n, undefined],
+    ["N+2 の時刻が N より 1 秒前", -1n, "recovery_inconsistent"],
+    ["N+2 の時刻が N より 5 秒前", -5n, "recovery_inconsistent"],
   ] as Array<[string, bigint, string | undefined]>)("自分の取引が block N と N+2 で %s", async (_label, gap, expected) => {
     const n = LATEST - 4n;
     const w = two({ blockNumber: n }, { blockNumber: n + 2n });
@@ -543,12 +546,63 @@ describe("receipt は記録した hash・署名者・block に結び付ける。
       call.method === "eth_getBlockByNumber" && (call.params as unknown[])[0] === `0x${(n + 2n).toString(16)}` ? { result: { ...w.stub.node().blockJson(far), timestamp: `0x${(base + gap).toString(16)}` } } : undefined,
     );
     expect(await startError(w)).toBe(expected);
+    if (expected === undefined) expect(rowsOf(w, "settled").length).toBe(2);
+    else expect(w.journal.records.length).toBe(3);
   });
   test("自分の取引が block N と N+1（親の hash は正しい）→ どちらも `settled`（対照）", async () => {
     const n = LATEST - 4n;
     const w = two({ blockNumber: n }, { blockNumber: n + 1n });
     await run(w);
     expect(rowsOf(w, "settled").length).toBe(2);
+  });
+  // P-T14b の b1: 続く block（N と N+1。親の hash は正しい）が同じ時刻 → 受ける。N+1 の時刻が N より前 → 拒む。
+  test.each([
+    ["N+1 の時刻が N と同じ", 0n, undefined],
+    ["N+1 の時刻が N より 1 秒前", -1n, "recovery_inconsistent"],
+  ] as Array<[string, bigint, string | undefined]>)("自分の取引が block N と N+1 で %s", async (_label, gap, expected) => {
+    const n = LATEST - 4n;
+    const w = two({ blockNumber: n }, { blockNumber: n + 1n });
+    const child = w.chain.at(n + 1n)!;
+    const base = w.chain.at(n)!.timestamp;
+    w.stub.override((call) =>
+      call.method === "eth_getBlockByNumber" && (call.params as unknown[])[0] === `0x${(n + 1n).toString(16)}` ? { result: { ...w.stub.node().blockJson(child), timestamp: `0x${(base + gap).toString(16)}` } } : undefined,
+    );
+    expect(await startError(w)).toBe(expected);
+    if (expected === undefined) expect(rowsOf(w, "settled").length).toBe(2);
+    else expect(w.journal.records.length).toBe(3);
+  });
+  /**
+   * 高さ `from` 以上の block の答え（番号でも tag でも）の時刻を、全て `timestamp` にする（同じ時刻が続く chain）。`except` の高さだけは
+   * その時刻にする（答えの書き換えは `override` の答えにも掛かるので、例外はここで渡す）。
+   */
+  const plateauFrom = (w: World, from: bigint, timestamp: bigint, except: { readonly number: bigint; readonly timestamp: bigint } | undefined = undefined): void => {
+    const inner = w.stub.decorate;
+    w.stub.decorate = (call, result) => {
+      const answer = inner === undefined ? result : inner(call, result);
+      if (call.method !== "eth_getBlockByNumber" || answer === null || typeof answer !== "object") return answer;
+      const number = BigInt((answer as { number: string }).number);
+      if (number < from) return answer;
+      return { ...answer, timestamp: `0x${(except !== undefined && except.number === number ? except.timestamp : timestamp).toString(16)}` };
+    };
+  };
+  // P-T14b の b1: 同じ時刻が続く（N から finalized の頭まで 5 つの block が全て同じ時刻）。自分の取引は N と N+1、N と N+3（離れた高さ）。
+  test.each([
+    ["N と N+1", 1n],
+    ["N と N+3（離れた高さ）", 3n],
+  ] as Array<[string, bigint]>)("N から頭まで全ての block が同じ時刻、自分の取引が %s → どちらも `settled`", async (_label, gap) => {
+    const n = LATEST - 4n;
+    const w = two({ blockNumber: n }, { blockNumber: n + gap });
+    plateauFrom(w, n, w.chain.at(n)!.timestamp);
+    await run(w);
+    expect(rowsOf(w, "settled").length).toBe(2);
+  });
+  test("N から頭まで全ての block が同じ時刻で、N+3 だけ 1 秒前（自分の取引は N と N+3）→ 起動しない（`recovery_inconsistent`）、行なし", async () => {
+    const n = LATEST - 4n;
+    const w = two({ blockNumber: n }, { blockNumber: n + 3n });
+    const base = w.chain.at(n)!.timestamp;
+    plateauFrom(w, n, base, { number: n + 3n, timestamp: base - 1n });
+    expect(await startError(w)).toBe("recovery_inconsistent");
+    expect(w.journal.records.length).toBe(3);
   });
 
   test("nonce 1 が nonce 0 より前の block → 起動しない（`recovery_inconsistent`）、行なし", async () => {
@@ -558,10 +612,21 @@ describe("receipt は記録した hash・署名者・block に結び付ける。
     expect(w.journal.records.length).toBe(3);
   });
 
-  // Codex 9: 時の順。finalized の子（親の hash は正しい）の時刻は親より後（同じ・前は食い違い）。
+  // 時の順。finalized の子（親の hash は正しい）の時刻は親より前でない（Codex 9 の時は「親より後」で、同じ時刻も食い違いだった。
+  // P-T14b の b1 で「時刻は減らない」に置き換えた: 同じ時刻は受ける）。
+  test("自分の成功の receipt が頭の 1 つ前、finalized の頭の時刻が親と同じ → `settled`", async () => {
+    const { w } = scene({ receipt: { blockNumber: LATEST - 1n }, chainNonce: 1n, balance: DEFAULT_BALANCE - COST, used: true });
+    const head = w.chain.head();
+    const parent = w.chain.at(LATEST - 1n)!;
+    w.stub.override((call) =>
+      call.method === "eth_getBlockByNumber" && (call.params as unknown[])[0] === "finalized" ? { result: { ...w.stub.node().blockJson(head), timestamp: w.stub.node().blockJson(parent).timestamp } } : undefined,
+    );
+    await run(w);
+    expect(rowsOf(w, "settled").length).toBe(1);
+  });
   test.each([
-    ["親と同じ", 0],
-    ["親より前", -5],
+    ["親より 1 秒前", -1],
+    ["親より 5 秒前", -5],
   ])("自分の成功の receipt が頭の 1 つ前、finalized の頭の時刻が%s → 起動しない（`recovery_inconsistent`）、行なし", async (_label, delta) => {
     const { w } = scene({ receipt: { blockNumber: LATEST - 1n }, chainNonce: 1n, balance: DEFAULT_BALANCE - COST, used: true });
     const head = w.chain.head();
