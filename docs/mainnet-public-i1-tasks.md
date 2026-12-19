@@ -409,6 +409,114 @@ Codex のレビューは親が回す（1 回目の結果と反映は、この節
 
 **b2 の Codex の 2 回目のレビュー**（gpt-6.3-astra、2026-12-20）: **APPROVE**（必須なし、推奨なし、細部なし。1 回目の 7 件は全て閉じた）。controller が同じ試験の組を自分で走らせた: 42 ファイル、2,847 件が通り、落ちたものは 0 件。`npm run types` は通る。**P-T13 への持ち越し**（reviewer の案）: 本番用の組み立てから Sepolia の枠と relay の口を外す形にするかを、本番の拒否を外す前に決める。
 
+### b3（本物の接続の部品。どの入口からも使わない library。2026-12-20）
+
+**作ったもの**（3 つの module。`tools/`・`src/` のどの file も import しない。import するのは `tests/` の下だけ。本物の host には 1 度も触れていない）:
+
+| module | 役割と約束 |
+|---|---|
+| `src/adapters/chain/https-json-rpc.ts` | https の JSON-RPC の transport（`createHttpsJsonRpcTransport({ url, guarded, context, deadlineMs, maxResponseBytes })` → `{ send(body, signal) }`。証拠の読み取りの transport と同じ形なので、facilitator の送る口・読む口にも、Router の証拠の読み手にも渡せる）。既にある守り（`createGuardedTransport`、`readBoundedBody`）の上に作り、守りを写していない。https だけ（ほかの scheme は作る時に断る）。userinfo のある URL は作る時に断る。転送に従わない（3xx は失敗）。再送しない（1 回の呼び出しで HTTP の要求は 1 回。421 の送り直しも無い）。答えの本文は流しながら数え、上限を越えたら切る。期限は 1 回の呼び出しの全体（名前解決・接続・header・本文）に 1 つで、呼ぶ側が取り消せる。失敗は `HttpsJsonRpcError`（文は `https json-rpc <符号>` の決まった 1 つ、`cause` なし。URL・答えの本文を持たない）。符号: `request_refused`・`not_sent`・`cancelled`・`deadline_exceeded`・`outcome_unknown`・`http_status`・`response_too_large`・`malformed_response`。欄 `delivery` は `not_sent`（送っていないと言える）か `maybe_delivered`（届いたかもしれない）。JSON でない答え・id の違う答え・batch の答えは `malformed_response`。要求の側も、1 つの JSON-RPC 2.0 の要求（batch・通知でない）だけを送る |
+| `src/adapters/chain/evm-evidence-https.ts` | `httpsEvidenceRpcTransport(rpc)`。上の transport の失敗を、証拠の読み手が既に知っている 2 つの例外（`EvidenceResponseTooLargeError`、`EvidenceTransportError`）に写すだけ。証拠の読み手（`evm-evidence-reader.ts`）は 1 文字も変えていない |
+| `tools/evm-facilitator-mainnet-chain-io.ts` | facilitator の本物の chain の読み取り（`mainnetChainIoOf({ maxLogRange })` → 核の `chainIoOf`）。network ごとの定数を持たない（chain id は `eip155:<数>` から読む。8453 の組でも 84532 の組でも同じコード）。chain の読み取り（生の JSON-RPC を 1 回ずつ）、x402 の SDK の verify（`@x402/evm` 2.28.0 の `ExactEvmScheme`）、`feesPerGas` の見積もり。viem の client は再送 0 回・CCIP の読み取りは無効・batch なし。SDK に渡す signer の送る関数は呼ばれたら落とす |
+
+試験の CA を信じる口は、既にある `createGuardedTransport` の試験用の引数（`tls.ca`・`lookup`・`dialForTest`）だけ。3 つの module は env・`process`・引数を読まず、CA を受け取る引数を持たない（試験で固定）。loopback を許す transport と、名前解決に期限の無い transport は、作る時に断る（`transport_policy`）。
+
+**触った file**: 上の 3 つ（新規）。`tools/rails-entry.ts`（注記だけ。`mainnetRouterProcessCapabilitiesOf` の「実際の RPC への transport は、P-T13 の承認まで、どの入口も作らない」に、設計の例外 1 つ = P-T14c の承認の記録がある時の `tests/` の下の試験の入口による 84532 への接続、を書き足した。ふるまいは変えていない）。試験: `tests/wire/mainnet-https-json-rpc.test.ts`（90 件）、`tests/wire/mainnet-chain-io-https.test.ts`（71 件）、`tests/unit/mainnet-real-connection-boundary.test.ts`（6 件）、fixture `tests/fixtures/mainnet-shape-https-front.ts`（合成の chain の前に置く loopback の https の口。要求を数え、SDK の読み取り = `eth_getCode`・`transferWithAuthorization` の simulate・Multicall3 の診断、に検証つきで答える）。この文書の「### b3」。既にある試験の期待は変えていない。`tools/evm-facilitator.ts` は触っていないので、`payment-reasons-pin` の行の番号は直していない。
+
+**SDK の verify と、引き渡しの印のある offer**: 本物の `ExactEvmScheme.verify` は、`extra.entry = "handover"` を持つ offer への正しい署名の EIP-3009 の authorization を**受ける**（`isValid: true` と payer。両方の組の形で確かめた。読み取りは `eth_getCode` 3 回と `eth_call` 1 回）。SDK が `extra` から読むのは `name` と `version` だけで（`node_modules/@x402/evm/dist/esm/exact/facilitator/index.mjs:101-110`）、`entry` は見ない。断ることを確かめたもの: 違う chain（部品が SDK の前に断る。署名だけが違う chain のものは SDK が `invalid_exact_evm_signature`）、違う contract（署名の domain が違う。code の無い asset も）、違う額、違う宛先、期限切れ、まだ有効でない窓、使った nonce（1 回目を本物の送信の口で合成の chain に載せた後の 2 回目）、残高の不足。
+
+**SDK で見つけたこと（部品の側で受けた）**:
+
+- SDK は資産の code の確かめを先に始め（`index.mjs:140` の `startAssetContractCheck`、`chunk-BPTXPSEK.mjs:69-117`）、署名や額で先に断るとその結果を待たない。読み取りが落ちると、誰も受けない reject が残る。facilitator の実行ファイルは受けられない reject で終了する（`tools/evm-facilitator.ts`・`tools/evm-facilitator-mainnet.ts` の `unhandledRejection`）ので、RPC の一時の不調で process が落ち得た。最初の試験の実行で 4 件出て分かった。
+- SDK は、届かなかった読み取りを自分で飲み込んで「無効」と答える所がある（支払う人の code が読めない → 署名が無効、simulate が届かない → simulate の失敗）。
+- 直し: 部品は 1 回の verify の読み取りを見張り、届かなかった読み取りが 1 つでもあれば、SDK の答えに関わらず `verify_unavailable` を投げる（届かないことを「無効」とも「有効」とも読まない）。node が error で答えた読み取り（revert など）は SDK の判断のまま。SDK に渡す `getCode` は失敗しても reject しない（印を立てて `undefined`）。試験: 「読み取りが落ちる間の verify…」（受けられない reject が 0 件）、「simulate の読み取りだけが届かない時も…」。
+- SDK は資産の code の結果を process の中に 15 分覚える（`DEFAULT_ASSET_CONTRACT_CACHE_TTL_MS`）。試験は `resetAssetContractCache` で消している。
+
+**決めたこと**:
+
+- 置き場所: transport と証拠のつなぎは `src/adapters/chain/`（証拠の読み手の隣）、facilitator の読み取りは `tools/`（指示のとおり独立の module）。
+- transport は `GuardedTransport` を受け取る（自分では作らない）。宛先の判定・名前解決の固定・転送の拒否・421 の送り直しの拒否は、既にある守り A のもの。
+- `not_sent` は、守り A が「要求の前」と言える符号（宛先の拒否・名前解決の失敗・接続の失敗・入口の拒否）の時だけ。それ以外の失敗は、届いたかもしれない側に倒す。接続の途中で期限・取り消しが来た時も `maybe_delivered`（送っていないと証明できない）。
+- 3xx は `outcome_unknown` になる（`redirect: "error"` の下では、fetch の失敗が転送か切断かを見分けられない。転送先には 1 回も届かない）。
+- 生の取引の送信は、核の送る口（`mainnetSendOf`）がこの transport を直接呼ぶ。viem を通る送信の道は作っていない。部品に送る関数は無い。mainnet の核が使わない `estimateTransferGas`・`waitForReceipt` は `unsupported` で断る。
+- `feesPerGas` は、最新の block の `baseFeePerGas` × 1.2 ＋ `eth_maxPriorityFeePerGas`（要求 2 回。`eth_gasPrice` への切り替えは無い。どちらかが読めなければ失敗）。
+- 読み取りの形の崩れは、核が分類する欄（`authorizationState`・`blockNumber`・`blockTimestamp`・`logs`）では核に渡し（無い → null、崩れ → 核が「食い違い」と読む値）、ほかは `malformed_answer` で落とす。
+- node の error の `data` は上に渡さない（文も渡さない。符号の数だけ）。
+
+**sabotage**（守りを 1 つずつ外し、落ちる試験を見て、戻した。`src/net/guarded-fetch.ts` に入れた 2 つも戻し、差分が無いことを確かめた）:
+
+| 記号 | 外したもの | 落ちた試験 |
+|---|---|---|
+| S1 | https だけ、の検査 | 6 件（「http / ws / wss / ftp / file / 大文字の HTTP の URL は作る時に断る」） |
+| S2 | userinfo の検査 | 3 件（「user と password / user だけ / password だけ のある URL は作る時に断る」） |
+| S3 | 受け取る transport の検査 | 2 件（「loopback を許す transport は受けない」「名前解決に期限の無い transport は受けない」） |
+| S4 | 転送に従わない（守り A の `redirect: "error"` を `follow` に。守り A はもう 1 つ、2 回目の dispatch の拒否でも止めるので、両方を外した） | 7 件（「301 / 302 / 303 / 307 / 308 の答えは失敗…」「同じ host の別の path への転送にも従わない」「421 → 要求は 1 回」）。`redirect` だけを外した時は 0 件（2 回目の dispatch の拒否が止める） |
+| S5 | 再送しない（部品に、失敗と 5xx で 1 回送り直す道を足した） | 13 件（「500 / 502 / 503 と Retry-After → 要求は 1 回」「要求を読んだ後に接続を切る → 要求は 1 回」「接続が 1 回目に拒まれても、つなぎ直さない」ほか） |
+| S5b | 421 の送り直しの拒否（守り A） | 1 件（「421（fetch の標準は新しい接続で送り直す） → 要求は 1 回」） |
+| S6 | 本文の上限 | 4 件（「Content-Length が上限を越える答えは…」「長さを言わずに流れ続ける答えは…」「上限ちょうどの答えは通る。1 バイト越えると断る」ほか） |
+| S7 | 全体の期限 | 7 件（「header が来ない / header の後に本文が止まる / 本文が少しずつ届き続けても / 接続が終わらない / 名前解決が終わらない → 期限で切る」ほか） |
+| S8 | 呼ぶ側の取り消し | 2 件（「呼ぶ側が途中で取り消す → すぐに `cancelled`」「本文を読んでいる途中の取り消しも効く」） |
+| S9a | 失敗の値に URL を持たせた | 7 件（「どの失敗の値にも、どの記録にも、URL の秘密の部分・host・答えの本文が無い」「失敗の文は符号ごとに決まった 1 つ」ほか） |
+| S9b | 失敗の値に答えの本文と `cause` を持たせた | 2 件（同じ秘密の試験ほか） |
+| S10a | 送る前の失敗を「分からない」にした | 8 件（「つながらない / 名前が引けない / 宛先が内部のアドレス / 宛先が loopback → `not_sent`」「証明書の名前が違う相手…」ほか） |
+| S10b | 送った後の失敗を「送っていない」にした | 12 件（「要求を読んだ後に接続が切れる → `outcome_unknown`…再送しない」ほか） |
+| S11 | 答えの id の検査 | 5 件（「id の違う答え（別の番号 / 同じ数字の文字列 / null / 無い）」ほか） |
+| S12 | batch の答えを通した | 4 件（「batch の答え（正しい答え 1 つの配列 / 空の配列 / 2 つの答えの配列）」ほか） |
+| S13 | JSON でない答えを通した | 6 件（「JSON でない / 空 / 途中で切れた JSON / UTF-8 でない → `malformed_response`」ほか） |
+| S14 | HTTP の status の検査 | 8 件（「200 でない答えは `http_status`」ほか） |
+| S15 | 要求の形の検査と、始める前の取り消し | 7 件（「batch の要求 / JSON でない要求 / id の無い要求 / … は送らない」「始める前に取り消されていれば、何も送らない」） |
+| C1 | viem の再送 0 回（3 回に） | 6 件（両方の組で「viem の client は再送しない…」ほか 2 つ） |
+| C2 | 届かなかった読み取りの印を見ない | 4 件（両方の組で「読み取りが落ちる間の verify…」「simulate の読み取りだけが届かない時も…」） |
+| C3 | `getCode` が reject する形に戻した | 2 件（「読み取りが落ちる間の verify…」。受けられない reject が出る） |
+| C4 | network の食い違いの検査 | 2 件（「違う chain の offer…は、SDK に渡す前に断る（読み取り 0 回）」） |
+| C5 | CCIP の読み取りの無効（と、error の `data` を上に渡す形） | 2 件（「simulate の revert が外の URL を名指しても…外へは 1 回も出ない」）。`data` だけを渡して `ccipRead: false` を残した時は 0 件（どちらか 1 つで止まる。守りは 2 つとも残してある） |
+| B1 | `tools/` の入口に部品の re-export を足した | 3 件（「import の到達…」「部品どうしの import は、決めた辺だけ…」「名前…」） |
+| B2 | `tools/` が import する `tests/fixtures/loopback.ts` に、部品への動的な import を足した | 1 件（「import の到達…」） |
+| B3 | `src/` の file に部品の静的な import（型だけ）を足した | 3 件（B1 と同じ 3 つ） |
+
+**試験の結果**: 足した 3 ファイルで 167 件（transport 90、chain の読み取り 71、静的 6）。指定の組（足した 3 ファイル ＋ `tests/unit/evm-facilitator*.test.ts`・`tests/wire/mainnet-shape-*.test.ts`・`tests/wire/mainnet-recovery-only.test.ts`・`tests/unit/mainnet-*.test.ts`・`tests/unit/payment-reasons-pin.test.ts`・`tests/wire/guarded-transport.test.ts`）に `no-direct-fetch`・`dynamic-wiring`・`dependency-direction` を足して、48 ファイル・3,054 件のうち 3,051 件が通る。落ちる 3 件は前からの T-A5・T-A6・T-A8（この Mac に 127.0.0.2 が無い）。受けられない reject は 0 件。`npm run types` は通る。
+
+**限界と、確かめていないこと**:
+
+- 本物の RPC には 1 度も触れていない。相手は全て loopback の合成の口（試験の CA の https）。本物の node の答えの形・速さ・上限は P-T14c で初めて見る。
+- 本物の核（`createEvmFacilitator` の mainnet の形）と、この読み取りの部品をつないだ通しの試験は無い（b4・b5 の範囲）。ここで見たのは、部品の単体と、SDK の verify、核の送る口と同じ形の生の送信が transport を 1 回で通ること。
+- SDK の読み取りに答える fixture の口（simulate・Multicall3）は、この試験のために書いた検証で、本物の USDC の contract ではない。SDK の読み取りの並びが変われば（SDK の版を上げた時）、fixture も読み直しが要る。
+- 試験は実装と一緒に書いた（先に落ちることを 1 件ずつは見ていない）。試験が守りを見ていることは、上の sabotage で確かめた。
+- 期限の上限は 10 分、本文の上限は 64 MiB まで（作る時に断る）。実際に使う値は、使う側（b4・P-T13）が決める。
+- 静的な試験の import の辿りは、b2 と同じく正規表現で読む。
+- 3 つの module は export なので、同じ process の中のコードは import すれば使える。止めているのは静的な試験だけで、実行時の守りではない（b2 の中継と同じ）。
+
+**Codex のレビュー 1 回目**（gpt-6.3-astra、2026-12-20。親が回した）: **REVISE**（必須 2、推奨 2、細部 1。全て反映）。reviewer は試験を走らせていない。ほかの所見: transport の守り・再送なし・「分からない」の倒し方・chain の読み取りの形・SDK の試験・入口からの隔離・公開物に秘密が無いことは、読んだ範囲で問題なし。`src/net/guarded-fetch.ts` は変えていない。
+
+反映したこと（試験を先に書き、直す前に落ちることを確かめた。「先に落ちた」はその試験）:
+
+| 指摘 | 直したこと | 試験 |
+|---|---|---|
+| 必須 1: 形の違う RPC の答えが「有効」になる（viem は、出力の無い関数の `eth_call` の `null`・`false` を成功と読む。`eth_getCode` の `true` は「code がある」になり、SDK の 15 分の覚えに入る） | viem の client の下で、答えの形を先に確かめる（`checkedCallOf`。`eth_call`・`eth_getCode` は偶数桁の hex、`eth_blockNumber`・`eth_chainId`・`eth_getBalance` は数量、`eth_sendRawTransaction` は 32 バイトの hash）。形の違う答えは `malformed_answer` で、viem に渡らない。verify の中では「読めなかった読み取り」に数えるので `verify_unavailable`。表に無い方法は、要求を出さずに `unsupported`。核の読み取り（`readerOf`）は、もとから 1 つずつ形を確かめている（形の違う答えは、核に「食い違い」の印で渡すか `malformed_answer`。肯定の値にならない）ので変えていない | 先に落ちた: 「simulate（`eth_call`）の形の違う答え … は「verify が読めない」。有効にしない」（10 通り × 2 つの組）、「`eth_getCode` の形の違う答え … 覚えにも入らない」（9 通り × 2。次の verify が code の無い答えで断られることで、覚えに入っていないことを見る）、「viem の client に渡す前に、答えの形を確かめる…」 |
+| 必須 2: 送った後の取り消しが `not_sent` になり得る（呼ぶ側の取り消しの理由が `ECONNREFUSED` を名乗ると、守り A が「接続の失敗」と分類する） | 取り消し・期限を、送る前の分類より先に見る。下の層には自分の signal を渡し、止める理由は決まった値だけ（呼ぶ側の理由を渡さない） | 先に落ちた: 「相手が POST を受け取った後の取り消しは、取り消しの理由が ECONNREFUSED / EHOSTUNREACH を名乗っても `not_sent` にならない」（ENOTFOUND・ECONNRESET は直す前から通る）、「取り消しの理由は、下の層に渡さない…」、「取り消された後に下の層が「接続の失敗」と言っても、取り消しを先に見る…」 |
+| 推奨 3: SDK が先に答えた後で落ちる読み取りを数えられない | 1 回の verify で始めた読み取りを全て覚え、SDK が答えた（か投げた）後に、全て終わるのを待ってから印を見る。「読めなかった読み取りが 1 つでもあれば `verify_unavailable`」が、遅れて落ちる読み取りにも成り立つ。待つ時間は transport の期限で限られる | 先に落ちた: 「資産の code の読み取りだけが遅れて落ちる時…」（受けられない reject も 0 件） |
+| 推奨 4: 期限が、読み終えた後の同期の処理を覆わない | 経過の時間（単調な時計）を、復号と JSON の読み取りの後・成功を返す前に見る。期限は `AbortSignal.timeout` をやめ、自分の timer と経過の時間の両方で見る | 先に落ちた: 「期限は、答えを読み終えた後の処理も覆う…」 |
+| 細部 5: 重なった守りを 1 つずつ固定する | 設定の値で見る試験を足した: 部品の出す fetch の `redirect: "error"`、viem の client の `ccipRead: false`・再送 0 回 | 直す前から通る。1 つずつ外すと落ちることを確かめた（`redirect` だけ → 1 件、`ccipRead` だけ → 1 件。前の表の S4・C5 の「単独では 0 件」は、これで閉じた） |
+
+直しの後の、変わった約束: 送る前の失敗（`not_sent`）は、取り消しも期限も起きていない時だけ。期限を過ぎて分かった失敗は、送る前のものでも `deadline_exceeded`（届いたかもしれない側）。sabotage の表（S1〜S15、C1〜C5、B1〜B3）は 1 回目のレビューの前のもので、この直しの後には回し直していない。
+
+**1 回目のレビューの後の試験の結果**: 足した 3 ファイルで 217 件（transport 98、chain の読み取り 113、静的 6）。同じ指定の組で 48 ファイル・3,104 件のうち 3,101 件が通る（落ちる 3 件は前からの T-A5・T-A6・T-A8）。受けられない reject は 0 件。`npm run types` は通る。
+
+**Codex のレビュー 2 回目**（gpt-6.3-astra、2026-12-20。親が回した）: **REVISE**（1 回目の 5 件のうち、取り消し・期限・設定の固定の 3 件は閉じた。答えの形の検査と、読み取りを待つ所の 2 件が一部残った）。reviewer は試験を走らせていない。reviewer の所見: `0x` の答えそのものは正しい（SDK は simulate の前に資産の code を確かめる）。核は EIP-6492 の署名を先に除くので、`tryAggregate` は支えている道では診断だけ。
+
+反映したこと（試験を先に書き、直す前に落ちることを確かめた）:
+
+| 指摘 | 直したこと | 試験 |
+|---|---|---|
+| 必須: 偶数桁の hex では足りない（viem は、出力の無い関数に 32 バイトの 0 の語が返っても成功と読み、ERC-1271 の bytes4 の詰め物を見ない） | viem の client を通る `eth_call` を、selector の閉じた一覧にした（`CALL_RESULT_RULES`）。一覧に無い selector・宛先の無い `eth_call`・4 バイトに足りない data は、要求を出さずに `unsupported`。答えは selector ごとの正しい形だけ: `transferWithAuthorization`（v・r・s の署名、`bytes` の署名の 2 つ）は `0x` ちょうど、`isValidSignature(bytes32,bytes)` は bytes4 の 1 語ちょうど（詰め物は 0。値の判断は SDK のまま）、診断の `tryAggregate(bool,(address,bytes)[])` は `(bool,bytes)[]` の正しい encoding（読み直して同じ並びに戻る）で、頼んだ呼び出しと同じ数。合わない答えは `malformed_answer`、verify の中では `verify_unavailable`。SDK の verify が支えている道で出す `eth_call` はこの 4 つで全て（`node_modules/@x402/evm/dist/esm/chunk-BEMCJZKA.mjs:83-96` の ERC-1271、`chunk-DBLZWTJ6.mjs:153-260` の simulate と診断、`chunk-VS3RYAYE.mjs:32-76` の multicall）。核の読み取りの `authorizationState` は viem を通らず、前から 0 か 1 の語ちょうどだけを読む | 先に落ちた: 「simulate の答えが `0x` ちょうどでない（32 バイトの 0 の語 / 1 バイト / 32 バイトの 1 の語 / 2 語）: どちらの overload でも…」、「ERC-1271 の答えが正しい 1 語でない（詰め物が 0 でない / 全て f / 4 バイトだけ / 31 バイト / 2 語 / 空）…」、「診断の aggregate…」（空・切れた・余り・0 個・3 個・ずれた offset・null）、「決めていない selector の `eth_call`…は、要求を出さずに断る」。対照（直す前から通る）: 正しい形ではどちらの overload も有効、正しい形の「違う値」は SDK の判断で「署名が無効」、正しい形の診断は SDK の理由（使った nonce・残高） |
+| 推奨: `eth_getCode` への JSON-RPC の error は、待ち終えた後に印が立つことがある | 印を、見張りの中（待つ対象の promise の中）で立てる。SDK の判断に残すのは `eth_call` への node の error（revert）だけ | 先に落ちた: 「資産の code の読み取りが遅れて JSON-RPC の error で答える時も同じ…」（3 回くり返して同じ） |
+
+contract の wallet（ERC-1271）の道は、合成の口ではなく、試験の中の台本の transport で見た（合成の chain の口は、鍵の持ち主の支払う人だけを扱う）。
+
+**2 回目のレビューの後の試験の結果**: 足した 3 ファイルで 233 件（transport 98、chain の読み取り 129、静的 6）。同じ指定の組で 48 ファイル・3,120 件のうち 3,117 件が通る（落ちる 3 件は前からの T-A5・T-A6・T-A8）。受けられない reject は 0 件。`npm run types` は通る。
+
+**b3 の Codex の 3 回目のレビュー**（gpt-6.3-astra、2026-12-20）: **APPROVE**（必須なし。2 回目の 2 件は閉じた。SDK の 2.28.0 の verify が使う呼び出しは 4 種類で、足りている。viem に届く前に確かめない道は無い）。controller が b3 の試験と静的な守りを自分で走らせた: 6 ファイル、266 件が通る。`npm run types` は通る。
+
 ## P-T0 の結果（2026-12-16）
 
 コードは変えていない。6 点とも成り立ち、設計には戻さない。(3) と (5) は前提つき。
