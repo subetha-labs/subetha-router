@@ -1,0 +1,41 @@
+{
+  "v": 1,
+  "chain": 84532,
+  "limits": {
+    "maxSuccesses": 3,
+    "maxAttempts": 6,
+    "maxBuyerSignatures": 6,
+    "maxRouterSignatures": 6,
+    "maxSends": 6,
+    "maxGasSpendWei": "500000000000000"
+  },
+  "upstream": {
+    "origin": "https://upstream.example.invalid",
+    "path": "/v1/example",
+    "payTo": "0x00000000000000000000000000000000000000e1",
+    "amount": "10000"
+  },
+  "amounts": {
+    "upstream": "10000",
+    "fee": "3000",
+    "buyerPayment": "13000"
+  },
+  "addresses": {
+    "buyer": "0x00000000000000000000000000000000000000a1",
+    "routerSigner": "0x00000000000000000000000000000000000000b1",
+    "gasSigner": "0x00000000000000000000000000000000000000c1",
+    "recipient": "0x00000000000000000000000000000000000000d1"
+  },
+  "rpc": {
+    "operators": [
+      { "name": "Example Operator A", "hosts": ["rpc.operator-a.invalid"] },
+      { "name": "Example Operator B", "hosts": ["rpc.operator-b.invalid"] }
+    ],
+    "send": "Example Operator B",
+    "evidence": "Example Operator A"
+  },
+  "entry": {
+    "bind": "127.0.0.1"
+  },
+  "publicOrigin": "https://router.example.invalid"
+}
