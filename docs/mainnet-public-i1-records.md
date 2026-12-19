@@ -5,6 +5,8 @@
 
 決まりは全て「**印のある journal**」（§1 の見出しの行で始まる journal）の注文にだけ掛かる。testnet の journal・設定・応答は変えない。
 
+2026-12-20 に、P-T12 までの実装（`src/core/mainnet-records.ts`・`src/core/journal.ts`・`tools/evm-facilitator.ts`）と照らした。直したのは §3（鎖が壊れた時は配備の全体の起動を拒む、停止の印、`recovery_owned`）と §9（印と控えの拒否の語）。
+
 ## 1. journal の見出しの行と初期化（D §2.4）
 
 - 印のある journal の **1 行目は見出しの行**で、行の形（`seq`・`at`・`paymentId`・`event`・`patch`）を**満たさない** JSON の object:
@@ -48,7 +50,9 @@
 
 `@deployment` は注文の id として使わない（reducer が予約する。P-T4b）。
 
-行の鎖（追記と再生の両方で守る。1 つでも破れたら、その注文は読めない注文）は D §2.4 の表のとおりで、`EVIDENCE_ROW_RULES` が同じ 14 行を持つ:
+**停止の印**（ファイル。行ではない）: 前提の崩れを見た Router は、`deployment_halted` の行より**先に**、控えの名前に `.halted` を付けたファイルを書く。1 行で、版・配備の id・時刻・原因の符号。Router は消さない。印がある間は、起動も初期化も拒む。消すのは停止を解く道具（`tools/halt-release.ts`）の最後の段だけ。印も行も書けなかった時は、その注文について何も書かない。「前提の崩れによる不明」の行があるのに停止の行が効いていない journal は、起動を拒む（`halt_unrecorded`）。（P-T5b・P-T5c）
+
+行の鎖（追記と再生の両方で守る）は D §2.4 の表のとおりで、`EVIDENCE_ROW_RULES` が同じ 14 行を持つ。追記では、破る行を 1 バイトも書かない。再生で 1 つでも破れていたら、**配備の全体の起動を拒む**（その注文だけを読めない注文にはしない。P-T4b。D v5.3 も同じ）。回復中の止めの間、確かめ直しの対象の注文の決済・証拠・発行・見届けの行（下の表の行と、状態を終わらせる行。`isMarkedObservationRow`）は確かめ直しの操作だけが書け、ほかの所が書こうとすると `recovery_owned` で断る。保管の期限の行（`handover_credential_expired`）と返金の行は対象でない（P-T5b・P-T5c）:
 
 | 行 | 回数 | 先に要る行 | あってはならない行 |
 |---|---|---|---|
@@ -204,5 +208,6 @@ body の欄は `success`（必須、真偽）・`network`（必須）・`transac
 | `submit_intent`（意図の行） | `intrinsicGas` | 印のある journal では必須（送る口の意図の行） | 署名した取引の calldata の intrinsic gas（10 進）。起動の復旧が、receipt の gas の量のちょうどの下限として使う |
 | `gas_cap_raise` の**保留の行**（`observedBalanceWei` を持つ行） | `unsentKey` | 保留の行を書いた時に、意図の行を書いたがまだ送っていない鍵があった時だけ | その鍵。その鍵の予約は勘定の範囲に入れていない（送っていない予約は残高を減らさない）。再生も同じ規則で範囲を確かめ、以後その鍵の送った証拠の行を受けない |
 
-- 印の 3 つの欄（`deploymentId`・`asset`・`policy`）は**揃って**書く。1 つでも欠ける・形が違う時は journal を読まない（`journal_malformed`）。chain は既存の `network`、署名者は既存の `signer` が印を兼ねる。
-- 控え（`EVM_FACILITATOR_MAINNET_CHECKPOINT`）は Router と同じ形と連鎖（見出し = 最初の行、seq = その後の行の数）。
+- 印の 3 つの欄（`deploymentId`・`asset`・`policy`）は**揃って**書く。chain は既存の `network`、署名者は既存の `signer` が印を兼ねる。
+- 印の拒否は、検査の段ごとに語が違う: (1) ファイルの journal の行を読む段（`parseMainnetGasCapLine`）は、揃わない・形の違う印や、別の network の行を、行の形の誤りとして読まない。mainnet の入口（`tools/evm-facilitator-mainnet.ts`）では、この段の失敗は `journal_unavailable` と出る。(2) 読んだ行の検査（`checkMainnetGasJournal`）では、形の違う印は `journal_malformed`、別の network の行は `journal_network_mismatch`。(3) 印と控えの照合では、印が無い・期待（配備の id・chain・資産・方針）と違う時は `journal_mark_mismatch`（署名者の違いは `gas_signer_mismatch`）。
+- 控え（`EVM_FACILITATOR_MAINNET_CHECKPOINT`）は Router と同じ形と連鎖（見出し = 最初の行、seq = その後の行の数）。控えが無い → `journal_copy_missing`。形が違う・別の配備・journal が短い・digest が違う → `journal_copy_mismatch`。

@@ -101,7 +101,7 @@ Authorization: Bearer <運用者の token>
   resolve --key <key> --gas-used-wei <確かめた実費、無ければ 0> --reason <原因>
   ```
 
-  **コマンドの入口（P-T11）**: `tsx tools/evm-facilitator-mainnet.ts resolve …` と `tsx tools/evm-facilitator-mainnet.ts raise-cap …`（`runMainnetToolCli`）。facilitator と同じ env の名前（`EVM_FACILITATOR_MAINNET_JOURNAL`・`EVM_FACILITATOR_MAINNET_CHECKPOINT`・`EVM_FACILITATOR_MAINNET_DEPLOYMENT_ID` と鍵などの値）を読み、facilitator と同じ lock（journal の隣の `facilitator.lock`）を取る。facilitator が動いている間は、標準エラーに `evm-facilitator-mainnet: facilitator_locked: another facilitator or raise-cap holds the journal lock` を出して何も書かない。**道具を使う前に入口ごと止める**（drain の `drain: complete <id>` を確かめる）: facilitator の子だけを止めると、入口の見守りが新しい facilitator を立て直し、lock を取り直す。両方の道具とも、印のある journal と、それに合う控え・配置の id だけを受ける（印の無い journal は `journal_mark_mismatch`、控えか配置の id の env が無い時は `journal_copy_missing`、控えが合わない時は `journal_copy_mismatch`）。無い journal は作らない。**この版の入口は本番の束だけを使い、env を 1 つも読む前に `facilitator_mainnet_refused` で拒む**（段階 A の束を入口に渡すのは P-T12）。そのため、まだ mainnet の運用者の解決と上限の補充はできない。また、入れた額・損失の記録（`raise-cap --add-funded-wei`・`--add-loss-wei`）に要る残高の読み取りの transport を入口は作らない（`gas_balance_unavailable`。本番の transport は P-T13）。上限だけを上げる `--add-wei` は残高を読まない。
+  **コマンドの入口（P-T11）**: `tsx tools/evm-facilitator-mainnet.ts resolve …` と `tsx tools/evm-facilitator-mainnet.ts raise-cap …`（`runMainnetToolCli`）。facilitator と同じ env の名前（`EVM_FACILITATOR_MAINNET_JOURNAL`・`EVM_FACILITATOR_MAINNET_CHECKPOINT`・`EVM_FACILITATOR_MAINNET_DEPLOYMENT_ID` と鍵などの値）を読み、facilitator と同じ lock（journal の隣の `facilitator.lock`）を取る。facilitator が動いている間は、標準エラーに `evm-facilitator-mainnet: facilitator_locked: another facilitator or raise-cap holds the journal lock` を出して何も書かない。**道具を使う前に入口ごと止める**（drain の `drain: complete <id>` を確かめる）: facilitator の子だけを止めると、入口の見守りが新しい facilitator を立て直し、lock を取り直す。両方の道具とも、印のある journal と、それに合う控え・配置の id だけを受ける（印の無い journal は `journal_mark_mismatch`、控えか配置の id の env が無い時は `journal_copy_missing`、控えが合わない時は `journal_copy_mismatch`）。無い journal は作らない。**この版の入口は本番の束だけを使い、env を 1 つも読む前に `facilitator_mainnet_refused` で拒む**（段階 A の束を入口に渡すことは P-T12 でしなかった。P-T13 で本番の拒否と一緒に外す）。そのため、まだ mainnet の運用者の解決と上限の補充はできない。また、入れた額・損失の記録（`raise-cap --add-funded-wei`・`--add-loss-wei`）に要る残高の読み取りの transport を入口は作らない（`gas_balance_unavailable`。本番の transport は P-T13）。上限だけを上げる `--add-wei` は残高を読まない。
 
   結果の確かめ方: 成功すると終了の符号 0 で、標準出力に `{"event":"resolved_by_operator","network":"eip155:8453","gasUsedWei":"…"}` の 1 行を出す。失敗は 0 でない符号と、標準エラーに決まった語（`resolve_refused: the key is not unresolved` など）。その後の facilitator の起動が通り、準備の口（`/ready`）が ready を返し、その鍵が未解決として数えられていないこと（journal の最後の行が `resolved_by_operator` で、控えがその行まで進んでいること）を確かめる。
 
@@ -160,7 +160,21 @@ Router が受信の証拠の前提の崩れ（実装の slot の値が承認し�
 
 **返金（オーナーの方針）**: 上流に払っていない場合だけ手作業で返す。上流に払った分は返さない。運用者が返してよいのは、返金の運用者の口（`/operator/refunds/candidates` → `plan` → `signed` → `sent`）が対象として出した注文だけで、方針は `router.refunds.policy` = `manual`。
 
-**オーナーの判断を待つもの（運用者は返さない）**: 上流用の署名（authorization）を**発行した**注文は、その署名が使われていない・期限が切れたと見えても、運用者の判断で返さない。発行して使われなかった・期限切れの authorization の扱いは、オーナーの決定を待つ（`docs/mainnet-public-i1-tasks.md` の持ち越し）。その注文は記録を保ったまま、オーナーに一覧を渡す。
+**上流に渡した署名が使われなかった注文（オーナーの決定、2026-12-20）**: Router が上流用の署名（authorization）を**発行した**注文で、その署名が使われずに期限が切れた、または取り消された時は、手作業で返す。ただし、**期限が過ぎ、確定した block で、その authorization が使われていないと確かめた後だけ**。確かめる前は返さない。上の方針「上流に払っていない場合だけ返す」を細かくしたもの（設計 §2.6・§10）。
+
+確かめる順（1 つでも満たさなければ、そこで止めて返さない）:
+
+1. 受信の支払いが確定している: その注文の見届けの決着が `finalized` で、外れていない（`source_displaced` のままでない）。配備が止まっていない・回復中の止めが済んでいる。
+2. 署名の期限が過ぎた: 署名の前の記録の行（`handover_authorization`）の `validBefore` より、**確定した block の時刻**が後か等しい。壁の時計では決めない。
+3. 署名が使われていない: 2 と同じ確定した block で、記録した `from` と `nonce` の `authorizationState` が偽（使われずに期限が切れた）。または、確定した取り消しの log があり、その nonce の送金の log が無い（取り消し）。使われていれば返さない（上流に払った分）。
+4. 1〜3 の後でだけ、返金の運用者の口で返す。返金先は束縛した支払者 1 人、額は注文の額。
+
+**今の道具でできること・できないこと**（2026-12-20 の時点）:
+
+- 返金の運用者の口（`plan`）は、3 の確かめを Router が行う読み取り（`readRefundOutbound`）を、**発行した注文を含む**、署名の前の記録のある全ての兄弟の注文に、判定より先に走らせる（`src/core/handover.ts` の返金の chain の読み取り、`src/core/store.ts` の `markedRefundOutboundTargetsOf`）。使われた・確かめられない時は、そこで `outbound_used`・`outbound_unresolved` で断る。読み取りが通っても、その後の判定（`src/core/refund-eligibility.ts` の `markedSiblingRefusal`）で、発行した注文は **`issued` で断る**（決定の前の、より厳しい決まりのまま。ほかの検査が先に断れば、その理由が返る）。**今の道具では、この場合を返せない。** 決定のとおりに返すには、コードの変更（3 の確かめが通った時に `issued` の拒否を外す）が要り、まだしていない。
+- 一覧の道具（`npm run refunds -- list --journal <path>`）は、兄弟の注文がまだ終わっていない・受取先が返金の途中なら `in_progress` と出し、そうでなければ、発行した注文を区分 U（`authorization_recorded`）として出す。運用者は手で chain を読んで返すことはしない。
+- 本番の証拠の読み手（Base mainnet の実際の RPC への接続）は、P-T13 までどの入口も作らない。そのため、本番の配備で 2・3 の確かめを今の道具で行う道は、発行していない注文を含めて、まだ無い（P-T14 の testnet の試験の入口は別の話で、本番の配備には使わない）。
+- コードが変わるまで、運用者はこの場合を返さない。その注文は記録を保ったまま、オーナーに一覧を渡す。
 
 ## 8. 時計の壊れ
 
@@ -182,7 +196,7 @@ Router の診断の符号の一覧（`src/shared/diagnostics.ts` の `DIAG_CODES
 ## 11. この版に無いもの
 
 - 本番の拒否を外すこと、実際の RPC への接続、本物の値での起動（P-T13。オーナーの承認）。
-- facilitator の運用者の道具（`resolve`・`raise-cap`）の入口に段階 A の束を渡すこと（§5。入口は P-T11 で足したが、本番の束で拒む。P-T12）と、残高の読み取りの transport（P-T13）。
+- facilitator の運用者の道具（`resolve`・`raise-cap`）の入口に段階 A の束を渡すこと（§5。入口は P-T11 で足したが、本番の束で拒む。P-T12 ではせず、P-T13 で本番の拒否と一緒に外す）と、残高の読み取りの transport（P-T13）。
 - 停止を解く道具の証拠の読み手（§6a。P-T13）。
-- 発行して使われなかった・期限切れの authorization の返金の扱い（§7。オーナーの決定待ち）。
+- 発行して使われなかった・期限切れの authorization の返金を、返金の運用者の口で行うこと（§7。扱いは 2026-12-20 にオーナーが決めたが、口は今も `issued` で断る。コードの変更が要る）。
 - **持ち越し（未解決）**: 返金の送信の側の読み取り（`readRefundOutbound`）の再利用（P-T5d から持ち越し）。P-T10 では小さな再利用の場所が見つからず、手を付けていない。次に返金か facilitator の復旧を触るタスクで、使い回すか、使い回さない理由を書いて閉じる。
