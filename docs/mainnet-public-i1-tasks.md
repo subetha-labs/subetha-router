@@ -308,6 +308,107 @@ Codex の設計のレビュー（gpt-6.3-astra、2026-12-20）: 1 回目 **REVIS
 - `sameBlock`（同じ高さの block の一致）は、取引の一覧・base fee・gas の欄を、両方の観測にある時だけ比べる（前からの形。「全ての欄が同じ」は、ある欄について）。
 - 証拠の窓と予算（`confirmations` 20・`budgetMs`・`searchReserveMs`・`logWindowBlocks`。`src/config-mainnet.ts`）は block の間隔に依るが、P-T13 の公開の条件の 4 と 5 のとおりで、ここでは触っていない。
 
+### b2（本物の核を 84532 の試験の束で動かす、試験だけの道。2026-12-20）
+
+Codex のレビューは親が回す（1 回目の結果と反映は、この節の終わり）。書き手は commit していない。
+
+**境界の形**: 核が「組」（network・chain id・資産・EIP-712 の domain・承認した実装・network の表の 6 つを 1 組）を、閉じた 2 つだけ持つ。
+
+- `tools/evm-facilitator.ts`: 本番の組 `PRODUCTION_KNOWN_CORE_FRAME`（`STAGE_A_APPROVED` と `KNOWN_NETWORKS` から作る）と、Base Sepolia の形の組（export しない定数。84532・その USDC・domain `USDC`/`2`・P-T14a で読んだ実装 `0xd74c…c5b5`・84532 の行だけを `mainnet` にした表）。`knownCoreFrameOf` が、渡された組を**値で**この 2 つと比べる: 凍った素の object で、欄はちょうど 6 つ（domain はちょうど 2 つ）、全ての欄と表の全ての行が同じ組がちょうど 1 つ。合えば、渡された object ではなく核の自分の組を使う。
+- 本番の入口 `createEvmFacilitator(options)` は引数も型も変えていない。中身は、私的な共通の実装 `createEvmFacilitatorOn(options, 本番の組)` を呼ぶ 1 行。組を受ける入口 `createEvmFacilitatorWithCoreFrame(options, 組)` は別の関数で、本番でない組は mainnet の形の枠と一緒の時だけ（枠なし・表の上書き `knownNetworks` は拒む）。
+- `tools/evm-facilitator-mainnet.ts`: 本番の入口 `createMainnetFacilitatorForTest`・`startMainnetFacilitatorForTest` は、引数を変えず、本番の組だけを渡す。組を受ける中継 `createMainnetFacilitatorWithCoreFrame`・`startMainnetFacilitatorWithCoreFrame` を足した。束の検査 `bundlePortOf` は、本番でない組では、束の network・chain id・資産・domain・実装が組と全て同じことも求める（違えば `mainnet_bundle_mismatch`、env を読む前）。停止中の道具（`resolve`・`raise-cap`）は組を受けず、いつも本番の組（84532 の束を拒む）。
+- `tests/fixtures/mainnet-shape-84532-factory.ts`（試験だけの factory）: 試験の束（`tests/fixtures/mainnet-shape-host.ts`）の値から凍った組を 1 つ作り、中継に渡す。factory は組の引数を取らない。束と核の定数は別々に書かれていて、核が値で突き合わせる。
+- env・コマンドの引数・要求の欄・枠の欄のどれも、組を選ばない（組は、呼ぶコードが関数で選ぶだけ）。組の定義から枠の検査までのコードに env・`process`・`argv` の読み取りが無いことを、静的な試験で固定した。
+
+**この形にした理由**: 頼まれた「受け入れられる形」（凍った組を値で閉じた 2 つと比べる核の内側の入口、本番の入口は本番の組だけ）のとおり。より厳しくした所は 3 つ: (1) 84532 の組の定数を export しない（`tools/` のほかの file から名前で取れない）、(2) 合った後は渡された object を捨てて核の自分の組を使う（後からの書き換えが効かない）、(3) `tests/` の factory が束から自分で組を作るので、束の値（とくに実装）が核の定数とずれると、起動の前に拒まれる。上限・gas の方針・方針の digest・`coreFrameOf` の入力の検査・journal の再生の検査は、どちらの組でも同じコードで、値は `STAGE_A_APPROVED` のまま（組に上限の欄は無く、余分な欄は拒む）。
+
+**b1 からの持ち越し（裏の復旧）**: 核の中で Base Sepolia の testnet の形の振る舞いに入る条件を、1 つの述語 `isLegacyGuarded`（枠が無い、かつ 84532）にまとめた。3 か所（保留の後の `scheduleRecovery`、verify の準備の条件、準備の口の一覧）がこれを使う。枠のある核は、84532 でも、起動の復旧（`recoverAtStart`）と receipt の結び付けだけで、裏の復帰・`reconcile` を通らない。testnet の形の settle の中の 1 か所（枠のある核は先に返るので届かない）は `isGuardedNetwork` のまま。
+
+**journal の印**: 印の期待の資産は組のもの（`known.frame.asset`。前は `STAGE_A_APPROVED.usdc.asset`）。作る時（意図の資産と印の照合）と確かめる時で同じ 1 つの値。本番の組では前と同じ値。
+
+**触ったファイル**:
+
+- `tools/evm-facilitator.ts`: 組と `knownCoreFrameOf`、`createEvmFacilitatorWithCoreFrame`、`isLegacyGuarded`、印の資産、`mainnetFrameLimitsOf`・`coreFrameOf` が組を受ける。
+- `tools/evm-facilitator-mainnet.ts`: 中継 2 つ、`bundlePortOf` の組の検査。
+- `src/shared/payment-reasons.ts`: `tools/evm-facilitator.ts` の行が増えたので、`REASON_EXCLUSIONS` の `self_facilitator` の 13 行の行の番号を直した（レビューの前は前半 +109・後半 +135、1 回目のレビューの直しの後は前半 +127・後半 +155。値・理由は変えていない。前のタスクと同じ直し方）。
+- `tests/fixtures/mainnet-shape-host.ts`: 84532 の束の `expectedImplementation` を、合成の値から P-T14a で読んだ `0xd74cc5d436923b8ba2c179b4bca2841d8a52c5b5` に替えた（`tests/wire/mainnet-recovery-only.test.ts` の合成の chain はこの定数を使うので、そのまま付いてくる）。
+- `tests/fixtures/mainnet-shape-real-facilitator-process.ts`: 束の選択が `84532` の時だけ factory で起動する（無指定・`8453` は前と同じ）。
+- `tests/fixtures/mainnet-shape-flow-harness.ts`: `startWorld(shape)`（既定は 8453）。`openOrder` が、提示の network・domain・資産を選んだ束と比べる（8453 の既存の試験にも資産の確かめが 1 つ足された。期待は変えていない）。
+- 新規: `tests/fixtures/mainnet-shape-84532-factory.ts`、`tests/fixtures/mainnet-shape-84532-rig.ts`（8453 の部品 `mainnet-send.ts` を 84532 の値で組む）、`tests/unit/mainnet-shape-84532-frame.test.ts`（106 件）、`tests/unit/mainnet-shape-84532-boundary.test.ts`（静的、6 件）、`tests/wire/mainnet-shape-84532-flow.test.ts`（実プロセス、3 件）。
+- 既存の試験の期待は 1 つも変えていない。既存の静的な守り（`tests/wire/mainnet-recovery-only.test.ts`・`tests/wire/mainnet-shape-flow.test.ts`）も変えていない。`src/deployment-constants.ts`・本番の束・本番の 3 つの拒否は触っていない。
+
+**足した試験**:
+
+- 84532 で動く（単体）: settle が 1 回だけ送り（chain id 84532、宛先は 84532 の USDC）、receipt を結び付けて 200。印は 84532 とその USDC。立て直しは起動の復旧で `settled`（`via: startup`）、送らない。8453 の核と、準備の口・verify・settle の読み取りの列・書き込みの列・RPC の列・log の列が同じ。zUSDC は `asset_not_in_table`。受信の上限は本番と同じ。
+- 84532 で動く（実プロセス。本物の facilitator の子 + 確かめる合成の chain + 通しの harness）: 購入 1 件（送信 1 回、journal は `gas_cap_init`・`submit_intent`・`submitted`・`settled`、見届けが確定で決着、正常に停止）。送った直後に SIGKILL → 立て直した核が起動の復旧で結び付ける（送信は 1 回のまま、`recovered` は `own: settled` の 1 件、古い形の log は 0）、次の購入は通る。
+- 裏の復旧が動かない: 保留になった 84532 の核は 15 秒の timer を仕掛けない。捕まえた timer を全て鳴らし、古い照合なら解ける chain にしても、読み取り・行・log は増えず保留のまま。
+- 組の拒否（29 通り × 核と入口）: 余分な欄（上限・gas・除外・本番の印）、欄の欠け、凍っていない、network の混ざり、chain・資産・domain・実装のすり替え、表の食い違い（本番の表・ほかの行・資産の domain・空・凍っていない写し）、本番の値に 84532 の表、getter、class の instance。入口は env・transport・lock・journal・listen に触れない。
+- 束と組の食い違い（13 通り）: 8453 の束、値のすり替え、上限・gas の引き上げ → `mainnet_bundle_mismatch`。env の network の混ざり → 鍵を読む前に `mainnet_mixed_with_testnet`。chain のすり替え → `preflight_chain_id`、実装のすり替え → `preflight_implementation`。
+- 本番の道: `createMainnetFacilitatorForTest`・`startMainnetFacilitatorForTest`・`resolve`・`raise-cap`・`runMainnetToolCli` に 84532 の束 → `mainnet_bundle_mismatch`（鍵の読み取り 0・listen 0・送信 0・journal と控えは変わらない）。2 つ目の引数・余分な欄・env の名前・コマンドの引数で組を選べない。testnet の実行ファイルは mainnet の形の env を鍵の前に拒む。本物の facilitator の試験の入口に 84532 と本番の束 → 本番の拒否。
+- journal: 束をまたいだ再生は両方の向きで `journal_network_mismatch`（行は増えない）。ファイルの journal も束をまたいで読めない。印だけを壊した 84532 の journal（資産が 8453 の USDC・別の address・方針・配置の id）→ `journal_mark_mismatch`。逆（8453 の journal で印の資産だけ 84532）も拒む。
+- 静的: `tools/`・`src/` の全ての file から、静的な import・re-export・動的な import を辿っても factory・84532 の部品・84532 の束に着かない（`tools/` が import する `tests/fixtures/` の先も辿る）。文字列でない動的な import は無い。名前も無い。中継の呼び出しは決めた場所だけ。84532 の実装の値は核の 1 か所だけで、export されない。
+
+**sabotage**（1 つずつ外して、落ちる試験を確かめ、戻した。全て戻した後に全体が通る）:
+
+| 名前 | 外した守り | 落ちた試験 |
+|---|---|---|
+| S1 legacy-gate | `isLegacyGuarded` を `isGuardedNetwork` だけに | 2 件（裏の復帰の timer、8453 と同じふるまい） |
+| S2 mark-asset | 印の資産を `STAGE_A_APPROVED` に戻す | 8 件（単体 6、実プロセス 2） |
+| S3 frame-table | 組の表の比べ | 10 件 |
+| S4 frame-implementation | 組の実装の比べ | 4 件 |
+| S5 frame-asset | 組の資産の比べ | 6 件 |
+| S6 frame-network-chainid | 組の network と chain id の比べ | 6 件 |
+| S7 frame-domain | 組の domain の比べ | 4 件 |
+| S8 frame-extra-keys | 欄がちょうどであること | 10 件 |
+| S9 frame-frozen-plain | 凍った素の object であること | 6 件 |
+| S10 nonproduction-needs-frame | 本番でない組は枠と一緒・表の上書きなし | 1 件 |
+| S11 core-excluded | 核の `known.excluded` の検査 | **0 件**（下の限界） |
+| S12 bundle-equals-frame | `bundlePortOf` の、束と組が同じこと | 3 件 |
+| S13 production-picks-frame | 本番の入口と道具が、束の network で組を選ぶ | 8 件（本番の道の 7 件と静的 1 件） |
+| S14 static-import | `tools/demo-mcp.ts` が factory を import | 静的 2 件（到達・名前） |
+| S15 static-reexport | `tests/fixtures/loopback.ts`（`tools/` が import する）が factory を re-export | 静的 1 件（到達） |
+| S16 static-dynamic-import | 同じ file が factory を動的に import | 静的 1 件（到達） |
+
+**試験の結果**: 指定の組（`tests/unit/evm-facilitator*.test.ts`・`tests/wire/mainnet-shape-*.test.ts`・`tests/wire/mainnet-recovery-only.test.ts`・`tests/unit/mainnet-*.test.ts`・`tests/unit/payment-reasons-pin.test.ts`・`tests/unit/config-golden.test.ts`）で 42 ファイル・2,835 件が全て通る（うち足した 3 ファイルが 115 件）。`npm run types` は通る。全体の試験（ほかのファイル）は回していない。
+
+**決めたこと**:
+
+- 停止中の道具（`resolve`・`raise-cap`）は本番の組だけ。84532 の journal を道具で直す道は作らない（頼まれた「84532 の束を拒む」のとおり）。
+- 束と組が同じことの検査は、本番でない組だけ。本番の組の束の検査は、前と同じ式のまま（ふるまいを変えない）。
+- 実プロセスの fixture は、束の選択が `84532` と明示された時だけ factory を使う。
+- 核は、枠のある時に 84532 の表の行のうち x402 で受ける資産（USDC）だけを受ける（表の決まりのまま。コードは足していない）。
+
+**限界**:
+
+- 手順: 実装を先に書き、試験を後から書いた（頼まれた順は試験が先）。試験が守りを見ていることは、上の sabotage で示した。
+- 84532 の値（address 2 つと domain）は、閉じた組の定数として `tools/evm-facilitator.ts` に入った。`tools/` に 84532 を mainnet の形で動かすコードが在ること自体は、この形の前提。
+- 組を受ける中継 3 つは `tools/` の export。同じ process の中のコードは、84532 の組と同じ値の凍った object を自分で作って呼べる。これを止めるのは静的な試験（`tools/`・`src/` に呼び出しと名前が無いこと）だけで、実行時の守りではない。本番の実行ファイル・道具は中継を呼ばない。
+- S11: 核の `known.excluded` の検査は、どの試験でも落とせなかった。本番の組の network は 8453 に固定で除外に当たらず、84532 の組の除外は 84532 を含まないので、今の 2 つの組では届かない守り（b2 の前の `SELF_FACILITATOR_NETWORKS.has` も同じく届かなかった）。残してある。
+- getter の欄の検査も、単独では落とせない（getter を呼ばずに値を読むので、外しても値が合わず拒まれる）。
+- 静的な試験の import の辿りは、正規表現で読む（TypeScript の構文木ではない）。相対の指定と文字列の literal だけを辿る。文字列でない動的な import・`require` が `tools/`・`src/` に無いことは別に確かめている。子プロセスの script の名前は、名前の検査で見る。
+- 実プロセスの立て直しの試験は、送信の後・答えの前の 1 つの止まり方だけ。ほかの止まり方は単体（8453 の部品と同じ核）に依る。
+- 本物の Base Sepolia の RPC には 1 度も触れていない（全て loopback の合成の相手）。実装の値は P-T14a の読み取りの記録に依る。
+
+**Codex のレビュー 1 回目**（gpt-6.3-astra、2026-12-20。親が回した）: **APPROVE WITH CHANGES**（必須なし、推奨 3、細部 4。全て反映）。reviewer は試験を走らせていない（2,835 件は書き手の報告）。結論の要点: 本番の 8453 のふるまいに機能の違いは見つからない、本番の入口から 84532 の組に届く道は無い、本番の 3 つの拒否は残っている、既存の期待は弱めていない。reviewer の所見として、より強い形は「84532 の組と中継を含まない本番の build と、それを足す試験用の入口を分けること」（この小分けではやっていない。限界の 3 つ目のとおり）。
+
+反映したこと（今回は試験を先に書いた。下の「先に落ちた」は、直す前に落ちることを確かめた試験）:
+
+| 指摘 | 直したこと | 試験 |
+|---|---|---|
+| 推奨 1: 凍った `Set` は中身を変えられる | `KnownCoreFrame.excluded` を凍った配列にした（`includes` で見る。本番の組も `SELF_FACILITATOR_NETWORKS` の写し） | 先に落ちた: 「返る組の除外は変えられない…」（配列・凍っている・`push`/`splice`/代入が投げる・`add`/`delete`/`clear` が無い・組と中の値も凍っている） |
+| 推奨 2: 中継が `options.frame`・`options.knownNetworks` を 2 度読む | `createEvmFacilitatorWithCoreFrame` が選択肢を 1 度だけ写し（`{ ...options }`）、写しを確かめて、写しを核に渡す。本番の入口 `createEvmFacilitator` は変えていない | 先に落ちた: 「中継は枠と表の上書きを 1 度だけ読み…」（2 度目に違う値を返す accessor の 4 通り。読みは 1 回ずつ） |
+| 推奨 3: 本番の実行ファイルそのものの子プロセスの試験が無い。fixture の試験の題が言い過ぎ | 子プロセスの試験を 8 件足した: `tools/evm-facilitator-mainnet.ts` の `resolve`・`raise-cap`（env だけ、引数でも 84532 を名指し）・道具の名前なし・`start`、起動の実行ファイル `tools/evm-facilitator.ts`（testnet の env あり・なし）。84532 の journal と控え、84532 を選ぶ env、数えるだけの loopback の RPC を置き、終了 1・stderr は本番の拒否の 1 行だけ・stdout は空・directory の file の名前と中身が前後で同じ（lock を作らない）・RPC への接続 0 を見る。fixture の試験は、題と注記を「試験の入口は束を選ぶ env を先に読む。見ているのはその後の本番の拒否」に直した | 直す前から通る（前からある拒否を見る試験） |
+| 細部: 表の行の検査 | 強めて、注記にも書いた: 表の行は素の値だけ（`isPlainData`。getter・class の instance・関数を、getter を呼ばずに拒む）。行が深く凍っていることは求めない（合った後は核の自分の表を使う） | 先に落ちた: 「表の行は、素の値だけ…」（getter の行・instance の行・`toJSON` の行。getter の呼び出し 0） |
+| 細部: S11 | 核の `known.excluded` の検査は残した。どちらの組も、自分の選ぶ network を除外していないことを試験で固定した（上の除外の試験の中） | 同上 |
+| 細部: domain だけの食い違い、束をまたぐ journal の試験 | domain だけをすり替えた chain の試験を足した（`preflight_domain`）。束をまたぐ試験は、実際に 1 件を決済し終えた journal（印・意図・`submitted`・`settled`）を両方の束で作り、両方の向きで `journal_network_mismatch` ちょうどを見る形に直した（自分の束では開ける対照つき） | domain の試験は直す前から通る |
+| 細部: 文字列でない動的な import の検査 | `tools/`・`src/` から辿って届く全ての file（`tests/fixtures/` の中も）に広げた。辿りは正規表現のまま | 直す前から通る（該当なし） |
+
+行の番号の固定は、もう 1 度直した（b2 の全体で、前半 +127、後半 +155）。sabotage の表は 1 回目のレビューの前のもの（S1〜S16 は、この直しの後には回し直していない）。試験の数は、足した 3 ファイルで 127 件（単体 110、静的 6、実プロセス 11）。
+
+**1 回目のレビューの後の試験の結果**: 同じ指定の組で 42 ファイル・2,847 件が全て通る（前の 2,835 件に、足した 12 件）。`npm run types` は通る。
+
+**b2 の Codex の 2 回目のレビュー**（gpt-6.3-astra、2026-12-20）: **APPROVE**（必須なし、推奨なし、細部なし。1 回目の 7 件は全て閉じた）。controller が同じ試験の組を自分で走らせた: 42 ファイル、2,847 件が通り、落ちたものは 0 件。`npm run types` は通る。**P-T13 への持ち越し**（reviewer の案）: 本番用の組み立てから Sepolia の枠と relay の口を外す形にするかを、本番の拒否を外す前に決める。
+
 ## P-T0 の結果（2026-12-16）
 
 コードは変えていない。6 点とも成り立ち、設計には戻さない。(3) と (5) は前提つき。

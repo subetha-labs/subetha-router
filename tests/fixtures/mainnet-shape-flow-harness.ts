@@ -23,8 +23,27 @@ import { FIXTURE_PAY_TO, standardAccept, startX402Upstream, type X402Upstream } 
 import { startListening, type Listening } from "./loopback.js";
 import { startShapeChainServer, type ShapeChainServer } from "./mainnet-shape-chain-server.js";
 import { MAINNET_NETWORK, MAINNET_USDC, TEST_DEPLOYMENT_ID } from "./mainnet-shape-config.js";
-import { MAINNET_SHAPE_TEST_ENV } from "./mainnet-shape-host.js";
+import { MAINNET_SHAPE_TEST_ENV, TEST_BASE_SEPOLIA_CHAIN_ID, TEST_BASE_SEPOLIA_IMPLEMENTATION, TEST_BASE_SEPOLIA_NETWORK, TEST_BASE_SEPOLIA_USDC } from "./mainnet-shape-host.js";
 import { generateTestTls, type TlsMaterial } from "./tls/generate.js";
+
+/** 通しの試験の束の選択（既定は Base mainnet の試験の束。84532 は P-T14b の b2: 試験だけの factory で本物の核を動かす）。 */
+export interface FlowShape {
+  readonly bundle: "8453" | "84532";
+  readonly network: string;
+  readonly chainId: number;
+  readonly usdc: string;
+  readonly domainName: string;
+  readonly implementation: string;
+}
+export const FLOW_SHAPE_8453: FlowShape = Object.freeze({ bundle: "8453", network: MAINNET_NETWORK, chainId: 8453, usdc: MAINNET_USDC, domainName: "USD Coin", implementation: STAGE_A_APPROVED.usdc.expectedImplementation });
+export const FLOW_SHAPE_84532: FlowShape = Object.freeze({
+  bundle: "84532",
+  network: TEST_BASE_SEPOLIA_NETWORK,
+  chainId: TEST_BASE_SEPOLIA_CHAIN_ID,
+  usdc: TEST_BASE_SEPOLIA_USDC,
+  domainName: "USDC",
+  implementation: TEST_BASE_SEPOLIA_IMPLEMENTATION,
+});
 
 const H = MAINNET_PUBLIC_HOST_ENV;
 const T = MAINNET_SHAPE_TEST_ENV;
@@ -43,14 +62,15 @@ export interface World {
   readonly chain: ShapeChainServer;
   readonly dirs: string[];
   readonly hosts: Listening[];
+  readonly shape: FlowShape;
 }
 
-export async function startWorld(): Promise<World> {
+export async function startWorld(shape: FlowShape = FLOW_SHAPE_8453): Promise<World> {
   const tls = generateTestTls();
   const upstream = await startX402Upstream(tls, UPSTREAM_HOST);
-  upstream.state.accepts = [standardAccept({ amount: UPSTREAM_AMOUNT, network: MAINNET_NETWORK, asset: MAINNET_USDC, extra: { name: "USD Coin", version: "2" } })];
-  const chain = await startShapeChainServer({ chainId: 8453, usdc: MAINNET_USDC, implementation: STAGE_A_APPROVED.usdc.expectedImplementation, domainName: "USD Coin" });
-  return { tls, upstream, chain, dirs: [], hosts: [] };
+  upstream.state.accepts = [standardAccept({ amount: UPSTREAM_AMOUNT, network: shape.network, asset: shape.usdc, extra: { name: shape.domainName, version: "2" } })];
+  const chain = await startShapeChainServer({ chainId: shape.chainId, usdc: shape.usdc, implementation: shape.implementation, domainName: shape.domainName });
+  return { tls, upstream, chain, dirs: [], hosts: [], shape };
 }
 
 export async function stopWorld(world: World | undefined): Promise<void> {
@@ -81,6 +101,7 @@ export interface Deployment {
   readonly journalPath: string;
   readonly facilitatorJournalPath: string;
   readonly gasSigner: string;
+  readonly shape: FlowShape;
 }
 
 export async function prepareDeployment(world: World, options: { readonly witnessIntervalMs?: number; readonly drainMs?: number; readonly restartMs?: number } = {}): Promise<Deployment> {
@@ -116,7 +137,7 @@ export async function prepareDeployment(world: World, options: { readonly witnes
     [H.deploymentId]: TEST_DEPLOYMENT_ID,
     [H.recipient]: RECIPIENT,
     [H.upstreams]: JSON.stringify([{ profile: MAINNET_PUBLIC.profileId, origin: `https://${UPSTREAM_HOST}`, payTo: [FIXTURE_PAY_TO] }]),
-    [T.bundle]: "8453",
+    [T.bundle]: world.shape.bundle,
     [T.facilitator]: "real",
     [T.facilitatorPort]: String(facilitatorPort),
     [T.entryPort]: String(entryPort),
@@ -131,7 +152,7 @@ export async function prepareDeployment(world: World, options: { readonly witnes
     ...(options.witnessIntervalMs === undefined ? {} : { [T.witnessIntervalMs]: String(options.witnessIntervalMs) }),
     ...(options.drainMs === undefined ? {} : { [T.drainMs]: String(options.drainMs) }),
   };
-  return { dir, env, operatorPort, refundToken, callsFile, pidsFile, journalPath, facilitatorJournalPath: path.join(dir, "state", "facilitator", "journal.ndjson"), gasSigner };
+  return { dir, env, operatorPort, refundToken, callsFile, pidsFile, journalPath, facilitatorJournalPath: path.join(dir, "state", "facilitator", "journal.ndjson"), gasSigner, shape: world.shape };
 }
 
 export interface Host {
@@ -207,13 +228,13 @@ export interface SigningDomainOverride {
   readonly verifyingContract?: string;
 }
 
-async function credentialFor(accepted: Accepted, validForSeconds: number, sign: SigningDomainOverride = {}): Promise<{ readonly credential: string; readonly validBefore: number }> {
+async function credentialFor(accepted: Accepted, validForSeconds: number, sign: SigningDomainOverride = {}, chainId = 8453): Promise<{ readonly credential: string; readonly validBefore: number }> {
   const account = privateKeyToAccount(generatePrivateKey());
   const validBefore = Math.floor(Date.now() / 1000) + Math.min(accepted.maxTimeoutSeconds, validForSeconds);
   const nonce = `0x${randomBytes(32).toString("hex")}`;
   const authorization = { from: account.address, to: getAddress(accepted.payTo), value: accepted.amount, validAfter: "0", validBefore: String(validBefore), nonce };
   const signature = await account.signTypedData({
-    domain: { name: accepted.extra.name, version: accepted.extra.version, chainId: sign.chainId ?? 8453, verifyingContract: getAddress(sign.verifyingContract ?? accepted.asset) },
+    domain: { name: accepted.extra.name, version: accepted.extra.version, chainId: sign.chainId ?? chainId, verifyingContract: getAddress(sign.verifyingContract ?? accepted.asset) },
     types: AUTH_TYPES,
     primaryType: "TransferWithAuthorization",
     message: { from: account.address, to: getAddress(accepted.payTo), value: BigInt(accepted.amount), validAfter: 0n, validBefore: BigInt(validBefore), nonce: nonce as Hex },
@@ -251,9 +272,11 @@ export async function openOrder(host: Host, validForSeconds = 100, sign: Signing
   expect(challenge.status, challenge.text).toBe(402);
   const required = decodePaymentRequiredHeader(challenge.headers.get("payment-required")!);
   const accepted = required.accepts[0] as unknown as Accepted;
-  expect(accepted.network).toBe(MAINNET_NETWORK);
-  expect(accepted.extra).toEqual({ name: "USD Coin", version: "2" });
-  const signed = await credentialFor(accepted, validForSeconds, sign);
+  const shape = host.deployment.shape;
+  expect(accepted.network).toBe(shape.network);
+  expect(accepted.asset.toLowerCase()).toBe(shape.usdc.toLowerCase());
+  expect(accepted.extra).toEqual({ name: shape.domainName, version: "2" });
+  const signed = await credentialFor(accepted, validForSeconds, sign, shape.chainId);
   return { url, credential: signed.credential, validBefore: signed.validBefore, source, accepted, challengeMs };
 }
 
