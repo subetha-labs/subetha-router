@@ -142,7 +142,7 @@ v1 は独立レビューで REVISE（必須 3、推奨 14、細部 3）。v2 は
 | 段 | 中身 | 要る承認 |
 |---|---|---|
 | P-T14a | **鍵を使わない読み取り**（公開の RPC、84532）: USDC の実装のアドレスと proxy の形、手数料の形（Jovian・運用者の手数料）、EIP-2935、連続する block の番号と時刻、gas の値段の見積もり、`eth_getLogs` の幅の上限。結果を本書に記録し、束の値の案を出す。P-T13 の公開の条件（block の時間）の手がかりにもなる | この段を行うことと、読む先の RPC |
-| P-T14b | **コードの追加**（手元の試験と Codex のレビューまで。本物の RPC にはつながない）: (1) 試験の入口だけが、本物の核を 84532 の束で動かせるようにする（8453 の守りを弱めないことを sabotage で示す）。(2) 本物の transport（再送なし・転送なし）と、facilitator の本物の chain の読み取りと SDK の verify。(3) 試験の入口（8453・本番の束・本番の入口・承認の記録が無い実行を拒む）。(4) 買い手の実行の道具（公式の `@x402/fetch` 2.28.0 のまま）と、1 件ごとの照らし合わせ。本番の 3 つの拒否は外さない。**表の「承認の後に入口を足す」の承認は、この段の承認（入口を実装してよい）のこと。本物の RPC につなぐこと・実行することの承認は P-T14c で、別に要る**。P-T14c の承認の記録が無い間、入口は鍵を読む前・transport を作る前に拒む | この段を行うこと（入口の実装まで。接続と実行は含まない） |
+| P-T14b | **コードの追加**（手元の試験と Codex のレビューまで。本物の RPC にはつながない）: (1) 試験の入口だけが、本物の核を 84532 の束で動かせるようにする（8453 の守りを弱めないことを sabotage で示す）。(2) 本物の transport（再送なし・転送なし）と、facilitator の本物の chain の読み取りと SDK の verify。(3) 試験の入口（8453・本番の束・本番の入口・承認の記録が無い実行を拒む）。(4) 買い手の実行の道具（公式の `@x402/fetch` 2.28.0 のまま）と、1 件ごとの照らし合わせ。(5) P-T14a の結果から: 時刻の順の規則を「時刻は減らない」に置き換える（本番の道にも入る変更）、束の USDC の実装のアドレスを読んだ値に置き換える。本番の 3 つの拒否は外さない。**表の「承認の後に入口を足す」の承認は、この段の承認（入口を実装してよい）のこと。本物の RPC につなぐこと・実行することの承認は P-T14c で、別に要る**。P-T14c の承認の記録が無い間、入口は鍵を読む前・transport を作る前に拒む | この段を行うこと（入口の実装まで。接続と実行は含まない） |
 | P-T14c | **実購入**: 下の範囲で、署名・送信・入金・購入を行う | 下の範囲の各項目と、D7（この実行で使う上流の一覧） |
 
 **P-T14c の範囲の案**（値は案。承認の時に確定する）:
@@ -167,6 +167,37 @@ v1 は独立レビューで REVISE（必須 3、推奨 14、細部 3）。v2 は
 | しないこと | mainnet の取引、本物の資金、本番の束、本番の拒否を外すこと、公開の入口 |
 
 **オーナーに決めていただくこと**: 段の分け方、P-T14a を始めてよいか、P-T14b を始めてよいか、P-T14c の各項目（件数・試みの上限・止める条件・額・上流（D7）・鍵・資金の出どころ・RPC の事業者・承認の記録の形）。P-T14c の承認は、P-T14a と P-T14b の結果を見てから伺う。
+
+## P-T14a の結果（2026-12-20。鍵を使わない読み取り）
+
+**承認**: オーナーが 2026-12-20 に、P-T14a を始めることを承認した。承認はこの段（鍵を使わない読み取り）だけで、P-T14b と P-T14c は含まない。
+
+**行ったこと**: 公開の RPC への JSON-RPC の読み取りだけ（2026-12-19 15:54 UTC ごろ、Base Sepolia の高さ 73,868,975 の前後）。鍵・署名・送信・入金は無い。コードは変えていない。読んだ先は 3 つの事業者の公開の入口（PublicNode、Base の公式、Tenderly）で、contract の値（chain id、USDC の slot・domain・bytecode、手数料の形、EIP-2935）は 3 つで一致した。読んだ時点で変わる値（頭の高さ、gas の統計、`safe` と `finalized` の遅れ）と、入口ごとの制限（`eth_getLogs` の幅）は、入口ごとに違う（下の表に範囲で書く）。receipt の例は PublicNode と Tenderly だけで取れた（Base の公式の入口は、もとになる log の読み取りを断った）。比べるために、Base mainnet の公式の公開の入口も 2 つの読み取りで読んだ（USDC の実装と proxy の bytecode で 3 回、連続する block の時刻で 42 回の呼び出し）。
+
+| 項目 | 結果（84532） | 帰結 |
+|---|---|---|
+| chain id | 84532 | 束と合う |
+| USDC の proxy の形 | 実装は古い形の slot にあり、`0xd74cc5d436923b8ba2c179b4bca2841d8a52c5b5`。EIP-1967 の slot は 0。`DOMAIN_SEPARATOR()` は、名前 `USDC`・版 `2`・chain id 84532・この contract から求めた値と同じ。止められていない | 起動の確かめの 5 点は、この実装のアドレスを束に入れれば通る形。**束の合成の値をこのアドレスに置き換える**（P-T14b） |
+| USDC の実装と proxy の bytecode | 実装の長さは Base mainnet の実装と同じ（23,464 バイト）だが、hash は違う。**proxy の bytecode の hash も mainnet と違う** | P-T0 (4) の確かめ（入れ替えられるのは管理者だけ、必ず `Upgraded` が出る、黙って成功しない）は、84532 の proxy と実装の**どちらでもやり直していない**（入れ替えの権限と `Upgraded` は proxy の側の性質）。testnet の実行では限界として受け入れるかを、P-T14c の承認で伺う |
+| 手数料の形 | Jovian（`isEcotone()`・`isFjord()`・`isIsthmus()`・`isJovian()` の 4 つとも真）。運用者の手数料は scalar も constant も 0。`getL1FeeUpperBound(460)` は 390 wei | 起動の確かめを通る形。L1 の分の予約（上限 1e12 wei）に対して十分に小さい |
+| receipt の欄 | `l1Fee`・`l1GasUsed`・`l1GasPrice`・`l1BaseFeeScalar`・`l1BlobBaseFee`・`l1BlobBaseFeeScalar`・`daFootprintGasScalar`・`blobGasUsed`・`effectiveGasPrice` がある | receipt が実費を全て説明するか（P-T0 (5) の mainnet の確かめ）は、自分の取引が無いので測れていない。P-T14c の 1 件目の費用の照らし合わせで確かめる |
+| gas の値段 | 基本料は 5,000,000 wei（0.005 gwei。直近 100 block でほぼ一定）。`eth_gasPrice` は 6,000,000 wei。`eth_maxPriorityFeePerGas` は 1,000,000 wei。直近 100 block の、block ごとの優先分の中央値の最大は入口により 1,000,000〜6,000,000 wei、block ごとの上の 1 割の値の最大は 5,000,000〜10,000,000 wei（全体の中央値や上限を示す値ではない）。receipt の例の実際の値段は 10,000,000 wei | 見た値は、束の値段の上限（0.02 gwei = 20,000,000 wei）より小さい。ただし上限がかかるのは facilitator の見積もりの `maxFeePerGas` で、**これは直接には測っていない**（P-T14b の本物の読み取りの部品で、送る前に確かめる）。越えた時は、送らずに断る（`gas_price_over_cap`） |
+| gas の資金 | 1 回の予約の最悪値は 200,000 × 0.02 gwei + 1e12 = 5e12 wei。準備の余裕（5 回分）は 2.5e13 wei | 案の 0.0005 ETH（5e14 wei）は、6 回の送信と余裕に足りる |
+| block の間隔と時刻 | 続く 40 block は親の hash でつながり、**時刻の差は 39 のうち 31 が 0 秒**（PublicNode と Base の公式。Tenderly は 39 のうち 32。1 秒に 5 block で、間隔は 0.2 秒）。Base mainnet でも同じ（39 のうち 31 が 0 秒） | **下の「時刻の順の規則」を参照** |
+| `safe` と `finalized` | `safe` は 138〜153 秒（694〜765 block）遅れ、`finalized` は 1,159〜1,174 秒（5,798〜5,869 block）遅れ | 確認の深さ 20 は約 4 秒。見届けの確定は 20 分ほど後になる見込み（測った遅れからの見積もり。P-T14c の実行は、その待ちを含む） |
+| hash に固定した読み取り | 3 つの入口とも、`{ blockHash }` の形と、Router の証拠の読み取りが使う `{ blockHash, requireCanonical: true }` の形の両方を受ける。測り方は 2 つで別: `{ blockHash }` は頭の block で `eth_getStorageAt`・`eth_call`・`eth_getCode`。`requireCanonical` つきは 30 block 手前の block で `eth_getStorageAt`・`eth_call`・`eth_getBalance`。知らない hash は「block が無い」と断る（`eth_getStorageAt` だけで確かめた） | 証拠の読み取りの形のまま使える見込み。正規でなくなった block を断るかは、作り出せないので測っていない。本物の読み取りの部品での通しは P-T14c の支払いの前に確かめる |
+| EIP-2935 | 履歴の contract に code があり（83 バイト）、5,000 block 手前の hash を、直接に読んだ block の hash と同じ値で返す | 84532 でも使える（P-T0 (3) と同じ） |
+| `eth_getLogs` の幅 | PublicNode と Tenderly は 500・2,000・10,000 block を受ける。Base の公式の入口は 200 block までで、それを越えると断る | 証拠の読み取り（1 回 500 block）には、Base の公式の入口は使えない |
+
+**時刻の順の規則（P-T13 の公開の条件の 1 と 2 に当たる実測）**: Base mainnet でも Base Sepolia でも、続く正規の block が同じ時刻を持つ（1 秒に 5 block）。facilitator の核の `chronological`（高さ 1 つに 1 秒以上を求める）は、本物の block の組を拒む。P-T13 の条件の 2 のとおり、**規則を「時刻は減らない」に置き換える必要がある**（同じ高さの block の一致、隣り合う block の親の hash、authorization の有効な時間、正規であることの検査は残す。確認の深さ 20 は変えない）。この変更は本番の道にも入るので、P-T14b の中で、試験を先に書いて行い、Codex のレビューを通す（P-T14b の承認に含めて伺う）。この変更をしない限り、84532 の実購入は通らない。
+
+**RPC の候補**（P-T14c の承認で確定する）: 証拠用は PublicNode か Tenderly（どちらも 500 block の `eth_getLogs` を受ける）。送信用は、証拠用と別の事業者（PublicNode・Tenderly・Base の公式のうち、証拠用でないもの）。案: 証拠用 = PublicNode、送信用 = Tenderly。Base の公式の入口を送信用に選ぶ場合は、facilitator の照らし合わせの log の幅（`maxLogRange`）を 200 block 以内にする必要がある（案の Tenderly では要らない）。
+
+**Codex のレビュー**（gpt-6.3-astra、2026-12-20。この節と、生の読み取りの結果と、読み取りの script）: 1 回目 **REVISE**（必須 3、推奨 3、細部 2。全て反映。正規の block に限る形の読み取りは追加で測った）、2 回目 **APPROVE WITH CHANGES**（必須なし、推奨なし、細部 1。反映した）。
+
+**時刻の順の規則は facilitator の側だけ**: Router の証拠の読み取りは、同じ時刻の続く block をもう受ける（Codex が確認）。直すのは facilitator の核の `chronological` だけ。
+
+**まだ確かめていないこと**: 84532 の USDC の proxy と実装の中身（上の表）。facilitator の見積もりの `maxFeePerGas`（上の表）。receipt が実費を全て説明すること（P-T14c の 1 件目で確かめる）。本物の x402 SDK の verify が `extra.entry = "handover"` の offer を受けること（P-T14b の手元の試験で確かめる）。上流の provider の今の offer（受取先・額）は、P-T14c の承認の前に読んで範囲に固定する。
 
 ## P-T0 の結果（2026-12-16）
 
