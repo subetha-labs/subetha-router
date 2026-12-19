@@ -22,6 +22,7 @@ import {
   MAX_REASON_LENGTH,
   OLD_FORMAT_MESSAGE,
   RAISE_CAP_USAGE,
+  ReaderAnswerError,
   runRaiseCap,
   StartupError,
   createFileJournal,
@@ -346,6 +347,19 @@ describe("前段の検査（AC-E3: 拒否は SDK・RPC を呼ばない）", () =
     expect(h.sepolia.calls).toEqual([]);
   });
 
+  // P-T12: mainnet の形の枠だけが Router の印のある offer の `extra.entry` を受ける。testnet の動きは前のまま（固定する試験）。
+  test("testnet: extra の `entry`（Router の印のある offer の鍵）は今までどおり 400 `unexpected_extra_key`（verify は RPC 0 回）", async () => {
+    const h = await harness();
+    const b = body({ requirements: (r) => ({ ...r, extra: { ...(r["extra"] as Record<string, unknown>), entry: "handover" } }) });
+    const verified = await h.verify(b);
+    expect(verified.status).toBe(400);
+    expect(JSON.stringify(verified.body)).toContain("unexpected_extra_key");
+    expect(h.rh.calls).toEqual([]);
+    const settled = await h.settle(b);
+    expect(settled.status).toBe(400);
+    expect(JSON.stringify(settled.body)).toContain("unexpected_extra_key");
+  });
+
   test("/verify: 前段を通れば SDK の判定（invalidMessage は返さない）", async () => {
     const h = await harness();
     h.rh.verify = async () => ({ isValid: false, invalidReason: "invalid_exact_evm_payload_signature", invalidMessage: "raw rpc text" } as VerifyResult);
@@ -362,6 +376,14 @@ describe("前段の検査（AC-E3: 拒否は SDK・RPC を呼ばない）", () =
       payload: (p) => ({ ...p, scheme: "exact", network: RH, payload: { ...(p["payload"] as object), challengeNonce: nonceOf(7) } }),
     });
     expect((await h.verify(b)).body).toEqual({ isValid: true, payer: FROM });
+  });
+
+  // P-T9c（Codex 10 should-fix 2）: testnet の SDK の答えは確かめずに使う（mainnet の形の確かめは testnet に及ばない）。
+  test("SDK の答えが `{ isValid: true, payer: null }` → /verify は 200 で有効、settle は進む（P-T9c の前と同じ）", async () => {
+    const h = await harness();
+    h.rh.verify = async () => ({ isValid: true, payer: null }) as unknown as VerifyResult;
+    expect(await h.verify(body())).toEqual({ status: 200, body: { isValid: true, payer: FROM } });
+    expect((await h.settle(body())).status).toBe(200);
   });
 });
 
@@ -684,6 +706,82 @@ describe("使用済みの authorization（SR-E4）", () => {
     };
     expect((await h.settle(body())).status).toBe(502);
   });
+
+  // P-T9c Codex 13: 食い違いの答えの印（`ReaderAnswerError`）を 500 に分けるのは mainnet の形だけ。testnet はどの拒みも 502 `rpc_unavailable`。
+  test.each([
+    ["食い違いの印", () => new ReaderAnswerError("inconsistent", "boolean")],
+    ["無い答えの印", () => new ReaderAnswerError("unavailable", "absent")],
+  ])("testnet: 手順 4 の authorizationState の拒みが %s → /settle は 502 `rpc_unavailable`", async (_label, make) => {
+    const h = await harness();
+    h.rh.io.reader.authorizationState = async () => {
+      throw make();
+    };
+    const settled = await h.settle(body());
+    expect(settled.status).toBe(502);
+    expect(settled.body).toMatchObject({ errorReason: "rpc_unavailable" });
+  });
+
+  // P-T9c Codex 14: testnet の照合は P-T9c の前のまま。使用済みで、見つける log の答えが反復できない（`{}`・null）→ 502 `rpc_unavailable`。
+  test.each([
+    ["`{}`", {}],
+    ["null", null],
+  ])("testnet: 使用済みで、見つける log の答えが %s → 502 `rpc_unavailable`（500 にしない）", async (_label, answer) => {
+    const h = await harness();
+    markUsedOn(h.rh, false);
+    h.rh.io.reader.authorizationUsedLogs = async () => answer as never;
+    const res = await h.settle(body());
+    expect(res.status).toBe(502);
+    expect(res.body).toMatchObject({ errorReason: "rpc_unavailable" });
+    expect(h.rh.writes).toHaveLength(0);
+  });
+
+  // P-T9c Codex 15: testnet は答えを for…of で反復する（P-T9c の前のまま。`.length` を読まない）。配列でない反復できる答えも照合する。
+  test("testnet: 使用済みで、見つける log の答えが一致する log を持つ Set → 200 でその tx（送出なし）", async () => {
+    const h = await harness();
+    markUsedOn(h.rh, true);
+    const original = h.rh.io.reader.authorizationUsedLogs;
+    h.rh.io.reader.authorizationUsedLogs = async (...args) => new Set(await original(...args)) as never;
+    const res = await h.settle(body());
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ transaction: hashOf(42) });
+    expect(h.rh.writes).toHaveLength(0);
+  });
+
+  // P-T9c Codex 16: testnet は答えを順に反復し、1 件ずつ receipt を読み、最初の一致で返す（全体を先に読み切らない: P-T9c の前のまま）。
+  test("testnet: 見つける log の答えが、一致する log を出した後に投げる反復 → 200 でその tx", async () => {
+    const h = await harness();
+    markUsedOn(h.rh, true);
+    const original = h.rh.io.reader.authorizationUsedLogs;
+    h.rh.io.reader.authorizationUsedLogs = async (...args) => {
+      const found = await original(...args);
+      return (function* () {
+        yield* found;
+        throw new Error("iterator broke after the match");
+      })() as never;
+    };
+    const res = await h.settle(body());
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ transaction: hashOf(42) });
+    expect(h.rh.writes).toHaveLength(0);
+  });
+
+  test("testnet: 読み直し（手順 4 の後）の拒みが食い違いの印 → 502 `rpc_unavailable`", async () => {
+    const h = await harness();
+    let reads = 0;
+    const original = h.rh.io.reader.authorizationState;
+    h.rh.io.reader.authorizationState = async (...args) => {
+      reads += 1;
+      if (reads > 2) throw new ReaderAnswerError("inconsistent", "boolean");
+      return await original(...args);
+    };
+    // gas の見積りの失敗で 400 の前の読み直しに入る。
+    h.rh.estimate = async () => {
+      throw new Error("execution reverted");
+    };
+    const res = await h.settle(body());
+    expect(res.status).toBe(502);
+    expect(res.body).toMatchObject({ errorReason: "rpc_unavailable" });
+  });
 });
 
 describe("送出の直前の再検査（fsync の後）", () => {
@@ -873,6 +971,17 @@ describe("定数", () => {
   test("EVM testnet 以外の network は受けない", () => {
     const c = fakeChain(USDG);
     expect(() => createEvmFacilitator({ networks: ["eip155:8453"], chains: new Map([["eip155:8453", c.io]]), journal: fakeJournal(), payToAllowlist: [PAYTO] })).toThrow(/EVM testnets/);
+  });
+
+  // P-T9c Codex 17: testnet の組み立ては `maxLogRange` を読まない（143bcfe と同じ。読むのは mainnet の形の検査だけ）。
+  test("testnet: `maxLogRange` の getter が投げても組み立ては通る（診断なし）", () => {
+    const c = fakeChain(USDG);
+    const io = Object.defineProperty({ ...c.io }, "maxLogRange", {
+      get() {
+        throw new Error("maxLogRange must not be read at construction");
+      },
+    });
+    expect(() => createEvmFacilitator({ networks: [RH], chains: new Map([[RH, io]]), journal: fakeJournal(), payToAllowlist: [PAYTO] })).not.toThrow();
   });
 
   test("start の前の要求は 503", async () => {

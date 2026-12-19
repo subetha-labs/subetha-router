@@ -5,6 +5,8 @@
  */
 import { getBase58Encoder } from "@solana/kit";
 
+import type { MainnetShapeConstants } from "../src/deployment-constants.js";
+
 
 /**
  * 経路 1（既存・変更しない）: **x402 で払って MPP の Provider B に届く**。
@@ -1158,79 +1160,112 @@ export function routerConfigOf(env: Readonly<Record<string, string | undefined>>
 }
 
 
-/* ------------------------------------------------------------------ mainnet の最初の 1 経路（`docs/mainnet-first-route.md`、2026-10-10、第 4 版 = 案 B） */
+/* ------------------------------------------------------------------ mainnet の最初の公開（増分 I-1。`docs/mainnet-public-i1-design.md` §6、タスク P-T10） */
+
+/*
+ * 10 月の実証の構成（`docs/mainnet-first-route.md` の生成 `mainnetFirstRouteConfigOf` と起動の branch `SUBETHA_MAINNET_FIRST_ROUTE`）は、
+ * 設計 §1.1・§10 D6 のとおり P-T10 で退役させた。記録の文書は残す。入口は、その選択肢と env を退役した・合わない構成として拒む（`tools/remote-mcp.ts`）。
+ */
 
 /**
- * owner の Mac で loopback 限定で起動する **mainnet 専用**の生成。公開の生成（`routerConfigOf`）には触れない（golden 比較で不変を証明する）。
- * - 受信: Tempo mainnet USDC.e を MPP（`tempo/charge`。Router が challenge を発行し RPC で照合する。facilitator 不要）。受取先は owner の受信 wallet
- * - 送信: Base mainnet USDC を x402 `exact`（EIP-3009、domain `USD Coin`/`2`）で CoinGecko（x402 のみを受ける公式 API）へ。gas は CoinGecko 側の facilitator
- * - 実証は**動的プロファイル** `dyn-mpp-to-x402-mainnet`（caller が CoinGecko の URL をクエリ付きで指定する。静的の上流はクエリを持てず、CoinGecko はクエリ無しだと 422）
- * - 静的 route `md-coingecko-price` は `router.routes` を空にできない規則のための placeholder（クエリ無しの URL。購入しても paid-no-data になり得るので使わない）
- * 値（CoinGecko の受取先・価格・domain）は 2026-10-10 に CoinGecko の 402 から読んだ。受取先が 402 と違えば Router が従来どおり拒む。
+ * mainnet の形（段階 A）の生成の、配備に依らない値（秘密ではない）。束（`DeploymentConstants`）が持たない、Router の設定の欄の値:
+ * credential handover の時間と保管の上限、受信の証拠の読み取りの値（D3 の確認の深さは仮の 20。P-T13 で出し直す）、買い手に示す待ち時間、見届けの間隔。
+ * 時間の関係（設計 §3 の G0〜G3）は Router の読み込み（`assertMainnetTiming`）が確かめる。
  */
-export const MAINNET_FIRST_ROUTE = Object.freeze({
-  routeId: "md-coingecko-price",
-  profileId: "dyn-mpp-to-x402-mainnet",
-  inbound: Object.freeze({ network: "eip155:4217", asset: "0x20C000000000000000000000b9537d11c60E8b50", amount: "10000" }),
-  outbound: Object.freeze({ network: "eip155:8453", asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", payTo: "0x110cdBba7FE6434Ec4CE3464CC523942ad6Fb784", scheme: "exact", tokenDomain: Object.freeze({ name: "USD Coin", version: "2" }) }),
-  upstream: "https://pro-api.coingecko.com/api/v3/x402/simple/price",
-  tempoChainId: 4217,
-  tempoRpcUrl: "https://rpc.tempo.xyz",
-  maxPerPurchase: "10000",
-  maxTotal: "30000",
-  /** 動的の予算: 1 件の予約は上流額 + 手数料（受信側）と上流額（送信側。x402 送信に gas の予約は無い）。既存の動的と同じ `DYNAMIC_MAX_PER_PURCHASE`、`maxTotal` は数件分。 */
-  dynamicMaxTotal: "60000",
+export const MAINNET_PUBLIC = Object.freeze({
+  profileId: "usdc-base",
+  buyerWaitMs: 150_000,
+  handover: Object.freeze({
+    maxUnsettledPromotionsPerDay: 5,
+    acceptSeconds: 120,
+    issueGraceMs: 120_000,
+    minCredentialLifetimeMs: 40_000,
+    maxStoredCredentials: 64,
+    maxStoredBytes: 1_048_576,
+  }),
+  evidence: Object.freeze({
+    confirmations: 20,
+    pollMs: 500,
+    budgetMs: 30_000,
+    searchReserveMs: 8_000,
+    rpcTimeoutMs: 5_000,
+    blockSkewToleranceSeconds: 30,
+    logWindowBlocks: 2_000,
+    logChunkBlocks: 500,
+    maxAncestryBlocks: 64,
+  }),
+  /** 見届けの繰り返しの設定（`mainnetEvidence.witness`。core の既定と同じ値を、生成が明示して子へ渡す）。 */
+  witness: Object.freeze({
+    intervalMs: 60_000,
+    maxOrdersPerPass: 16,
+    maxBackoffMs: 900_000,
+    escalatedIntervalMs: 1_800_000,
+  }),
 });
-export function mainnetFirstRouteConfigOf(env: Readonly<Record<string, string | undefined>>, receiver: string): Record<string, unknown> {
-  const m = MAINNET_FIRST_ROUTE;
+
+/** mainnet の形で拒む入口の名前（Tempo の MPP の上流の入口。段階 A に無い）。 */
+export const MAINNET_PUBLIC_REFUSED_ENTRY = "usdc-mpp";
+
+/** `mainnetPublicConfigOf` の入力（配備ごとの値。秘密ではない）。 */
+export interface MainnetPublicConfigInput {
+  /** journal の配備の id（16 バイトの小文字の hex。`tools/journal-init.ts new-id`）。 */
+  readonly deploymentId: string;
+  /** この口の専用の受取先（オーナーが鍵を持つ。§10 D7）。 */
+  readonly recipient: string;
+  /** 承認した上流の一覧（生の形。Router の読み込みが検査する）。 */
+  readonly upstreams: unknown;
+  /** credential handover の保管の場所。 */
+  readonly vaultDir: string;
+}
+
+/**
+ * mainnet の形の Router の設定（設計 §1.1・§6。`routerConfigOf` には触れない）。値は束（承認した組・手数料・上限・プロファイルの形・facilitator の origin・
+ * 返金）と `MAINNET_PUBLIC` と入力だけから作る（env は読まない）。秘密（token・RPC の URL・鍵）は設定に入れない（Router の子の env で渡す）。
+ */
+export function mainnetPublicConfigOf(input: MainnetPublicConfigInput, shape: MainnetShapeConstants): Record<string, unknown> {
+  const entry = shape.handoverProfile.entry as string;
+  // 入口の名前は束のプロファイルの入口ちょうど 1 つ。MPP の入口（`usdc-mpp`）は段階 A に無い（Tempo の依存を作らない）。
+  if (entry === MAINNET_PUBLIC_REFUSED_ENTRY || entry !== "usdc") throw new Error(`mainnet public config: the entry must be "usdc" (${MAINNET_PUBLIC_REFUSED_ENTRY} is refused)`);
+  const p = MAINNET_PUBLIC;
   return {
     router: {
-      approvalTtlMs: Number(env["SUBETHA_APPROVAL_TTL_SECONDS"] ?? "600") * 1000,
-      routes: {
-        [m.routeId]: {
-          routeId: m.routeId,
-          canonicalPath: `/v1/routes/${m.routeId}/resource`,
-          rail: "x402",
-          sourceRail: "mpp",
-          source: { amount: m.inbound.amount, asset: m.inbound.asset, decimals: 6, network: m.inbound.network, payTo: receiver },
-          destination: { scheme: m.outbound.scheme, network: m.outbound.network, asset: m.outbound.asset, payTo: m.outbound.payTo },
-        },
-      },
-      budget: {
-        maxPurchases: Number(env["SUBETHA_MAX_PURCHASES"] ?? "10"),
-        buckets: [
-          { network: m.inbound.network, asset: m.inbound.asset, maxTotal: m.maxTotal, maxPerPurchase: m.maxPerPurchase },
-          { network: m.outbound.network, asset: m.outbound.asset, maxTotal: m.maxTotal, maxPerPurchase: m.maxPerPurchase },
-        ],
-      },
-      // 動的プロファイル（`dyn-mpp-to-x402` と同じ形で network だけ mainnet）。上流は caller が URL で指定する（CoinGecko のクエリ付き URL）。
-      dynamic: {
-        enabled: true,
-        profiles: {
-          [m.profileId]: {
-            profileId: m.profileId,
-            sourceRail: "mpp",
-            source: { network: m.inbound.network, asset: m.inbound.asset, decimals: 6, payTo: receiver },
-            rail: "x402",
-            destination: { scheme: m.outbound.scheme, network: m.outbound.network, asset: m.outbound.asset, decimals: 6, tokenDomain: m.outbound.tokenDomain },
+      environment: "mainnet",
+      // 静的 route は無い（route が 0 本の生成。設計 §1.1 の表の 1 行目）。
+      routes: {},
+      deploymentId: input.deploymentId,
+      timing: { buyerWaitMs: p.buyerWaitMs },
+      refunds: { policy: shape.refunds.policy, contact: shape.refunds.contact },
+      handover: {
+        profiles: [
+          {
+            id: p.profileId,
+            pay: shape.handoverProfile.pay,
+            sourceRail: "x402",
+            rail: shape.handoverProfile.rail,
+            entry,
+            source: { network: shape.network, asset: shape.usdc.asset, decimals: shape.usdc.decimals, payTo: input.recipient },
+            destination: { scheme: shape.scheme, network: shape.network, asset: shape.usdc.asset, decimals: shape.usdc.decimals, tokenDomain: { name: shape.usdc.domain.name, version: shape.usdc.domain.version } },
             par: true,
-            fee: DYNAMIC_FEE_X402_OUT,
-            maxUpstreamAmount: DYNAMIC_MAX_UPSTREAM_AMOUNT,
+            maxUpstreamAmount: shape.limits.maxUpstreamAmount,
+            fee: { flat: shape.fee.flat, bps: shape.fee.bps, min: shape.fee.min },
           },
-        },
-        budget: {
-          maxPurchases: Number(env["SUBETHA_MAX_PURCHASES"] ?? "10"),
-          buckets: [
-            { network: m.inbound.network, asset: m.inbound.asset, maxTotal: m.dynamicMaxTotal, maxPerPurchase: DYNAMIC_MAX_PER_PURCHASE },
-            { network: m.outbound.network, asset: m.outbound.asset, maxTotal: m.dynamicMaxTotal, maxPerPurchase: DYNAMIC_MAX_PER_PURCHASE },
-          ],
-        },
-        // loopback 限定の起動なので公開ホスト名は無い。運用者が足すものだけ。
-        denyHosts: (env["SUBETHA_DENY_HOSTS"] ?? "").split(",").map((host) => host.trim().toLowerCase()).filter((host) => host !== ""),
+        ],
+        budget: { maxPurchases: shape.limits.maxPurchases, buckets: [{ network: shape.network, asset: shape.usdc.asset, maxTotal: shape.limits.bucketMaxTotal, maxPerPurchase: shape.limits.bucketMaxPerPurchase }] },
+        limits: { maxUnsettledPromotionsPerDay: p.handover.maxUnsettledPromotionsPerDay },
+        acceptSeconds: p.handover.acceptSeconds,
+        issueGraceMs: p.handover.issueGraceMs,
+        minCredentialLifetimeMs: p.handover.minCredentialLifetimeMs,
+        vaultDir: input.vaultDir,
+        maxStoredCredentials: p.handover.maxStoredCredentials,
+        maxStoredBytes: p.handover.maxStoredBytes,
+        // 承認した上流の一覧（設計 §4、§10 D7: オーナーが承認した値を起動側の env で渡す。形の検査は Router の読み込み）。
+        upstreams: input.upstreams,
       },
     },
     x402: {
-      upstreams: { [m.routeId]: m.upstream },
+      // 受信の facilitator は束の loopback の origin（token は URL に入れない。Router の子の env で渡す）。
+      inboundFacilitators: { [shape.network]: { kind: shape.inboundFacilitator.kind, url: shape.inboundFacilitator.origin } },
+      inboundEvidence: { [shape.network]: { ...p.evidence, expectedImplementation: shape.usdc.expectedImplementation } },
     },
   };
 }

@@ -31,7 +31,7 @@ describe("表の 4 行（AC-E1）", () => {
   test("値が §1.1 と一致し、x402 の受信・送信、facilitator kind x402、資産 1 つ（decimals 6）", () => {
     for (const row of ROWS) {
       const entry = knownNetworkOf(KNOWN_NETWORKS, row.network);
-      expect(entry, row.short).toEqual({ network: row.network, family: "evm", inbound: ["x402"], outbound: ["x402"], x402Facilitator: "x402", assets: [{ id: row.asset, decimals: 6, domain: row.domain }] });
+      expect(entry, row.short).toEqual({ network: row.network, family: "evm", environment: "testnet", inbound: ["x402"], outbound: ["x402"], x402Facilitator: "x402", assets: [{ id: row.asset, decimals: 6, domain: row.domain }] });
     }
     expect([...EVM_TESTNET_NETWORKS].sort()).toEqual(ROWS.map((row) => row.network).sort());
   });

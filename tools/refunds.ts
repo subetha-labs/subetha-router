@@ -7,7 +7,10 @@
  *   npm run refunds -- signed --port <n> --refund <refundId>
  *   npm run refunds -- sent   --port <n> --refund <refundId> --tx <txRef>
  *   npm run refunds -- cancel --port <n> --refund <refundId> [--evidence <json file>]
+ *   npm run refunds -- reconcile --port <n> --payment <paymentId> --tx <txRef>
  *
+ * - `reconcile`（印のある journal の配備だけ）: 運用者が示した取引の hash で、その注文の見届けを Router に走らせる。Router が確定の anchor で観測して
+ *   通った時だけ決着の行を書く（示した値は手がかり）。出力は固定の語だけ。
  * - `list` は journal を**読むだけ**（排他を取らず、journal を開かず、1 バイトも書かない。改行で終わっていない最後の 1 行は無視する）。Router が止まっていても使える。
  *   出力は 1 件 1 行の JSON（受信の支払いごと）。`--config`（Router の設定ファイル）が無いと、静的な購入の受信レールを引けないので U（`source_rail_unknown`）になる。
  * - ほかは運用者の口（`127.0.0.1` の専用の port）へ送る。token は env `ROUTER_REFUND_OPERATOR_TOKEN`。Router が動いていなければ失敗する。
@@ -18,8 +21,10 @@ import { pathToFileURL } from "node:url";
 
 import { parseRouterConfig, type RouterConfig } from "../src/config.js";
 import type { JournalRecord } from "../src/core/journal.js";
+import { isMarkedJournalFirstLine, journalHeaderOfLine } from "../src/core/mainnet-records.js";
 import { refundEnvOf } from "../src/core/refund-env.js";
 import { IntentStore, type RefundCandidate } from "../src/core/store.js";
+import { HANDOVER_RECONCILE_PATH } from "../src/http/refund-operator.js";
 
 /** 支払いからこの日数を過ぎた R に印を付ける（オーナーの回答 Q3: 7 日以内に返す）。 */
 export const REFUND_DUE_DAYS = 7;
@@ -39,10 +44,23 @@ export interface RefundListRow extends RefundCandidate {
 
 /** journal の本文を行に読む。改行で終わっていない最後の 1 行は無視する（書いている途中かもしれない）。途中の壊れた行は失敗（黙って飛ばさない）。 */
 export function recordsOf(journalText: string): JournalRecord[] {
+  return journalOf(journalText).records;
+}
+
+/**
+ * journal の本文を読む（見出しを知る形。タスク P-T5c）: 1 行目が印のある journal の見出し（`isMarkedJournalFirstLine`）なら、それを行として読まずに
+ * `marked` とし、行の `seq` は 2 行目から 1 で数える。見出しに似た 1 行目（印の名前を持つが正準の形でない）も、行としては読まない（失敗）。
+ */
+export function journalOf(journalText: string): { readonly marked: boolean; readonly records: JournalRecord[] } {
   const lines = journalText.split("\n");
   lines.pop();
+  const marked = lines.length > 0 && isMarkedJournalFirstLine(lines[0]!);
+  if (marked && journalHeaderOfLine(lines[0]!) === undefined) throw new Error("journal line 1 is not the canonical header line");
+  const offset = marked ? 1 : 0;
   const out: JournalRecord[] = [];
-  lines.forEach((line, index) => {
+  lines.slice(offset).forEach((rawLine, rawIndex) => {
+    const line = rawLine;
+    const index = rawIndex + offset;
     let row: unknown;
     try {
       row = JSON.parse(line);
@@ -57,12 +75,14 @@ export function recordsOf(journalText: string): JournalRecord[] {
     if (seq !== out.length + 1) throw new Error(`journal line ${index + 1} has seq ${String(seq)}, expected ${out.length + 1}`);
     out.push({ seq, at, paymentId, event, patch: patch as Record<string, unknown> });
   });
-  return out;
+  return { marked, records: out };
 }
 
 /** 一覧（読むだけ）。`config` が無ければ静的な購入の受信レールは引けない。 */
 export function listRefunds(journalText: string, config: RouterConfig | undefined, nowMs: number): RefundListRow[] {
-  const store = IntentStore.replayReadOnly(recordsOf(journalText));
+  // 印のある journal は、Router の読み込みと同じ reducer で再生する（見出しを行として読まない。`paid_finalized` の返金の事実もここから）。
+  const journal = journalOf(journalText);
+  const store = journal.marked ? IntentStore.replayMarked(journal.records) : IntentStore.replayReadOnly(journal.records);
   return store.refundCandidates(refundEnvOf(config)).map((candidate) => {
     const since = Date.parse(candidate.settledAt ?? candidate.claimedAt ?? candidate.pendingAt ?? "");
     if (!Number.isFinite(since)) return candidate;
@@ -78,7 +98,7 @@ function argOf(argv: readonly string[], name: string): string | undefined {
   return index >= 0 ? argv[index + 1] : undefined;
 }
 
-const USAGE = "usage: refunds list --journal <path> [--config <path>] [--class <R|U|N|in_progress|out_of_scope>] | candidates|plan|signed|sent|cancel --port <n> ...";
+const USAGE = "usage: refunds list --journal <path> [--config <path>] [--class <R|U|N|in_progress|out_of_scope>] | candidates|plan|signed|sent|cancel|reconcile --port <n> ...";
 
 export interface RefundsIo {
   readonly read: (file: string) => string;
@@ -143,7 +163,7 @@ export async function main(argv: readonly string[], io: RefundsIo): Promise<numb
     }
     return 0;
   }
-  if (command !== "candidates" && command !== "plan" && command !== "signed" && command !== "sent" && command !== "cancel") {
+  if (command !== "candidates" && command !== "plan" && command !== "signed" && command !== "sent" && command !== "cancel" && command !== "reconcile") {
     io.err(USAGE);
     return 2;
   }
@@ -154,6 +174,16 @@ export async function main(argv: readonly string[], io: RefundsIo): Promise<numb
     return 2;
   }
   if (command === "candidates") return callOperator(io, port, "GET", "/operator/refunds/candidates");
+  if (command === "reconcile") {
+    // 運用者が示した取引の hash での見届け（印のある journal の配備だけ）。Router が確定の anchor で読んで確かめた時だけ行を書く。
+    const paymentId = argOf(argv, "--payment");
+    const txRef = argOf(argv, "--tx");
+    if (paymentId === undefined || txRef === undefined) {
+      io.err(USAGE);
+      return 2;
+    }
+    return callOperator(io, port, "POST", HANDOVER_RECONCILE_PATH, { paymentId, txRef });
+  }
   if (command === "plan") {
     const request = argOf(argv, "--request");
     if (request === undefined) {

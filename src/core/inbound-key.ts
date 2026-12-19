@@ -53,9 +53,12 @@ export function refundSettlePatch(settled: unknown): { rv: 2; payer?: string } {
   return { rv: REFUND_RECORD_VERSION, ...(isPayerShape(payer) ? { payer } : {}) };
 }
 
-/** `source_settled` の行の版の印が、返金の記録を書く版のものか（`1` と `2`）。 */
-export function isRefundRecordVersion(rv: unknown): boolean {
-  return rv === 1 || rv === 2;
+/**
+ * `source_settled` の行の版の印が、返金の記録を書く版のものか。印の無い journal（testnet）は `1` と `2`（今までどおり）。
+ * 印のある journal（`marked`）は `3` だけ（記録の reducer が `rv: 3` の行だけを受ける。設計 §2.6: 版 3 を受け、旧い例外の道には入らない）。
+ */
+export function isRefundRecordVersion(rv: unknown, marked = false): boolean {
+  return marked ? rv === 3 : rv === 1 || rv === 2;
 }
 
 /**

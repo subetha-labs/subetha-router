@@ -219,6 +219,25 @@ export interface InboundRail {
   release?(offer: InboundOffer, context: InboundCallContext): Promise<ReleaseResult>;
   /** 終端の後の報告（設計 §4.5、要件 FR-6）。同じ規則。 */
   complete?(offer: InboundOffer, deliveryKey: string, outcome: "delivered" | "failed", context: InboundCallContext): Promise<CompleteResult>;
+  /**
+   * 自前の facilitator の応答の決まり（版 1。`docs/mainnet-public-i1-design.md` §5.4）の口。印のある journal の注文（証拠を要る注文）だけが使う。
+   * 応答の**読み方は core が持つ**（`src/shared/facilitator-profile.ts` の表）: この口は、状態の番号と、上限つきで読んだ本文の JSON（読めなければ `undefined`）を
+   * そのまま返す。応答が無い（接続の失敗・期限・本文の読み取りの失敗）時は `undefined`。投げない。持たない rail で、証拠を要る注文は決済を始めない。
+   */
+  readonly profile?: InboundProfileExchange;
+}
+
+/** 応答の状態と本文（読み方は core）。 */
+export interface InboundProfileReply {
+  readonly status: number;
+  readonly body: unknown;
+}
+
+/** 自前の facilitator との、版の決まった verify と settle（`InboundRail.profile`）。 */
+export interface InboundProfileExchange {
+  readonly version: 1;
+  verify(offer: InboundOffer, credential: PaymentCredential, context?: InboundCallContext): Promise<InboundProfileReply | undefined>;
+  settle(offer: InboundOffer, credential: PaymentCredential, context?: InboundCallContext): Promise<InboundProfileReply | undefined>;
 }
 
 /** Circle の facilitator への売り手証明（multirail 設計 §3）。目的は verify・settle だけ。 */

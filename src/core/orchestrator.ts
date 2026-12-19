@@ -33,7 +33,7 @@ import {
   type Intent,
   type PublicStatus,
 } from "./intent.js";
-import { openJournal, type Journal } from "./journal.js";
+import { openJournal, type Journal, type MainnetJournal } from "./journal.js";
 import { classifyTransportError } from "../net/guarded-fetch.js";
 import type { DiagnosticsSink } from "../shared/diagnostics.js";
 import { DISABLED_PURCHASE_DIAGNOSTICS, withPurchaseDiagnostics, type PurchaseDiagnostics } from "./purchase-diagnostics.js";
@@ -264,6 +264,12 @@ export interface RouterCoreOptions {
   /** 式の価格の供給（`docs/exact-pricing-design.md`）。無ければ式の route は新しい offer を出さない。 */
   readonly exactPricing?: ExactPricing;
   readonly journalPath: string;
+  /**
+   * journal の開き方（mainnet の形の合成だけが渡す: `openMainnetJournal`。見出し・控えの検査を通り、作らない）。
+   * 省略時は今までどおり `openJournal({ journalPath })`（testnet。無ければ作る）。型は印のある journal（見出し・控えの今の所・追記の失敗の種類を持つ。
+   * 後の作業が `isMainnetJournal` で見分けて使う）。
+   */
+  readonly openJournal?: () => Promise<MainnetJournal>;
   readonly config: RouterConfig;
   readonly inbound: InboundRail;
   readonly outbound: OutboundRail;
@@ -327,6 +333,12 @@ export interface RouterCoreOptions {
    * 無ければ、journal にあるこの口の購入はどの口からも読めない（今と同じ 404）。
    */
   readonly handover?: { readonly attach: (view: HandoverAttachView) => Promise<HandoverAttachment> };
+  /**
+   * 静的 route の実行の道（`docs/mainnet-public-i1-design.md` §1.1 の表の 1 行目）。`"absent"` は mainnet の形の合成だけが渡す: 静的の予算
+   * （`Budget.load`）を作らず、静的の購入は settle の前に断る（mainnet の形は静的 route を持たないので、本来そこへは届かない。届いても fail closed）。
+   * 省略時は今のまま（testnet）。
+   */
+  readonly staticPath?: "absent";
   /**
    * 試験だけの停止点（`docs/subetha-exact-inbound-design.md` §4.6。秘匿購入の `PrivateHooksForTest.stop` と同じ流儀）。実入口（`src/main.ts` の CLI）は渡さない。
    * `before_source_settle` は `source_pending` の行の後・`settle` の呼び出しの前。`after_source_settled` は `deliver()` の release の前、`after_source_released` は
@@ -693,15 +705,17 @@ function outcomeOf(status: PublicStatus | "rejected", code?: string): PurchaseOu
 export async function createRouterCore(options: RouterCoreOptions): Promise<RouterCore> {
   // 設定は起動時にスナップショットし、以後の呼び出し側の変更で束縛が動かないようにする。
   const config: RouterConfig = structuredClone(options.config);
-  const journal: Journal = await openJournal({ journalPath: options.journalPath });
+  const journal: Journal | MainnetJournal = options.openJournal === undefined ? await openJournal({ journalPath: options.journalPath }) : await options.openJournal();
   let store: IntentStore;
-  let budget: Budget;
+  let budget: Budget | undefined;
   try {
     store = await IntentStore.load(journal);
     options.onStoreLoaded?.({ settledSourceTxRefs: store.settledSourceTxRefs, handoverRecipients: store.handoverRecipients() });
-    budget = Budget.load(config.budget, journal, (paymentId, event, patch) =>
-      store.append(paymentId, event, patch),
-    );
+    // 静的の予算は、静的の道がある構成だけで作る（mainnet の形では作らない）。
+    budget =
+      options.staticPath === "absent"
+        ? undefined
+        : Budget.load(config.budget, journal, (paymentId, event, patch) => store.append(paymentId, event, patch));
   } catch (error) {
     // 初期化・replay が失敗したらロックと fd を解放してから投げ直す。
     await journal.close();
@@ -1360,7 +1374,8 @@ export async function createRouterCore(options: RouterCoreOptions): Promise<Rout
      * 通るので、「settle されたのに予約が無い」状態は作らない。期限の再検査より後に置くのは、
      * 期限切れで終わる試行にも枠を使わせないため。
      */
-    const reservation = await budget.reserve({
+    // 静的の道の無い構成（mainnet の形）: 予算が無いので予約は成立しない（settle を呼ばない）。
+    const reservation = budget === undefined ? { ok: false as const, reason: "static_path_absent" } : await budget.reserve({
       paymentId: intent.paymentId,
       source: {
         network: intent.source.network,

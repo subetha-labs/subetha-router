@@ -240,6 +240,28 @@ describe("専用の子の能力（evmTestnetsCapabilitiesOf）", () => {
     expect(rest.mppTempo).toBeUndefined();
   });
 
+  test("env は名指した値だけを読む（写さない・列挙しない）: 隣にある mainnet の facilitator の鍵などは読まない（タスク P-T9a。記録つきの Proxy）", () => {
+    const reads: string[] = [];
+    const values: Record<string, string | undefined> = { ...childEnvOf(), EVM_FACILITATOR_MAINNET_KEY: generatePrivateKey(), EVM_FACILITATOR_KEY: generatePrivateKey(), SUBETHA_EVM_FACILITATOR_KEY: generatePrivateKey() };
+    const env = new Proxy(values, {
+      get(target, name, receiver) {
+        if (typeof name === "string") reads.push(name);
+        return Reflect.get(target, name, receiver) as unknown;
+      },
+      ownKeys(target) {
+        reads.push("<ownKeys>");
+        return Reflect.ownKeys(target);
+      },
+      getOwnPropertyDescriptor(target, name) {
+        if (typeof name === "string") reads.push(`<descriptor:${name}>`);
+        return Reflect.getOwnPropertyDescriptor(target, name);
+      },
+    });
+    evmTestnetsCapabilitiesOf(env);
+    expect(reads).not.toContain("<ownKeys>");
+    expect(reads.filter((name) => /^(<descriptor:)?(EVM_FACILITATOR_|SUBETHA_EVM_FACILITATOR_KEY)/.test(name))).toEqual([]);
+  });
+
   test("127.0.0.1 の literal でない URL（名前・https）は allowlist に入れない（その URL は今の transport のまま。loopback の名前は起動時に拒まれる）", () => {
     const capabilities = evmTestnetsCapabilitiesOf(childEnvOf({ SUBETHA_EVM_FACILITATOR_URL: "http://localhost:8611/tok", SUBETHA_EVM_PROVIDER_URL_RH: "https://provider.example/v1/eth/snapshot" }));
     expect(capabilities.localCounterparties?.origins).toEqual(["http://127.0.0.1:8622", "http://127.0.0.1:8623", "http://127.0.0.1:8624"]);
@@ -299,10 +321,10 @@ describe("公開の入口には EVM testnet のものが無い（FR-E6・AC-E5�
     expect(text).not.toContain("44".repeat(32));
   });
 
-  test("mainnet の計画も公開の子のまま", () => {
-    const plan = hostPlanOf({ activation: RAILS_NONE, bind: "127.0.0.1", port: 0, journalPath: "/tmp/m.ndjson", mainnetFirstRoute: true }, { ...goldenEnv, ...evmEnv });
-    expect(plan.childScript).toBe(PUBLIC_ROUTER_PROCESS);
-    expect(JSON.stringify(plan)).not.toMatch(/SUBETHA_EVM_|localCounterparties/);
+  // 10 月の実証の構成（mainnet の 1 経路）は P-T10 で退役した（`docs/mainnet-public-i1-design.md` §10 D6）: 計画を作らない。
+  // mainnet の形の計画が公開の子（`PUBLIC_ROUTER_PROCESS`）で、testnet の EVM の env を持たないことは `tests/unit/mainnet-entry-config.test.ts` が見る。
+  test("退役した mainnet の 1 経路の選択肢は計画を作らない（testnet の EVM の env があっても）", () => {
+    expect(() => hostPlanOf({ activation: RAILS_NONE, bind: "127.0.0.1", port: 0, journalPath: "/tmp/m.ndjson", mainnetFirstRoute: true }, { ...goldenEnv, ...evmEnv })).toThrow(HostPlanError);
   });
 
   test("静的検査: 公開の子・能力の組み立て・公開の生成はローカル版の EVM testnet の env（Provider の URL・受取先・chain）と専用の子を参照しない。本番の入口は試験用の上書きを渡さない", () => {

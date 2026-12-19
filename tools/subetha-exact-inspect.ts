@@ -19,6 +19,7 @@ import { createInterface } from "node:readline";
 import { replayLedgerRecords, openSubethaExactLedger, type AttemptView, type DiscoveredOrder } from "../src/adapters/inbound/subetha-exact-ledger.js";
 import { parseOrderView, type ParsedOrderView } from "../src/adapters/inbound/subetha-exact-classify.js";
 import { JournalLockedError } from "../src/core/journal.js";
+import { isMarkedJournalFirstLine } from "../src/core/mainnet-records.js";
 import { readSecretFile } from "../src/main.js";
 import { createGuardedTransport } from "../src/net/guarded-fetch.js";
 import { readBoundedBody } from "../src/net/bounded-body.js";
@@ -51,6 +52,9 @@ interface IntentSummary {
   readonly mayStillSettleUntil?: number;
 }
 
+/** 印のある journal を渡された時の固定の文言（値・パスを含めない）。 */
+export const MARKED_JOURNAL_REFUSAL = "this tool does not read a marked (mainnet) journal";
+
 function readRows(file: string): JournalRow[] {
   let text: string;
   try {
@@ -59,7 +63,10 @@ function readRows(file: string): JournalRow[] {
     return [];
   }
   const rows: JournalRow[] = [];
-  for (const line of text.split("\n")) {
+  const lines = text.split("\n");
+  // 印のある journal（1 行目が見出し）は、この道具の畳み込み（testnet の reduce の写像）では読まない（黙って飛ばさず、固定の文言で断る）。
+  if (lines.length > 0 && isMarkedJournalFirstLine(lines[0]!)) throw new Error(MARKED_JOURNAL_REFUSAL);
+  for (const line of lines) {
     if (line === "") continue;
     try {
       const parsed = JSON.parse(line) as Record<string, unknown>;

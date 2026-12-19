@@ -107,13 +107,10 @@ describe("表の照合は networks を渡したときだけ", () => {
     expect(Object.keys(parsed.dynamic?.profiles ?? {})).toEqual(["p", "q"]);
   });
 
-  test("mainnet の最初の 1 経路（docs/mainnet-first-route.md）: Base mainnet USDC の x402 受信 → Tempo mainnet USDC.e の MPP 送信が本番の表で通る。向きが違えば拒む", () => {
+  test("mainnet の最初の 1 経路（docs/mainnet-first-route.md）: Base mainnet USDC の x402 受信 → Tempo mainnet USDC.e の MPP 送信は、testnet の設定では mixed networks として拒む（設計 mainnet-public-i1 §1.1）。向きが違えば表の検査が先に拒む", () => {
     const BASE_MAINNET_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", TEMPO_USDCE = "0x20C000000000000000000000b9537d11c60E8b50";
-    const parsed = parseRouterConfig(
-      config([route()], [profile({ profileId: "m" }, { network: "eip155:8453", asset: BASE_MAINNET_USDC }, { network: "eip155:4217", asset: TEMPO_USDCE, feeAsset: TEMPO_USDCE })]),
-      { networks: KNOWN_NETWORKS },
-    );
-    expect(Object.keys(parsed.dynamic?.profiles ?? {})).toEqual(["m"]);
+    // 以前は本番の表で通った。表で mainnet の network を testnet の設定が参照すると拒む（期待の変更: 「混ざった network を受ける試験」）。
+    expectInvalid(config([route()], [profile({ profileId: "m" }, { network: "eip155:8453", asset: BASE_MAINNET_USDC }, { network: "eip155:4217", asset: TEMPO_USDCE, feeAsset: TEMPO_USDCE })]), /mixed networks/);
     // Tempo mainnet で x402 受信、Base mainnet へ MPP 送信はどちらも表に無い。
     expectInvalid(config([route()], [profile({ profileId: "m" }, { network: "eip155:4217", asset: TEMPO_USDCE }, { network: "eip155:4217", asset: TEMPO_USDCE, feeAsset: TEMPO_USDCE })]), /inbound rail "x402" is not allowed/);
     expectInvalid(config([route()], [profile({ profileId: "m", rail: "x402" }, { network: "eip155:8453", asset: BASE_MAINNET_USDC }, { scheme: "exact", network: "eip155:8453", asset: BASE_MAINNET_USDC, decimals: 6, tokenDomain: { name: "USDC", version: "2" }, feeAsset: undefined, maxFee: undefined })]), /tokenDomain does not match|domain/);
@@ -229,7 +226,7 @@ describe("否定（dynamic profile）", () => {
   test("x402 送信の tokenDomain が表と違う", () =>
     expectInvalid(config([route()], [profile({ sourceRail: "mpp", rail: "x402" }, { network: "eip155:42431", asset: PATHUSD }, { scheme: "exact", network: "eip155:84532", asset: USDC, tokenDomain: { name: "USD Coin", version: "2" }, feeAsset: undefined, maxFee: undefined })]), /tokenDomain does not match/));
   test("x402 送信で、表に domain の無い資産", () => {
-    const networks: KnownNetwork[] = [...KNOWN_NETWORKS, { network: "eip155:99", family: "evm", inbound: [], outbound: ["x402"], assets: [{ id: "0x000000000000000000000000000000000000beef", decimals: 6 }] }];
+    const networks: KnownNetwork[] = [...KNOWN_NETWORKS, { network: "eip155:99", family: "evm", environment: "testnet", inbound: [], outbound: ["x402"], assets: [{ id: "0x000000000000000000000000000000000000beef", decimals: 6 }] }];
     expectInvalid(config([route()], [profile({ rail: "x402" }, {}, { scheme: "exact", network: "eip155:99", asset: "0x000000000000000000000000000000000000beef", tokenDomain: { name: "USDC", version: "2" }, feeAsset: undefined, maxFee: undefined })]), /has no EIP-712 domain/, networks);
   });
   test("mpp 送信の資産（= feeAsset。既存の規則で同じ）が表に無い", () => {

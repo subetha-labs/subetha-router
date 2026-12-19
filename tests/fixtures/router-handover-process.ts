@@ -9,7 +9,7 @@
  * env: `ROUTER_*`（通常の設定）、`SUBETHA_TEST_DIAL_MAP`（JSON `{ "<host>": <port> }`）、`SUBETHA_TEST_CA_PATH`（試験用 CA の PEM）、
  *      `HANDOVER_STOP_AT`・`HANDOVER_STOP_SIGNAL`（任意）、`SUBETHA_TEST_TEMPO_RPC_URL`・`SUBETHA_TEST_TEMPO_SIGN_LOG`（任意。上流が MPP のプロファイルの試験）。
  */
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 
 import { createClient, http } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
@@ -49,7 +49,12 @@ const signalFile = process.env["HANDOVER_STOP_SIGNAL"] ?? "";
 /** 停止点: 合図を書いて永遠に待つ（この後の行は実行されない）。 */
 async function stop(point: string, paymentId?: string): Promise<void> {
   if (stopAt === "" || stopAt !== point) return;
-  if (signalFile !== "") writeFileSync(signalFile, JSON.stringify({ point, ...(paymentId === undefined ? {} : { paymentId }) }));
+  if (signalFile !== "") {
+    // 一時ファイルに書いてから名前を変える（親が書きかけの合図を読まないように）。
+    const temporary = `${signalFile}.tmp`;
+    writeFileSync(temporary, JSON.stringify({ point, ...(paymentId === undefined ? {} : { paymentId }) }));
+    renameSync(temporary, signalFile);
+  }
   await new Promise<never>(() => undefined);
 }
 

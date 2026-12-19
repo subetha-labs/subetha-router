@@ -242,6 +242,8 @@ const ROUTER_CODES = [
   "destination_selected_offer_mismatch",
   "destination_unsupported_mode",
   "upstream_method_unsupported",
+  // mainnet の承認した上流の一覧の外（src/core/handover.ts の `UPSTREAM_NOT_APPROVED`。作成の断り・決済の前の `not_sent` の理由。タスク P-T10）
+  "upstream_not_approved",
   // preflight（SAFE_PREFLIGHT_REASONS）
   "nonce_mismatch",
   "offer_expired",

@@ -21,9 +21,12 @@ const SYNTHETIC_EVM_ASSETS = [
   "0x000000000000000000000000000000000000beef",
 ].map((id) => ({ id, decimals: 6, domain: { name: "USDC", version: "2" } }));
 
-/** 合成の EVM network（本番の表に無い）。向きとレールは両方許す（fixture の都合。本番の向きの制限は本番の表の項目で保つ）。 */
+/**
+ * 合成の EVM network（本番の表に無い）。向きとレールは両方許す（fixture の都合。本番の向きの制限は本番の表の項目で保つ）。
+ * 種別は `testnet`。本番の項目は種別も本番のまま（8453・4217 は `mainnet`。前にある本番の項目が先に引かれるので、同じ名前の合成の項目は使われない）。
+ */
 function syntheticEvm(network: string): KnownNetwork {
-  return { network, family: "evm", inbound: ["x402", "mpp"], outbound: ["x402", "mpp"], x402Facilitator: "x402", assets: SYNTHETIC_EVM_ASSETS };
+  return { network, family: "evm", environment: "testnet", inbound: ["x402", "mpp"], outbound: ["x402", "mpp"], x402Facilitator: "x402", assets: SYNTHETIC_EVM_ASSETS };
 }
 
 /**

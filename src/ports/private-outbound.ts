@@ -7,7 +7,7 @@
  */
 
 import type { GuardedTransport } from "../net/guarded-fetch.js";
-import type { DestinationOffer, FeeEstimate, RecordAuthorization, UpstreamTarget } from "./outbound.js";
+import type { DestinationOffer, FeeEstimate, RecordAuthorization, SigningLastGuard, UpstreamTarget } from "./outbound.js";
 
 /** 探りの結果。`challenge` は adapter 内の不透明な handle（再照合で得たものを発行に渡す。発行は HTTP の発見をしない）。 */
 export interface PrivateDiscovery {
@@ -48,6 +48,11 @@ export interface IssueCredentialArgs {
    * credential handover の core が渡す。秘匿購入の発行は渡さない（返金の範囲外）。
    */
   readonly recordAuthorization?: RecordAuthorization;
+  /**
+   * 最後の守り（`docs/mainnet-public-i1-design.md` §3 の「鍵を呼ぶ」、タスク P-T4c）。x402（EVM）の発行は、署名の前の記録の待ちの後、鍵の呼び出しと
+   * 同じ同期の区間で、この列を全て確かめる。印のある journal の注文の発行で core が渡す（testnet の発行は渡さない: 今までどおり）。
+   */
+  readonly lastGuard?: SigningLastGuard;
 }
 
 export interface PrivateOutboundRail {

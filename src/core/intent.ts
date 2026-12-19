@@ -12,6 +12,16 @@ import type { InboundOffer } from "../ports/inbound.js";
 export type InternalStatus =
   | "created"
   | "source_pending"
+  /**
+   * 印のある journal だけ（`docs/mainnet-public-i1-design.md` §2.4）: facilitator の成功の応答を記録した（行 `source_acknowledged`）。Router の証拠の
+   * 確かめ（`source_settled`）の前で、決済済みとは言わない。再起動では `unknown`（決済も発行もやり直さない）。
+   */
+  | "source_acknowledged"
+  /**
+   * 印のある journal だけ（設計 §2.4）: `handover_closed` で終わらせた注文（発行しないまま終わった。終端）。同じ署名での続き・決済・発行を全て断り、
+   * 再起動の照合は 2 つ目の終わりの行を書かない。公開の状態は `unknown`（決済済みとも、未払いとも言わない。買い手に見せる表は P-T5c）。
+   */
+  | "closed"
   | "source_settled"
   | "destination_pending"
   | "destination_submitted"
@@ -48,6 +58,8 @@ export type DestinationOutcome = "none" | "not_sent" | "rejected" | "failed" | "
 const PUBLIC_STATUS: Readonly<Record<InternalStatus, PublicStatus>> = {
   created: "awaiting_payment",
   source_pending: "awaiting_payment",
+  source_acknowledged: "awaiting_payment",
+  closed: "unknown",
   source_failed: "awaiting_payment",
   source_settled: "paid",
   destination_pending: "paid",
@@ -73,6 +85,8 @@ const TERMINAL: ReadonlySet<InternalStatus> = new Set<InternalStatus>([
   "dest_failed",
   "delivered_private",
   "credential_issued",
+  // 印のある journal だけ: 閉じた注文（設計 §2.4）。
+  "closed",
 ]);
 
 /**
@@ -82,6 +96,9 @@ const TERMINAL: ReadonlySet<InternalStatus> = new Set<InternalStatus>([
  */
 const INTERRUPTED: ReadonlySet<InternalStatus> = new Set<InternalStatus>([
   "source_pending",
+  // `source_acknowledged`（印のある journal だけ）は**含めない**: 証拠の確かめの途中で落ちた注文を、再起動の照合が `unknown` で閉じると、落ちた確かめが
+  // 前提の崩れを見ていたかもしれない、という事実が行から消える。状態を `source_acknowledged` のまま残し、確かめ直しが済むまで配備を回復の柵の中に置く
+  // （`IntentStore.recoveryPending`。結果の行は確かめ直し `HandoverCore.recoverObservations` が書く）。
   "source_settled",
   "destination_pending",
   "destination_submitted",

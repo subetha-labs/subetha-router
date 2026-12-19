@@ -9,17 +9,36 @@
  * - 上流用の署名の値（bearer）は、発行済みの結果（`kind: "issued"`）の `header.value` にだけ現れる。
  */
 
-import type { HandoverConfig } from "../config.js";
+import type { HandoverConfig, MainnetStageTiming } from "../config.js";
 import type { InboundOffer, InboundRail, OfferRefusalDetail } from "../ports/inbound.js";
+import type { EvidenceReader } from "../ports/evidence.js";
 import type { HandoverTempoRail } from "../ports/handover-outbound.js";
+import type { RecordAuthorization, SigningLastGuard } from "../ports/outbound.js";
+import type { IssuedCredentialProblem } from "../shared/eip3009.js";
 import type { PrivateOutboundRail } from "../ports/private-outbound.js";
 import type { DiagnosticsSink } from "../shared/diagnostics.js";
 import type { Budget } from "./budget.js";
 import type { DynamicGate, GateRejection } from "./dynamic-gate.js";
 import type { HandoverVault } from "./handover-vault.js";
 import type { HandoverProjection, PublicStatus } from "./intent.js";
+import type { SourceDisclosure } from "./mainnet-records.js";
 import type { QuoteLedger } from "./quote-ledger.js";
-import type { IntentStore } from "./store.js";
+import type { IntentStore, RefundEnv, RefundStepResult } from "./store.js";
+import type { RefundPlanRequest } from "./refund-eligibility.js";
+
+/**
+ * 印のある journal の注文の、署名の境目（`docs/mainnet-public-i1-design.md` §2.4・§2.5・§3 の「鍵を呼ぶ」、タスク P-T4c）。発行の手順は、この 4 つを
+ * この順に使う: 予約の鍵（`identity`）→ 署名の前の記録（`recordAuthorization`。署名の口が呼ぶ）→ 最後の守り（`lastGuard`。署名の口が、鍵の呼び出しと
+ * 同じ同期の区間で確かめる）→ 発行の前の照らし合わせ（`verifyIssued`。通った時だけ保管して公開する）。
+ */
+export interface MarkedSigningBoundary {
+  /** 発行の予約の鍵（束縛の行の authorization から。取引の hash を含まない）。束縛の記録が無ければ `undefined`（発行しない）。 */
+  readonly identity: () => string | undefined;
+  readonly recordAuthorization: RecordAuthorization;
+  readonly lastGuard: SigningLastGuard;
+  /** 公開する header の値を解き、digest と復元した署名者を、署名の前の記録と比べる。通れば、記録の `signingDigest`（発行の行に書く）。 */
+  readonly verifyIssued: (headerValue: string) => Promise<{ readonly ok: true; readonly signingDigest: string } | { readonly ok: false; readonly problem: IssuedCredentialProblem | "signing_record_missing" }>;
+}
 
 export type HandoverPay = "usdc" | "zusdc";
 
@@ -103,7 +122,12 @@ export interface HandoverPaymentView {
     /** `none` = 発行の予約なし、`reserved` = 予約は消費済みで発行の記録なし、`issued` = 発行の記録あり。 */
     readonly issuance: "none" | "reserved" | "issued";
   };
-  /** 受信の領収（`PAYMENT-RESPONSE` の材料）。受信が成立したときだけ。 */
+  /**
+   * 印のある journal の注文だけ: 受信レグの見せる状態（`docs/mainnet-public-i1-records.md` §6 の表。`sourceDisclosureOf`）。`settled`・`settled_finalized` の
+   * 時だけ `source`（領収）が載る。
+   */
+  readonly sourceDisclosure?: SourceDisclosure;
+  /** 受信の領収（`PAYMENT-RESPONSE` の材料）。受信が成立したときだけ（印のある注文は、決済済みと言ってよい時だけ）。 */
   readonly source?: { readonly network: string; readonly txRef: string; readonly payer?: string };
   /** 「払われたかもしれない」上限（unix 秒。開示）。分かるときだけ。 */
   readonly mayStillSettleUntil?: number;
@@ -179,7 +203,14 @@ export interface HandoverUnavailable {
     | "inbound_unavailable"
     | "outbound_unavailable"
     | "record_invalid"
-    | "journal_unavailable";
+    | "journal_unavailable"
+    /** 印のある journal の配備が、全体の停止の中（前提の崩れ。新しい注文も決済も始めない）。外への文言は P-T5c が決める。 */
+    | "halted"
+    /**
+     * 回復の柵の中（前のプロセスが証拠の確かめの途中で落ちた注文があり、その確かめ直しが済んでいない。記録した停止とは別の理由）。
+     * 新しい注文も決済も始めない。外への文言は P-T5c が決める。
+     */
+    | "recovery_pending";
 }
 
 /** 注文の作成の拒否（設計 §4。どれも 402 ではなく、何も記録しない）。 */
@@ -301,6 +332,14 @@ export interface HandoverCore {
   ownsPayment(paymentId: string, principalId: string, order: unknown): boolean;
   /** 起動時の照合（設計 §8）。済むまで受付を開かない。 */
   reconcile(): Promise<void>;
+  /** 印のある journal の配備だけ: 運用者の示した取引での見届け（`HandoverInclusionWitness.resolveWithTransaction`）。運用者の口が使う。 */
+  resolveWithTransaction?(paymentId: string, txRef: string): Promise<HandoverOperatorResolution>;
+  /**
+   * 印のある journal の配備だけ（タスク P-T5d、設計 §2.6）: 返金の予定と署名の許し。Router が chain（受信の側と送信の側）を確定の anchor で読み、
+   * その結果を store の 1 つの判定に渡す。運用者の口が使う（証拠の道の無い core は持たない）。
+   */
+  planRefund?(request: RefundPlanRequest, env: RefundEnv): ReturnType<IntentStore["planRefund"]>;
+  markRefundSigned?(refundId: string, env: RefundEnv): Promise<RefundStepResult>;
   close(): Promise<void>;
 }
 
@@ -323,6 +362,7 @@ export type HandoverStopPoint =
   | "purchase_after_verify"
   | "purchase_after_budget"
   | "purchase_after_settle"
+  | "purchase_after_acknowledged"
   | "issue_after_release"
   | "issue_after_reread"
   | "issue_after_reservation"
@@ -336,7 +376,129 @@ export interface HandoverHooksForTest {
   readonly issueEntered?: (paymentId: string) => void;
 }
 
+/**
+ * 受信の証拠の道の部品（印のある journal の配備だけ。`docs/mainnet-public-i1-design.md` §2.3、タスク P-T5b）。これを渡した core だけが、
+ * 印のある行（`created` の印・束縛・`source_acknowledged`・`source_settled rv:3`・外れ・別名）を書く。
+ */
+export interface HandoverEvidenceDeps {
+  /** 読み取りの口（起動時の検査を通したもの。合成が確かめる）。 */
+  readonly reader: EvidenceReader;
+  /** journal の配備の識別子（16 バイトの小文字の hex）。 */
+  readonly deploymentId: string;
+  /** 設定の `inboundEvidence` の値（時間は ms）。 */
+  readonly settings: {
+    readonly confirmations: number;
+    readonly logWindowBlocks: number;
+    readonly pollMs: number;
+    readonly budgetMs: number;
+    readonly searchReserveMs: number;
+    readonly expectedImplementation: string;
+  };
+  /** 読み手の期限と同じ時計（単調。ms）。 */
+  readonly monotonicNow: () => number;
+  /** 待ち（既定は `setTimeout`）。 */
+  readonly sleep?: (ms: number) => Promise<void>;
+  /** 見届けの繰り返しの上限と時計（無い欄は既定の値）。 */
+  readonly witness?: Partial<HandoverWitnessSettings>;
+  /**
+   * 各境の時刻の検査（`docs/mainnet-public-i1-design.md` §3 の「動いている間の検査」）の段の時間。必須（合成 `openMainnetRouter` は
+   * `MAINNET_STAGE_TIMING` を渡す）。証拠の道のある core は、これが無い・形の崩れた値なら組み立てない（検査を省いて動かない）。
+   */
+  readonly timing: MainnetStageTiming;
+}
+
+/** 取り込みの見直し（`recheckInclusion`）の結果。 */
+export type HandoverInclusionRecheck =
+  /** 今の取り込みのまま（何も書いていない）。 */
+  | "unchanged"
+  /** 外れを記録し、新しい取り込みに付け替えた（`source_displaced` → `source_realiased`）。 */
+  | "realiased"
+  /** 外れを記録したが、付け替えはまだ（`source_displaced` だけ。次の見直しが続きを行う）。 */
+  | "displaced"
+  /** 読めない・決まらない（何も書いていない）。 */
+  | "pending"
+  /** 前提の崩れを見た（停止を記録した）。 */
+  | "halted"
+  /** 対象でない（印のある journal の注文でない・取り込みが無い・決着済み・証拠の道が無い・起動の確かめ直しがまだ済んでいない注文）。 */
+  | "unavailable";
+
+/** 見届けが使う、1 つの注文の取り込みの見直し（確かめと行の書き込みを、注文の鍵の中で直列に行う 1 つの操作）。 */
+export interface HandoverInclusionWitness {
+  recheckInclusion(paymentId: string): Promise<HandoverInclusionRecheck>;
+  /**
+   * 確かめの済んでいない注文の確かめ直し。**この 1 つの操作だけ**が行う。対象は、前のプロセスが落ちた時に確かめの途中だったかもしれない注文:
+   * `source_acknowledged` の後・結果の行の前に落ちた注文（購入の確かめ）と、決済が済んで決着の無い注文の全て（取り込みの見直し。発行済みも含む）。
+   * 起動時に、受付を開く前に 1 度呼ぶ。済まなかった注文が残れば回復の柵が残る（新しい仕事は受けない）ので、見届け（P-T5c）が続けて呼ぶ。
+   * 柵のもとの注文の行は、この操作だけが書ける（`recheckInclusion` は、その間 `unavailable` を返す）。止まっている配備では確かめない。
+   * 起動のたびの手間は、決済から決着までの間の注文の数に比例する（見届けが決着を書くまでは、決済した全ての注文）。
+   */
+  recoverObservations(): Promise<HandoverObservationRecovery>;
+  /**
+   * 見届けの 1 回の巡回（タスク P-T5c。設計 §2.4）: 確かめ直しの済んでいない注文の確かめ直し（`recoverObservations`）→ 見届けの列の注文を、上限の数まで、
+   * 1 つずつ注文の鍵の中で見る（支払いの決着・外れと付け替え・格上げ・閉じる）。巡回は 1 つずつ（同時に呼ばれた 2 つ目は 1 つ目の後）。
+   */
+  witnessPass(): Promise<HandoverWitnessPass>;
+  /** 見届けの巡回を、時計（`HandoverWitnessSettings.scheduler`）で繰り返し始める（2 度目は何もしない）。構成が、受付を開く前の確かめ直しの後に呼ぶ。 */
+  startWitness(): void;
+  /** 繰り返しを止め、走っている巡回が終わるのを待つ（`close` も呼ぶ）。 */
+  stopWitness(): Promise<void>;
+  /**
+   * 運用者が示した取引の hash で、1 つの注文の見届けを走らせる（設計 §2.4「運用者が取引の hash を示せば、同じ確定の検査を通して決着を書ける」）。
+   * 示された値は手がかりとしてだけ使い、確定の anchor で観測して通った時だけ行を書く。行は見届けと同じ（運用者の操作の印は行に足さない）。
+   */
+  resolveWithTransaction(paymentId: string, txRef: string): Promise<HandoverOperatorResolution>;
+}
+
+/** 見届けの 1 回の巡回の結果。 */
+export interface HandoverWitnessPass {
+  /** この巡回で、注文の鍵を取って見た注文の数（`maxOrdersPerPass` まで）。 */
+  readonly examined: number;
+  /** 行を 1 つ以上書いた注文の数。 */
+  readonly progressed: number;
+  /** まだ確かめ直しの済んでいない注文の数（0 なら回復の柵は下りている）。 */
+  readonly open: number;
+  readonly halted: boolean;
+}
+
+/** 運用者の示した取引での見届けの結果（固定の語だけ。値・URL・秘密を返さない）。 */
+export type HandoverOperatorResolution =
+  /** `reconciled` = 決着の行がある（この呼び出しが書いた・既にあった）、`pending` = 読めない・決まらない（何も書いていない）、`not_due` = 確定の anchor の時刻が `validBefore` の前。 */
+  | { readonly ok: true; readonly outcome: "reconciled" | "pending" | "not_due" | "escalated" }
+  /**
+   * `invalid` = hash の形が違う、`not_found` = 印のある束縛のある注文でない、`unavailable` = 証拠の道が無い・閉じた、`halted` = 前提の崩れを見た、
+   * `journal_failed` = 書こうとした行が書けなかった（そこで止めた。決着・格上げは伝えない）。
+   */
+  | { readonly ok: false; readonly code: "invalid" | "not_found" | "unavailable" | "halted" | "journal_failed" };
+
+/** 見届けの繰り返しの時計（試験は偽物を渡す。既定は `setTimeout`。`unref` 済み）。返す関数は取り消し。 */
+export interface HandoverWitnessScheduler {
+  after(ms: number, run: () => void): () => void;
+}
+
+/** 見届けの繰り返しの上限（数を決める）。 */
+export interface HandoverWitnessSettings {
+  /** 巡回の間隔（ms）。既定 60,000。 */
+  readonly intervalMs: number;
+  /** 1 回の巡回で見る注文の数の上限。既定 16。注文は 1 つずつ見る（同時には 1 つ）。 */
+  readonly maxOrdersPerPass: number;
+  /** 読めない・決まらない注文の後回しの上限（ms。`intervalMs × 2^失敗の数` をこの値で頭打ち）。既定 900,000。 */
+  readonly maxBackoffMs: number;
+  /** 格上げした注文を読み続ける間隔（低い頻度。ms）。既定 1,800,000。 */
+  readonly escalatedIntervalMs: number;
+  readonly scheduler?: HandoverWitnessScheduler;
+}
+
+/** 確かめ直し（`recoverObservations`）の結果。 */
+export interface HandoverObservationRecovery {
+  /** まだ確かめの済んでいない注文の数（0 なら回復の柵は下りている）。 */
+  readonly open: number;
+  /** 配備が停止の中（確かめ直しが前提の崩れを見た、または前から止まっている）。 */
+  readonly halted: boolean;
+}
+
 export interface HandoverCoreDeps {
+  /** 受信の証拠の道（印のある journal の配備だけ。testnet では渡さない）。 */
+  readonly evidence?: HandoverEvidenceDeps | undefined;
   /** 設定の `handover` 節。 */
   readonly handover: HandoverConfig;
   /** 公開の base URL（末尾の `/` なし）。`resource.url` の組み立てに使う。 */

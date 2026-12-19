@@ -44,8 +44,9 @@ import {
   LEGACY_X402_INBOUND_NETWORK,
   knownAssetOf,
   knownNetworkOf,
-  loadRuntimeConfig,
   networkFamilyOf,
+  readConfigDocument,
+  routerEnvironmentOf,
   routeBindingOf,
   type DynamicProfile,
   type HandoverConfig,
@@ -56,18 +57,24 @@ import {
   type RouteConfig,
   type RouterConfig,
   type RuntimeConfig,
-  usesGasIndexedFee, MPP_SOLANA_SCHEME, evmTestnetDeadlinesOf, EVM_TESTNET_NETWORKS, tlsModeOf } from "./config.js";
+  usesGasIndexedFee, MPP_SOLANA_SCHEME, evmTestnetDeadlinesOf, EVM_TESTNET_NETWORKS, tlsModeOf,
+  HANDOVER_WIRE_TIMEOUT_SECONDS, MAINNET_STAGE_TIMING, type ApprovedHandoverLimits, type BudgetLimits } from "./config.js";
+import { assertMainnetTiming, checkMainnetHandoverRecipients, checkedMainnetCompositionOf, deploymentRuntimeConfigOfDocument, handoverLedgerDirOf, mainnetJournalIdentityOf, mainnetUnacceptedPayToOf, resolvedMainnetManagedStorageOf, type MainnetRuntimeConfig } from "./config-mainnet.js";
+import { PRODUCTION_DEPLOYMENT_CONSTANTS, type DeploymentConstants } from "./deployment-constants.js";
 import { getBase58Encoder } from "@solana/kit";
 import { tempo as tempoMainnet, tempoModerato } from "viem/tempo/chains";
 
 import { DynamicGate } from "./core/dynamic-gate.js";
 import { Budget } from "./core/budget.js";
-import { createHandoverCore } from "./core/handover.js";
-import type { HandoverCore, HandoverHooksForTest, HandoverInbound } from "./core/handover-types.js";
+import { createHandoverCore, stageBoundReaderOf } from "./core/handover.js";
+import { trackedMonotonicClockOf } from "./shared/monotonic-clock.js";
+import { EvmEvidenceReader } from "./adapters/chain/evm-evidence-reader.js";
+import type { HandoverCore, HandoverEvidenceDeps, HandoverHooksForTest, HandoverInbound } from "./core/handover-types.js";
+import type { EvidenceReader } from "./ports/evidence.js";
 import { createHandoverVault, type HandoverVault } from "./core/handover-vault.js";
-import { openJournal, type Journal } from "./core/journal.js";
-import { QuoteLedger } from "./core/quote-ledger.js";
-import { handoverBindingOf, IntentStore, type HandoverRecipient } from "./core/store.js";
+import { managedStorageCollisionOf, openJournal, type Journal } from "./core/journal.js";
+import { HANDOVER_LEDGER_DIR, QuoteLedger } from "./core/quote-ledger.js";
+import { handoverBindingOf, IntentStore, openCheckedMainnetJournal, type HandoverRecipient } from "./core/store.js";import { refundEnvOf } from "./core/refund-env.js";
 import { createHandoverX402Rail } from "./adapters/outbound/x402-issue.js";
 import { createRouterCore, type RouterCore, type RouterCoreOptions } from "./core/orchestrator.js";
 import { startHttpServer } from "./http/app.js";
@@ -110,6 +117,11 @@ class SignerNotAuthorizedError extends Error {
  * （任意のプラグイン読み込みを許さないため）。
  */
 export interface RouterCapabilities {
+  /**
+   * 入口（Router の process）が鍵を読む前に 1 回だけ読んで種別を確かめた設定の文書（タスク P-T9a）。あれば `startRouter` は設定のファイルを読み直さない
+   * （確かめた後に差し替えられた文書で起動しない）。
+   */
+  readonly checkedConfigDocument?: Record<string, unknown>;
   /** 送信レール A（x402 / EVM）の署名能力（Base。既存）。 */
   readonly evmSigning?: EvmSigningCapability;
   /**
@@ -163,6 +175,13 @@ export interface RouterCapabilities {
   /** 試験だけ: credential handover の core の停止点（`HandoverHooksForTest`）。本番の入口は渡さない。 */
   readonly handoverHooksForTest?: HandoverHooksForTest;
   /**
+   * mainnet の形の、受信の証拠の読み手（`docs/mainnet-public-i1-design.md` §2.2・§2.3、タスク P-T5b）。コードから注入したときだけ、この口は
+   * 印のある行の流れ（束縛 → 決済 → 証拠の確かめ → 発行）を持つ。読むのは `openMainnetRouter` だけ（testnet の合成は見ない）。
+   * **実際の RPC への transport は、P-T13 の承認まで、どの入口も作らない**（試験は合成の chain の読み手を渡す）。渡されなければ、mainnet の形は
+   * 開くが、注文の作成と購入を受けない（`handover_unavailable`）。`monotonicNow` は読み手の期限と同じ時計。
+   */
+  readonly mainnetEvidence?: { readonly reader: EvidenceReader; readonly monotonicNow: () => number; readonly sleep?: (ms: number) => Promise<void>; readonly witness?: HandoverEvidenceDeps["witness"] };
+  /**
    * Circle の facilitator（kind `circle`）を使う network ごとの売り手証明の能力（multirail 設計 §3）。起動側が
    * `tools/real-seller-proof-capability.ts` で作る。route／プロファイルの `source.payTo` と一致しなければ起動しない。
    */
@@ -201,6 +220,11 @@ export interface RouterCapabilities {
    * **試験専用。** 秘匿購入の能力の門（`docs/zktls-router-proxy-design.md` §3）の読み取りを差し替える（呼ばれた回数を数える試験のため）。本番の入口は渡さない。
    */
   readonly readCapabilitiesForTest?: typeof readCapabilities;
+  /**
+   * **試験専用。** 配備の定数の束（`docs/mainnet-public-i1-design.md` §1.1・§6）。試験の入口（`tests/fixtures/` の Router のプロセス）だけが、試験用の束を
+   * 差し込むために渡す。本番の入口（この file の CLI と `tools/remote-router-process.ts`）は渡さない = 本番の束（mainnet の形を拒む）。env や設定で替える口は無い。
+   */
+  readonly deploymentConstantsForTest?: DeploymentConstants;
 }
 
 /** 停止の前に書き出しを待てる sink（ファイルの sink）。`close` は reject しない契約。 */
@@ -912,11 +936,13 @@ export interface HandoverWiring {
    */
   open(deps: {
     readonly journal: Journal;
-    readonly store: HandoverRecipientStore & Pick<IntentStore, "byQuoteId">;
+    readonly store: HandoverRecipientStore & Pick<IntentStore, "byQuoteId" | "markedLedger">;
     readonly journalPath: string;
     readonly now?: () => number;
     /** 控えの行が journal に昇格済みか（既定は動的と同じ `store.byQuoteId`）。 */
     readonly isPromoted?: (quoteId: string) => boolean;
+    /** 印のある journal だけ（必須）: この口の予算の上限（合成の時に 1 度だけ計算した承認の上限の `budget`。構成の `handover.budget` は読まない）。 */
+    readonly budgetLimits?: BudgetLimits;
   }): Promise<HandoverStorage>;
 }
 
@@ -939,6 +965,8 @@ export interface HandoverComposeDeps {
   readonly usdcInbound: (profile: HandoverProfile, transport: GuardedTransport) => HandoverInbound;
   /** `subetha-exact` の adapter（Coordinator の env が無ければ `undefined`）。 */
   readonly zusdcInbound: (profile: HandoverProfile) => InboundRail | undefined;
+  /** 注文の控えの日付のファイルが symlink なら辿らない（`QuoteLedger` の `refuseSymlinkFiles`）。mainnet の形の合成だけが `true` を渡す。 */
+  readonly ledgerRefusesSymlinkFiles?: boolean;
 }
 
 /** 設定の受取先（静的 route・動的プロファイル。秘匿のプロファイルは動的プロファイル）。`payTo` を持たないものは入れない。 */
@@ -1018,7 +1046,7 @@ export async function assertHandoverTempoClient(capability: MppTempoCapability, 
  * 門 → 守られた transport → 2 つの受信 adapter → 送信 rail（宛先の network ごとに署名能力。無ければ `signer_not_authorized`）を作り、
  * 受取先の検査のうち設定だけで決まる分（送信鍵のアドレス）をここで確かめる。journal に依る分は `assertRecipients`・`open`。
  */
-export function composeHandover(config: RuntimeConfig, deps: HandoverComposeDeps): HandoverWiring | undefined {
+export function composeHandover(config: Pick<RuntimeConfig, "router">, deps: HandoverComposeDeps): HandoverWiring | undefined {
   const handover = config.router.handover;
   if (handover === undefined) return undefined;
   assertHandoverProfilesSupported(handover);
@@ -1110,14 +1138,19 @@ export function composeHandover(config: RuntimeConfig, deps: HandoverComposeDeps
     transport,
     recipients,
     assertRecipients,
-    open: async ({ journal, store, journalPath, now, isPromoted }) => {
+    open: async ({ journal, store, journalPath, now, isPromoted, budgetLimits }) => {
+      // 印のある journal: 上限は合成の時の承認の上限だけ（無ければ何も開かずに起動しない。構成の `handover.budget` は読まない。タスク P-T8）。
+      const marked = store.markedLedger;
+      if (marked !== undefined && budgetLimits === undefined) throw new Error("a marked journal needs the approved budget limits captured at composition");
       await assertRecipients(store);
-      const budget = Budget.loadHandover(handover.budget, journal);
+      // 印のある journal: 記録の reducer が受けた予約の行の写しから数える（store の行の門と同じ列）。testnet の journal は今までどおり行から。
+      const budget = marked === undefined ? Budget.loadHandover(handover.budget, journal) : Budget.loadHandoverFrom(budgetLimits!, marked.reservations);
       const ledger = await QuoteLedger.open({
-        dir: path.join(path.dirname(journalPath), HANDOVER_LEDGER_DIR),
+        dir: handoverLedgerDirOf(journalPath),
         ...(now === undefined ? {} : { now }),
         retentionDays: handover.limits.ledgerRetentionDays,
         isPromoted: isPromoted ?? ((quoteId) => store.byQuoteId(quoteId) !== undefined),
+        ...(deps.ledgerRefusesSymlinkFiles === true ? { refuseSymlinkFiles: true } : {}),
       });
       try {
         const vault = createHandoverVault({
@@ -1136,10 +1169,10 @@ export function composeHandover(config: RuntimeConfig, deps: HandoverComposeDeps
 }
 
 /** この口の USDC の受信（kind `x402`）の wire の `maxTimeoutSeconds`（`ROUTER_X402_INBOUND_OFFER_SECONDS` が無いとき。x402 の受信 adapter の既定と同じ）。 */
-export const HANDOVER_X402_WIRE_TIMEOUT_SECONDS = 120;
+export const HANDOVER_X402_WIRE_TIMEOUT_SECONDS = HANDOVER_WIRE_TIMEOUT_SECONDS;
 
-/** この口の未払いの注文の控えのディレクトリ名（journal と同じ階層。動的の `dynamic-quotes` の隣）。 */
-export const HANDOVER_LEDGER_DIR = "handover-orders";
+/** この口の未払いの注文の控えのディレクトリ名（journal と同じ階層。動的の `dynamic-quotes` の隣）。値は `quote-ledger.ts` の 1 か所。 */
+export { HANDOVER_LEDGER_DIR };
 
 /**
  * 受取先の検査と登録（設計 §5.3）を、journal を 1 度開いて行う（運用の道具と試験の口。当たれば `ConfigError`。journal の lock は必ず返す）。
@@ -1193,6 +1226,18 @@ export interface HandoverCoreWiringDeps {
   readonly diagnostics?: DiagnosticsSink;
   /** 試験だけ: core の停止点。 */
   readonly hooksForTest?: HandoverHooksForTest;
+  /**
+   * 印のある journal の配備だけ（タスク P-T5b）: この配備の送信の署名者（小文字のアドレス）。core を作る前に、store に 1 度だけ置く
+   * （`setLiveOutboundSigner`。注文の `created` の署名者の欄と、署名者の入れ替えの決まりが使う）。
+   */
+  readonly outboundSigner?: string;
+  /**
+   * 印のある journal の配備だけ（タスク P-T8）: 合成の時に 1 度だけ計算した、深く凍った承認の上限（`MainnetComposed.approvedLimits`）。store に置く上限と、
+   * この口の予算の上限は、どちらもこの値（構成から計算し直さない）。印のある journal でこれが無ければ起動しない。
+   */
+  readonly approvedLimits?: ApprovedHandoverLimits;
+  /** 印のある journal の配備だけ: 受信の証拠の道（起動時の検査を通した読み手）。 */
+  readonly evidence?: HandoverEvidenceDeps;
   /** 照合が済んだ core を受け取る（HTTP の口に渡す）。照合が済むまで呼ばれない = それまで受付は無い。 */
   readonly onCore: (core: HandoverCore) => void;
 }
@@ -1205,10 +1250,18 @@ export interface HandoverCoreWiringDeps {
 export function handoverCoreOptionsOf(wiring: HandoverWiring, deps: HandoverCoreWiringDeps): NonNullable<RouterCoreOptions["handover"]> {
   return {
     attach: async ({ journal, store, now, nextPaymentId }) => {
-      const storage = await wiring.open({ journal, store, journalPath: deps.journalPath, now });
-      let core: HandoverCore | undefined;
+      // 印のある journal の配備: 合成の時の承認の上限が無ければ、何も開かずに起動しない（構成から計算し直さない。タスク P-T8）。
+      if (store.marked && deps.approvedLimits === undefined) throw new Error("a marked journal needs the approved limits captured at composition");
+      const storage = await wiring.open({ journal, store, journalPath: deps.journalPath, now, ...(deps.approvedLimits === undefined ? {} : { budgetLimits: deps.approvedLimits.budget }) });
+      let core: ReturnType<typeof createHandoverCore> | undefined;
       try {
+        // 印のある journal の配備: 承認の上限（合成の時に 1 度だけ計算した値）を、注文を 1 つも受ける前に store に置く。読み込んだ行が上限に収まらなければ
+        // 投げる（起動しない。タスク P-T8）。置かない store は注文の行も予約の行も書かない。
+        if (store.marked) store.setMarkedLimits(deps.approvedLimits!);
+        // 印のある journal の配備: 今の設定の署名者を、注文を 1 つも受ける前に store に置く（置けなければ起動しない）。
+        if (deps.outboundSigner !== undefined) store.setLiveOutboundSigner(deps.outboundSigner);
         core = createHandoverCore({
+          ...(deps.evidence === undefined ? {} : { evidence: deps.evidence }),
           handover: wiring.config,
           canonicalBaseUrl: deps.canonicalBaseUrl,
           ...(deps.refundsManual === true ? { refundsManual: true } : {}),
@@ -1229,6 +1282,14 @@ export function handoverCoreOptionsOf(wiring: HandoverWiring, deps: HandoverCore
         });
         // 再起動の照合（設計 §8）。済むまで HTTP の口には渡さない。
         await core.reconcile();
+        // 確かめの済んでいない注文（前のプロセスが証拠の確かめの途中で落ちた）の確かめ直し。受付を開く前に 1 度（証拠の道が無ければ何もしない）。
+        // 済まなかった注文が残れば、回復の柵が残る: 起動はするが、新しい注文も決済も発行も受けない（見届け P-T5c が、続けて呼んで進める）。
+        if (deps.evidence !== undefined) {
+          const recovery = await core.recoverObservations();
+          if (recovery.open > 0) deps.note?.(`handover observation recovery is not complete (open=${recovery.open}); new orders, settlement and issuance stay unavailable until it completes`);
+          // 見届けの繰り返し（タスク P-T5c）: 巡回のたびに、確かめ直しの済んでいない注文の確かめ直しも続ける。止めるのは core の `close`。
+          core.startWitness();
+        }
       } catch (error) {
         await core?.close().catch(() => undefined);
         await storage.ledger.close().catch(() => undefined);
@@ -1263,6 +1324,14 @@ export interface ComposedRails {
   readonly shutdown?: () => Promise<void>;
   /** `createRouterCore` の `onStoreLoaded` に渡す（`docs/mpp-solana-design.md` §2.3）。MPP Solana 受信の replay 検査が journal の消費済み署名を読む。 */
   readonly bindConsumed: (view: { readonly settledSourceTxRefs: ReadonlySet<string> }) => void;
+}
+
+/**
+ * mainnet の形の受信の facilitator への transport（`composeMainnet` が使う）: loopback を許すのは、束が示す origin（設定の検査済み）への要求だけ
+ * （要求ごとに origin の完全一致を確かめる。設計 §1.1 の表の最後の行「loopback の通信は、この origin にだけ許す」）。
+ */
+function mainnetFacilitatorTransportOf(origin: string, hooks: DynamicTransportHooks, report: (event: TransportEvent) => void): GuardedTransport {
+  return originPinnedTransport(createGuardedTransport({ ...hooks, allowLoopback: true, report, dns: { timeoutMs: 3_000, maxInFlight: 16 } }), new Set([origin]), report);
 }
 
 export function composeRails(
@@ -2220,8 +2289,369 @@ export function warnIfInternalUpstream(
   }
 }
 
+/* ──────────────────────────────────────────────────────────────────────────────
+ * mainnet の形の合成と入口（`docs/mainnet-public-i1-design.md` §1.1・§1.4・§1.5、タスク P-T2b）。
+ * 作るのは、この形が使うものだけ: この口（署名を返す形）の x402 受信 1 つ（束の loopback の facilitator の origin にだけ届く）、
+ * 送信の署名の rail 1 つ（承認した network）、この口の門・守られた transport・予算・控え・保管、core、返金の運用者の口、HTTP の口（入口・一覧・死活確認）。
+ * SubEtha・`subetha-exact`・MPP・Solana・動的・秘匿・式の価格・静的の予算と実行の道は作らない（依存先の一覧にも入れない）。
+ * ────────────────────────────────────────────────────────────────────────────── */
+
+/** mainnet の形の合成が受け付けない能力（この形に無いレールのもの）。渡されたら起動しない（使わずに黙って捨てない）。 */
+export const MAINNET_FORBIDDEN_CAPABILITIES = Object.freeze(["mppTempo", "svmSigning", "sellerProofs", "localCounterparties", "fixtureFacilitators"] as const);
+
+/** mainnet の形の合成の結果（`openMainnetRouter` が core と HTTP の口を作る）。 */
+export interface MainnetComposed {
+  /** core に渡す静的な設定（静的 route・動的・秘匿は無い。予算の欄は `staticPath: "absent"` の core が読まない）。 */
+  readonly coreConfig: RouterConfig;
+  readonly inbound: InboundRail;
+  readonly outbound: OutboundRail;
+  readonly handover: HandoverWiring;
+  /** 上流の `payTo` として受けないアドレス（小文字。設計 §1.4。送信の rail に渡したもの）。 */
+  readonly unacceptedPayTo: readonly string[];
+  /** 上流の宛先にできない host（受信の facilitator・公開の入口・証拠の RPC・能力の依存先）。 */
+  readonly denyHosts: readonly string[];
+  /**
+   * 合成が検査して使った構成の写し（`checkedMainnetCompositionOf`。principal の表の Map を除いて深く凍っている）。合成の後の起動と、動いている間は、呼ぶ側の構成ではなくこれだけを読む
+   * （呼ぶ側が後から構成を書き換えても、上限・手数料・条件は変わらない。レビュー R-f8 の 2 回目）。
+   */
+  readonly config: MainnetRuntimeConfig;
+  /**
+   * 承認の上限（束の承認の値から承認の式で 1 度だけ計算した、深く凍った値。タスク P-T8）。検査つきの journal の開き方・store に置く上限・この口の予算は、
+   * どれもこの同じ 1 つの値を使う（構成から計算し直さない）。
+   */
+  readonly approvedLimits: ApprovedHandoverLimits;
+}
+
+/**
+ * mainnet の形の合成（純粋ではないが I/O はしない: adapter と rail を作るだけで、通信も journal も開かない）。
+ * 受取先の除外（設計 §1.4）: この口の受取先は Router が持つ**全ての** EVM の署名者と違うこと。上流の `payTo` として受けない集合に、この口の全ての受取先を入れる。
+ * 合成は、呼ぶ側の構成を最初に深く凍らせて写し、検査も組み立ても写しだけで行う（結果の `config`）。承認の上限は 1 度だけ計算する（結果の `approvedLimits`）。
+ */
+export function composeMainnet(
+  liveConfig: MainnetRuntimeConfig,
+  constants: DeploymentConstants,
+  capabilities: RouterCapabilities,
+  env: Readonly<Record<string, string | undefined>>,
+  reportToOperator: (event: TransportEvent) => void = reportTransportToStderr((m) => process.stderr.write(m)),
+): MainnetComposed {
+  // 呼ぶ側の構成は、検査の前に深く凍らせて写す。以後は写しだけを読む（検査した値と使う値を 1 つにする）。構成は束で検査したものだけが来る前提だが、
+  // 合成は export されているので、呼ぶ側が作った構成をそのまま信じない。設定の解析と同じ検査を、何かを作る前に写しに通す（実際に組み立てに使う
+  // プロファイル・domain・env の名前まで）。承認の上限は、ここで 1 度だけ計算した深く凍った値（`checkedMainnetCompositionOf`）。
+  const { config, approvedLimits } = checkedMainnetCompositionOf(liveConfig, constants, capabilities.knownNetworksForTest ?? KNOWN_NETWORKS);
+  for (const name of MAINNET_FORBIDDEN_CAPABILITIES) {
+    if (capabilities[name] !== undefined) throw new ConfigError(`mainnet shape: the Router capability ${name} is not part of the mainnet shape`);
+  }
+  // 時間の関係（設計 §3 の G0〜G3 と facilitator の期限）。設定の解析と同じ関数。
+  assertMainnetTiming(config);
+  // 受信の facilitator の token（束の env の名前。値は設定に写さない）。無い・短い時は起動しない（設定の解析と同じ下限）。
+  const facilitatorToken = env[config.inboundFacilitator.tokenEnv] ?? "";
+  if (Buffer.byteLength(facilitatorToken, "utf8") < REFUND_OPERATOR_TOKEN_MIN_BYTES) {
+    throw new ConfigError(`mainnet shape requires ${config.inboundFacilitator.tokenEnv} (at least ${String(REFUND_OPERATOR_TOKEN_MIN_BYTES)} bytes)`);
+  }
+  const report = diagnosticReportOf(reportToOperator, capabilities.diagnostics);
+  // 組み立てに使うのは、検査した唯一のプロファイル（`handover.profiles[0]`。`router.profile` は同じ object）。
+  const profile = config.router.handover.profiles[0]!;
+  const payTo = profile.source.payTo;
+  if (payTo === undefined) throw new ConfigError("mainnet shape: the handover profile needs a dedicated source.payTo");
+  // 送信の署名の能力: 承認した network（プロファイルの送信の network）のものだけ。ほかの network の能力があれば起動しない。
+  const { evmByNetwork } = outboundCapabilitiesOf(capabilities);
+  for (const network of evmByNetwork.keys()) {
+    if (network !== profile.destination.network) throw new ConfigError("mainnet shape: an EVM signing capability for a network other than the approved one was injected");
+  }
+  if (!evmByNetwork.has(profile.destination.network)) throw new SignerNotAuthorizedError();
+  // 受取先の除外（設計 §1.4）。testnet の検査（同じ network の署名者だけ）より広い。
+  const signerAddresses = [...evmByNetwork.values()].map((capability) => capability.signer.address);
+  const verdict = checkMainnetHandoverRecipients(config.router.handover.profiles.flatMap((own) => (own.source.payTo === undefined ? [] : [own.source.payTo])), signerAddresses);
+  if (!verdict.ok) throw new ConfigError("mainnet shape: the handover recipient must not be any EVM signer address of the Router (on any network)");
+  const unacceptedPayTo = mainnetUnacceptedPayToOf(config.router.handover.profiles, signerAddresses);
+
+  // 静的・動的・秘匿は無い。core の静的の予算は作らない（`staticPath: "absent"`）。`budget` と `approvalTtlMs` の欄は型のための値で、読まれない。
+  const coreConfig: RouterConfig = {
+    routes: {},
+    budget: { maxPurchases: 0, buckets: [] },
+    approvalTtlMs: 0,
+    handover: config.router.handover,
+    refunds: config.router.refunds,
+  };
+  // 拒否ホスト（設計 §7.4 と同じ考え）: 受信の facilitator・自分の公開の入口・証拠の RPC・能力の依存先。上流の宛先にできない。
+  // （mainnet の形は内部の canonical URL を持たない。listen は loopback で、loopback は上流の transport が別に拒む。）
+  const denyHosts = denyHostsOf([], [config.inboundFacilitator.url, config.http.x402EntryBaseUrl, env[config.inboundEvidence.rpcUrlEnv], ...(capabilities.dependencyUrls ?? [])]);
+  const gatedTransportOf = (admitGate: DynamicGate): GuardedTransport =>
+    createGuardedTransport({
+      ...(capabilities.dynamicTransportHooksForTest ?? {}),
+      allowLoopback: false,
+      report,
+      maxHeaderSize: DYNAMIC_RESPONSE_LIMITS.maxHeaderBytes,
+      dns: { timeoutMs: 3_000, maxInFlight: 16 },
+      admit: (addresses) => {
+        const admitted = admitGate.admitAddresses(addresses);
+        return admitted.ok ? admitted.lease : undefined;
+      },
+    });
+  // 受信の facilitator は束の loopback の origin（設定の検査済み）。loopback の通信はこの origin にだけ許す（要求ごとに origin を確かめる）。
+  const facilitatorTransport = mainnetFacilitatorTransportOf(new URL(config.inboundFacilitator.url).origin, capabilities.transportHooksForTest ?? {}, report);
+  const handover = composeHandover({ router: coreConfig }, {
+    evmByNetwork,
+    operatorAddresses: unacceptedPayTo,
+    denyHosts,
+    guardedTransport: gatedTransportOf,
+    // 注文の控えのディレクトリの中の symlink から、journal・控えのファイルへ追記させない。
+    ledgerRefusesSymlinkFiles: true,
+    usdcInbound: (own) => {
+      if (own !== profile || own.source.payTo === undefined) throw new ConfigError("mainnet shape: unexpected handover profile");
+      return {
+        rail: createX402Inbound({
+          facilitatorUrl: config.inboundFacilitator.url,
+          payTo: own.source.payTo,
+          transport: facilitatorTransport,
+          requireEntry: "handover",
+          maxTimeoutSeconds: HANDOVER_X402_WIRE_TIMEOUT_SECONDS,
+          // EIP-3009 の domain は表の値（設計 §1.3。設定の検査が束と表の一致を確かめた）。
+          assetDomain: { name: config.router.inboundDomain.name, version: config.router.inboundDomain.version },
+          ...(capabilities.diagnostics === undefined ? {} : { diagnostics: capabilities.diagnostics }),
+          // 応答の決まり（版 1。設計 §5.4）と token（束が示す 1 つの origin の verify と settle にだけ付く）。期限は段の時間（設計 §3）。
+          profile: {
+            bearerToken: facilitatorToken,
+            verifyTimeoutMs: MAINNET_STAGE_TIMING.verifyMs,
+            settleTimeoutMs: MAINNET_STAGE_TIMING.facilitatorDeadlineMs + MAINNET_STAGE_TIMING.transportMarginMs,
+          },
+        }),
+        maxTimeoutSeconds: HANDOVER_X402_WIRE_TIMEOUT_SECONDS,
+      };
+    },
+    // `subetha-exact` の受信は作らない（プロファイルは x402 の 1 つだけ）。
+    zusdcInbound: () => undefined,
+  });
+  if (handover === undefined) throw new ConfigError("mainnet shape requires router.handover");
+  const inboundRails: Record<string, InboundRail> = {};
+  for (const [profileId, rail] of Object.entries(handover.inbound)) inboundRails[handoverInboundKeyOf(profileId)] = rail;
+  return {
+    coreConfig,
+    inbound: inboundByRoute({}, inboundRails, {}, config.router.handover.profiles),
+    // 静的 route・動的プロファイルの送信は無い（この口の送信は `handover.rails` が core の handover に直接渡る）。
+    outbound: railByRoute({}, {}, {}),
+    handover,
+    unacceptedPayTo,
+    denyHosts,
+    config,
+    approvedLimits,
+  };
+}
+
+/** `openMainnetRouter` が返すもの（試験は core と口を直接見る。`startRouter` は signal と終わり方を足す）。 */
+export interface MainnetRouter {
+  readonly core: RouterCore;
+  readonly handoverCore: HandoverCore;
+  readonly server: Awaited<ReturnType<typeof startHttpServer>>;
+  readonly refundServer: RefundOperatorServer;
+  readonly drain: ReturnType<typeof createDrainGate>;
+  /** 合成が検査して使った構成の写し（`MainnetComposed.config`）。起動の後に構成の値を読む側は、呼ぶ側の構成ではなくこれを読む。 */
+  readonly config: MainnetRuntimeConfig;
+  /** listener を閉じ、core（と journal）を閉じる。 */
+  close(): Promise<void>;
+}
+
+/**
+ * mainnet の形の Router を開く（設計 §1.1 の表の 8 行目: 返金の運用者の口を先に立て、成功してから買い手の入口を開ける）。
+ * 返金の運用者の token は env から直接読む（設定に写さない。testnet と同じ）。
+ */
+export async function openMainnetRouter(
+  liveConfig: MainnetRuntimeConfig,
+  constants: DeploymentConstants,
+  capabilities: RouterCapabilities,
+  env: Readonly<Record<string, string | undefined>>,
+  note: (message: string) => void = (m) => process.stderr.write(`${m}\n`),
+): Promise<MainnetRouter> {
+  const composed = composeMainnet(liveConfig, constants, capabilities, env);
+  // 以後は、合成が検査した深く凍った写しだけを読む（呼ぶ側の構成は読まない。起動の途中に書き換えられても、検査した値と使う値は同じ）。
+  const config = composed.config;
+  const approvedLimits = composed.approvedLimits;
+  // journal は作らない（ディレクトリも作らない）: 印のある journal と控えは初期化の道具（`tools/journal-init.ts`）だけが作る。
+  // 開くのは `openCheckedMainnetJournal` だけ（見出しの検査・再生・行の中身の検査・控えの照合。設計 §2.4）。値は検査済みの構成から写す。
+  const journalPath = config.journalPath;
+  const checkpointPath = config.checkpointPath;
+  const journalIdentity = mainnetJournalIdentityOf(config);
+  // 注文の控えの親は、解決した journal の親（symlink の後の `..` を字面で読まない）。管理されるディレクトリの一覧は、この値で 1 度だけ作る。
+  const { resolvedJournalPath, managedStorage } = await resolvedMainnetManagedStorageOf(config);
+  // 管理されるディレクトリどうしが重なれば、どの部品も作る・消す前に起動しない（実際のディレクトリの同一性で）。
+  const collision = await managedStorageCollisionOf(managedStorage);
+  if (collision !== undefined) throw new ConfigError(`mainnet shape: ${collision}`);
+  // この配備の送信の署名者（承認した network の能力。合成が、あることを確かめた）。注文の `created` に書く値で、store に 1 度だけ置く。
+  const profile = config.router.handover.profiles[0]!;
+  const signing = outboundCapabilitiesOf(capabilities).evmByNetwork.get(profile.destination.network);
+  if (signing === undefined) throw new SignerNotAuthorizedError();
+  // 受信の証拠の読み手（注入されたときだけ。実際の RPC への transport は、P-T13 の承認まで、どの入口も作らない）: この口の network と資産の読み手で
+  // あることと、起動時の検査（chain id・実装・domain・履歴の contract・頭の新しさ）を、journal を開く前に確かめる。通らなければ起動しない。
+  const injected = capabilities.mainnetEvidence;
+  let evidence: HandoverEvidenceDeps | undefined;
+  if (injected !== undefined) {
+    const identity = injected.reader.identity;
+    if (identity.network !== profile.source.network || identity.asset !== profile.source.asset.toLowerCase()) {
+      throw new ConfigError("mainnet shape: the evidence reader does not read the handover profile's inbound network and asset");
+    }
+    // 読み手が照らす実装は、検査済みの設定の承認した実装と同じであること（停止の行・解除の行に書く値と、読み手が確かめる値を 1 つにする）。
+    if (identity.expectedImplementation !== config.inboundEvidence.expectedImplementation.toLowerCase()) {
+      throw new ConfigError("mainnet shape: the evidence reader verifies a different implementation than the checked config approves");
+    }
+    // 読み手の中の単調な時計の後戻り（読み手は以後の読み取りを止める）を、運用者へ固定の文で知らせる（値・path は出さない）。
+    if (injected.reader instanceof EvmEvidenceReader) {
+      injected.reader.watchClockBreak(() => note("evidence reader clock check: the monotonic clock went backwards; evidence reads are stopped and a restart is required"));
+    }
+    // 期限を過ぎて届いた答え・単調な時計が戻った間の答えは、成功でも答え無し（core と同じ包みと、この検査だけの後戻りを見張る時計。設計 §3）。
+    const startupClock = trackedMonotonicClockOf(() => injected.monotonicNow());
+    const startupReader = stageBoundReaderOf(injected.reader, startupClock);
+    const startup = await startupReader.startupCheck((startupClock.read() ?? Number.NEGATIVE_INFINITY) + config.inboundEvidence.budgetMs);
+    if (!startup.ok) throw new ConfigError(`mainnet shape: the evidence reader failed its startup check (${/^[a-z_]{1,64}$/.test(String(startup.refusal)) ? String(startup.refusal) : "refused"})`);
+    const e = config.inboundEvidence;
+    evidence = {
+      reader: injected.reader,
+      deploymentId: config.router.deploymentId,
+      settings: { confirmations: e.confirmations, logWindowBlocks: e.logWindowBlocks, pollMs: e.pollMs, budgetMs: e.budgetMs, searchReserveMs: e.searchReserveMs, expectedImplementation: e.expectedImplementation },
+      monotonicNow: injected.monotonicNow,
+      ...(injected.sleep === undefined ? {} : { sleep: injected.sleep }),
+      ...(injected.witness === undefined ? {} : { witness: injected.witness }),
+      // 各境の時刻の検査（設計 §3）。合成は必ず渡す（起動の検査を通った同じ段の時間）。
+      timing: MAINNET_STAGE_TIMING,
+    };
+  }
+  let handoverCore: HandoverCore | undefined;
+  const core = await createRouterCore({
+    journalPath,
+    // 行の中身（store の 1 行の遷移）は、控えを進める回復の書き込みの前に検査する（検査つきの開き方だけ。store は検査なしで開いた journal を受けない）。
+    // 承認の上限（合成の時に 1 度だけ計算した値）も渡す: 注文の額・予約の行が上限に収まらない journal は、回復の行を書く前に起動しない（タスク P-T8）。
+    openJournal: () => openCheckedMainnetJournal({ journalPath, checkpointPath, expect: journalIdentity, managedStorage, approvedLimits }),
+    config: composed.coreConfig,
+    inbound: composed.inbound,
+    outbound: composed.outbound,
+    note,
+    staticPath: "absent",
+    ...(capabilities.diagnostics === undefined ? {} : { diagnostics: capabilities.diagnostics }),
+    ...(capabilities.coreHooksForTest === undefined ? {} : { hooksForTest: capabilities.coreHooksForTest }),
+    handover: handoverCoreOptionsOf(composed.handover, {
+      canonicalBaseUrl: config.http.x402EntryBaseUrl,
+      // 注文の控えの置き場所を決める（`handoverLedgerDirOf`）。解決したパス（一覧と同じ値）。
+      journalPath: resolvedJournalPath,
+      refundsManual: true,
+      note,
+      outboundSigner: signing.signer.address.toLowerCase(),
+      approvedLimits,
+      ...(evidence === undefined ? {} : { evidence }),
+      ...(capabilities.diagnostics === undefined ? {} : { diagnostics: capabilities.diagnostics }),
+      ...(capabilities.handoverHooksForTest === undefined ? {} : { hooksForTest: capabilities.handoverHooksForTest }),
+      onCore: (created) => {
+        handoverCore = created;
+      },
+    }),
+  });
+  const attachedHandover = handoverCore;
+  if (attachedHandover === undefined) {
+    await core.close().catch(() => undefined);
+    throw new ConfigError("mainnet shape: the handover core did not attach");
+  }
+  // 証拠の読み手の無い mainnet の形は、注文の作成と購入を受けない。断るのは handover の core そのもの（印のある journal に証拠の道が無ければ、
+  // `open`・`purchase` が行を書く前・外を呼ぶ前に `inbound_unavailable` を返す。ここで包んで重ねない）。説明・既にある注文の状態・持ち主の照合は今までどおり。
+  const readyHandover: HandoverCore = attachedHandover;
+  // 返金の運用者の口が先（常に 127.0.0.1 の専用の port）。立たなければ買い手の入口を開けない。
+  let refundServer: RefundOperatorServer;
+  try {
+    // 返金の予定と署名の許しは、Router が chain を読む道だけ（タスク P-T5d、設計 §2.6）。印のある journal の store は、chain の読み取りの無い予定・
+    // 署名の許しを断る（`chain_unverified`）。`env` は core と同じ設定から同じ関数で作る。
+    const refundEnv = refundEnvOf(composed.coreConfig);
+    const unavailable = { ok: false, code: "unavailable" } as const;
+    refundServer = await startRefundOperator({
+      refunds: {
+        ...core.refunds,
+        plan: (request) => readyHandover.planRefund?.(request, refundEnv) ?? Promise.resolve(unavailable),
+        signed: (refundId) => readyHandover.markRefundSigned?.(refundId, refundEnv) ?? Promise.resolve(unavailable),
+      },
+      token: env["ROUTER_REFUND_OPERATOR_TOKEN"] ?? "",
+      port: config.http.refundOperatorPort,
+      // 運用者が示した取引での見届け（タスク P-T5c）。core が持つ時だけ（証拠の道の無い core は `unavailable`）。
+      reconcile: (paymentId, txRef) => readyHandover.resolveWithTransaction?.(paymentId, txRef) ?? Promise.resolve({ ok: false, code: "unavailable" }),
+    });
+  } catch (error) {
+    await core.close().catch(() => undefined);
+    throw error;
+  }
+  const drain = createDrainGate();
+  let server: Awaited<ReturnType<typeof startHttpServer>>;
+  try {
+    server = await startHttpServer({
+      drain,
+      core,
+      config: composed.coreConfig,
+      // 買い手に示す URL は全て公開の https の origin（内部の listen の場所を一覧に出さない。設定の検査済み）。
+      canonicalBaseUrl: config.http.x402EntryBaseUrl,
+      x402EntryBaseUrl: config.http.x402EntryBaseUrl,
+      principals: config.principals,
+      host: config.http.host,
+      port: config.http.port,
+      handover: readyHandover,
+      note,
+      // 口は入口・一覧・health だけ（設計 §1.5。ほかは知らないパスと同じ 404）。
+      surface: "mainnet",
+    });
+  } catch (error) {
+    await refundServer.close().catch(() => undefined);
+    await core.close().catch(() => undefined);
+    throw error;
+  }
+  return {
+    config,
+    core,
+    handoverCore: readyHandover,
+    server,
+    refundServer,
+    drain,
+    close: async () => {
+      drain.close();
+      server.stopListening();
+      await refundServer.close();
+      await core.close();
+    },
+  };
+}
+
+/** Router を直接起動した時の拒否の文（設計 §1.1「Router を直接起動しても同じ」・§6「組み上がるまで起動しない」）。 */
+export const DIRECT_START_MAINNET_REFUSAL = 'router.environment "mainnet" is refused when the Router is started directly (the mainnet shape is started only through the supervised entry)';
+
+/**
+ * この file を CLI として直接起動した時の入口（本番の拒否の 1 つ。定数の束の拒否とは独立）: 設定の文書の印だけを読み（env は `ROUTER_CONFIG_PATH` だけ）、
+ * `mainnet` なら、鍵・ほかの env を読む前、何も作る前に拒む。testnet は、印を見た**同じ文書**をそのまま検査して起動する（文書を読み直さない。
+ * 読み直すと、印を見た後に差し替えられた文書で起動できてしまう。testnet の CLI の読み込みは今までどおり 1 回）。
+ */
+export async function startRouterDirect(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  readConfigFile: (file: string) => string = (file) => readFileSync(file, "utf8"),
+): Promise<void> {
+  const document = readConfigDocument(env, readConfigFile);
+  if (routerEnvironmentOf(document["router"]) === "mainnet") {
+    throw new ConfigError(DIRECT_START_MAINNET_REFUSAL);
+  }
+  await startRouterOfDocument(document, env, {});
+}
+
+/**
+ * 能力 `checkedConfigDocument` があれば、その文書から起動する（設定のファイルを読み直さない。入口が種別を見た文書と起動の文書を同じにする）。
+ * 無ければ今までどおり `ROUTER_CONFIG_PATH` を 1 回読む。
+ */
 export async function startRouter(capabilities: RouterCapabilities = {}): Promise<void> {
-  const config = loadRuntimeConfig(process.env, (file) => readFileSync(file, "utf8"), { networks: capabilities.knownNetworksForTest ?? KNOWN_NETWORKS });
+  const document = capabilities.checkedConfigDocument ?? readConfigDocument(process.env, (file) => readFileSync(file, "utf8"));
+  await startRouterOfDocument(document, process.env, capabilities);
+}
+
+/** 読んだ 1 つの文書から起動する（`startRouter` と `startRouterDirect` の共通の続き。文書は読み直さない）。 */
+async function startRouterOfDocument(document: Record<string, unknown>, env: Readonly<Record<string, string | undefined>>, capabilities: RouterCapabilities): Promise<void> {
+  // 種別で分かれた読み込み（束は試験の入口だけが差し込める。既定は本番の束 = mainnet の形を env の中身を読む前に拒む）。testnet は今と同じ結果。
+  const deployment = deploymentRuntimeConfigOfDocument(document, env, {
+    networks: capabilities.knownNetworksForTest ?? KNOWN_NETWORKS,
+    constants: capabilities.deploymentConstantsForTest ?? PRODUCTION_DEPLOYMENT_CONSTANTS,
+  });
+  if (deployment.environment === "mainnet") {
+    await startMainnetRouter(deployment.config, capabilities.deploymentConstantsForTest ?? PRODUCTION_DEPLOYMENT_CONSTANTS, capabilities);
+    return;
+  }
+  const config = deployment.config;
   const rails = composeRails(config, capabilities);
   /**
    * 起動の途中の失敗の片付け（`docs/subetha-exact-inbound-design.md` §5.4）: core があれば `core.close()`（掃き出しを待ち journal を閉じる）→
@@ -2415,6 +2845,36 @@ export function dynamicCoreOptionsOf(wiring: DynamicWiring, _capabilities: Route
   return { gate: wiring.gate, ...(wiring.balanceOf === undefined ? {} : { balanceOf: wiring.balanceOf }) };
 }
 
+/** mainnet の形の起動（`openMainnetRouter` に、起動の行と SIGTERM・SIGINT の drain を足す。drain の流儀は testnet と同じ）。 */
+async function startMainnetRouter(config: MainnetRuntimeConfig, constants: DeploymentConstants, capabilities: RouterCapabilities): Promise<void> {
+  const router = await openMainnetRouter(config, constants, capabilities, process.env);
+  process.stdout.write(
+    `${JSON.stringify({ event: "listening", port: router.server.port, refundOperatorPort: router.refundServer.port, host: router.config.http.host, mode: "real", environment: "mainnet" })}\n`,
+  );
+  let stopping = false;
+  const drainTimeoutMs = capabilities.drainTimeoutMsForTest ?? DRAIN_TIMEOUT_MS;
+  const shutdown = (): void => {
+    if (stopping) return;
+    stopping = true;
+    void (async () => {
+      router.drain.close();
+      router.server.stopListening();
+      await router.refundServer.close();
+      if (!(await router.drain.idle(drainTimeoutMs))) {
+        await closeDiagnosticsWithin(capabilities.diagnostics);
+        process.stderr.write("router drain: timeout\n");
+        process.exit(1);
+      }
+      await router.core.close();
+      await closeDiagnosticsWithin(capabilities.diagnostics);
+      process.stderr.write("router drain: complete\n");
+      process.exit(0);
+    })();
+  };
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
+}
+
 /** 起動失敗は固定コードとメッセージだけを出す（秘密もスタックも載せない）。 */
 export function reportStartupFailure(error: unknown): never {
   const code = (error as { code?: unknown }).code;
@@ -2425,8 +2885,8 @@ export function reportStartupFailure(error: unknown): never {
   process.exit(1);
 }
 
-// CLI として実行されたときだけ起動する（能力の注入が必要な構成は import 側が呼ぶ）。
+// CLI として実行されたときだけ起動する（能力の注入が必要な構成は import 側が呼ぶ）。直接の起動は mainnet の形を拒む（`startRouterDirect`）。
 const entry = process.argv[1];
 if (entry !== undefined && path.resolve(entry) === fileURLToPath(import.meta.url)) {
-  startRouter().catch(reportStartupFailure);
+  startRouterDirect().catch(reportStartupFailure);
 }

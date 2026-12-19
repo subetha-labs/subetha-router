@@ -7,13 +7,23 @@
  * この起動で得た証跡は「受信 transport が synthetic（loopback 許可）」と記録する（owner の判断 2026-10-22、§4）。hosted には使わない。
  */
 
+import { readFileSync } from "node:fs";
+
 import { reportStartupFailure, startRouter, type RouterCapabilities } from "../src/main.js";
-import { ProcessEntryError, routerProcessCapabilitiesOf } from "./rails-entry.js";
+import { ProcessEntryError, ROUTER_PROCESS_MAINNET_REFUSAL, routerProcessCapabilitiesOf, routerProcessMainnetRefusalOf } from "./rails-entry.js";
 import { routerDiagnosticsSinkOf } from "./router-diagnostics.js";
+
+// 本番の拒否（タスク P-T9a）: 能力（鍵）を組む前に、設定の種別と送信の network を見る。確かめた文書をそのまま起動に渡す（読み直さない）。
+const gate = routerProcessMainnetRefusalOf(process.env, (file) => readFileSync(file, "utf8"));
+if (gate.refused) {
+  process.stderr.write(ROUTER_PROCESS_MAINNET_REFUSAL);
+  process.exit(2);
+}
+const checkedConfigDocument = gate.document;
 
 let capabilities: RouterCapabilities;
 try {
-  capabilities = routerProcessCapabilitiesOf(process.env);
+  capabilities = { ...routerProcessCapabilitiesOf(process.env), checkedConfigDocument };
 } catch (error) {
   const code = error instanceof ProcessEntryError ? error.code : undefined;
   process.stderr.write(code === "outbound_keys" ? "SUBETHA_OUTBOUND_X402_KEY is required\n" : "router process capabilities could not be created\n");
