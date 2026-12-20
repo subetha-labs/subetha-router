@@ -66,6 +66,11 @@ runSyntheticLiveEntry({
       process.stdout.write(`${JSON.stringify({ event: "reconcile_only", unresolved: live.ledger.unresolved().length })}\n`);
       return;
     }
+    // b5（レビュー 1 回目の後）の確かめるだけの起動: この入口（b4 の通し）は、何もせずに知らせる。
+    if (live.mode === "verify") {
+      process.stdout.write(`${JSON.stringify({ event: "verify_only" })}\n`);
+      return;
+    }
     const commands = process.env[LIVE_DEMO_COMMAND_DIR_ENV];
     if (commands !== undefined && commands !== "") serveCommands(live, commands);
     const port = Number(new URL(live.running.entryUrl).port);

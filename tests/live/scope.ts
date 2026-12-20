@@ -218,6 +218,14 @@ export function upstreamUrlOf(scope: LiveScope): string {
 }
 
 /**
+ * Router が買い手に示す 402 の `resource.url`（b5 の買い手の道具が、署名の前に確かめる）: 公開の origin と、入口の決まった path ちょうど。
+ * 注文の値と上流の URL は、買い手が要求する path の側にある（`gate.ts` の `liveEntryPathOf`。道具は、範囲から自分で組んだ path だけを要求する）。
+ */
+export function buyerResourceUrlOf(scope: LiveScope): string {
+  return `${scope.publicOrigin}/x402/v1/handover/usdc`;
+}
+
+/**
  * 見た offer（上流のもの・Router が買い手に示すもの）が範囲と同じか。違う欄の符号か `undefined`。`usdc` は、束の USDC の contract。
  *
  * **offer の欄を、どこが確かめるか**（この関数は、b5 の買い手の道具が、払う前に使う。Router と子の検査の代わりではない）:

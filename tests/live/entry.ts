@@ -11,22 +11,19 @@
  * 渡す口は、このファイルにも、その関数にも無い。`tools/`・`src/` は、このディレクトリの何も import しない
  * （`tests/unit/mainnet-live-boundary.test.ts` で固定する）。
  */
+import { runLivePurchases } from "./driver-run.js";
 import { runRealLiveEntry } from "./entry-core.js";
 import { refusalLineOf } from "./refusal.js";
 
 runRealLiveEntry().then(
-  (live) => {
-    if (live.mode === "reconcile") {
-      // 未決の予約がある: 照らし合わせだけの起動（鍵なし・子なし・買い手の口なし）。照らし合わせの道具は b5。
-      process.stdout.write(`${JSON.stringify({ event: "reconcile_only", unresolved: live.ledger.unresolved().length })}\n`);
-      return;
-    }
-    // 購入の流れ・買い手の道具・照らし合わせは b5（`live.attempts`・`live.guarded`・`live.running` を使う）。ここは立てて待つだけ。
-    const port = Number(new URL(live.running.entryUrl).port);
-    process.stdout.write(`${JSON.stringify({ event: "listening", port, routerPort: live.running.routerPort, ...(live.running.facilitatorPort === undefined ? {} : { facilitatorPort: live.running.facilitatorPort }) })}\n`);
-  },
+  // 起動の検査が全て通った後だけ: 照らし合わせ・購入・上限の表（b5 の `driver-run.ts`。入口が返したものだけを受ける）。
+  (live) => runLivePurchases(live),
   (error: unknown) => {
     process.stderr.write(`${refusalLineOf(error)}\n`);
     process.exit(2);
   },
-);
+).catch((error: unknown) => {
+  // 進め方の中の思いがけない失敗: 名前だけを出して終わる（値は出さない）。数の記録は、次の起動が照らし合わせる。
+  process.stderr.write(`live driver failed: ${error instanceof Error ? error.name : "error"}\n`);
+  process.exit(1);
+});

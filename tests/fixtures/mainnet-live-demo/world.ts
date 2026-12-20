@@ -25,7 +25,9 @@ import { TEST_DEPLOYMENT_ID } from "../mainnet-shape-config.js";
 import { TEST_BASE_SEPOLIA_CHAIN_ID, TEST_BASE_SEPOLIA_IMPLEMENTATION, TEST_BASE_SEPOLIA_NETWORK, TEST_BASE_SEPOLIA_USDC } from "../mainnet-shape-host.js";
 import { startHttpsFront, type HttpsFront } from "../mainnet-shape-https-front.js";
 import { generateTestTls, type TlsMaterial } from "../tls/generate.js";
-import { LIVE_DEMO_COMMAND_DIR_ENV, LIVE_DEMO_ENV } from "./shared.js";
+import { startRpcTap, type RpcTap } from "./rpc-tap.js";
+import { startSettlingUpstream, type SettlingUpstream } from "./settling-upstream.js";
+import { LIVE_DEMO_COMMAND_DIR_ENV, LIVE_DEMO_ENV, LIVE_DEMO_WITNESS_INTERVAL_ENV } from "./shared.js";
 
 const H = MAINNET_PUBLIC_HOST_ENV;
 
@@ -53,18 +55,34 @@ export interface DemoWorld {
   readonly sendFront: HttpsFront;
   readonly evidenceFront: HttpsFront;
   readonly upstream: X402Upstream;
+  /** b5（`settling: true` の時だけ）: 支払いを合成の chain に実際に載せる上流（`upstream` と同じもの）。 */
+  readonly settling: SettlingUpstream | undefined;
+  /** b5（`settling: true` の時だけ）: https の口と合成の chain の間の中継（答えを書き換えられる）。送信の口と証拠の口。 */
+  readonly taps: { readonly send: RpcTap; readonly evidence: RpcTap } | undefined;
   readonly dirs: string[];
   close(): Promise<void>;
 }
 
-export async function startDemoWorld(): Promise<DemoWorld> {
+/**
+ * `settling: true`（b5）: 上流は、受け取った支払いを合成の chain に実際に載せる（`settling-upstream.ts`）。https の口と chain の間に、
+ * 答えを書き換えられる中継（`rpc-tap.ts`。既定は書き換えない）を置く。無指定は b4 のまま（載せない上流・中継なし）。
+ */
+export async function startDemoWorld(options: { readonly settling?: boolean } = {}): Promise<DemoWorld> {
   const tls = generateTestTls();
   const chain = await startShapeChainServer({ chainId: TEST_BASE_SEPOLIA_CHAIN_ID, usdc: TEST_BASE_SEPOLIA_USDC, implementation: TEST_BASE_SEPOLIA_IMPLEMENTATION, domainName: "USDC" });
   const token = { chainId: TEST_BASE_SEPOLIA_CHAIN_ID, address: TEST_BASE_SEPOLIA_USDC, name: "USDC", version: "2" };
-  const sendFront = await startHttpsFront({ tls: tls.provider, upstreamUrl: chain.sendUrl, chain: chain.chain, token });
-  const evidenceFront = await startHttpsFront({ tls: tls.other, upstreamUrl: chain.url, chain: chain.chain, token });
-  const upstream = await startX402Upstream(tls, DEMO_UPSTREAM_HOST);
-  upstream.state.accepts = [standardAccept({ amount: DEMO_UPSTREAM_AMOUNT, network: TEST_BASE_SEPOLIA_NETWORK, asset: TEST_BASE_SEPOLIA_USDC, payTo: DEMO_UPSTREAM_PAY_TO, extra: { name: "USDC", version: "2" } })];
+  const taps = options.settling === true ? { send: await startRpcTap(chain.sendUrl), evidence: await startRpcTap(chain.url) } : undefined;
+  const sendFront = await startHttpsFront({ tls: tls.provider, upstreamUrl: taps?.send.url ?? chain.sendUrl, chain: chain.chain, token });
+  const evidenceFront = await startHttpsFront({ tls: tls.other, upstreamUrl: taps?.evidence.url ?? chain.url, chain: chain.chain, token });
+  if (options.settling === true) {
+    // 合成の chain の receipt の実効の値段（5,000,000）と合う base fee にする（実効 = min(上限, base fee + 優先分)。核は receipt と block を比べる）。
+    sendFront.baseFeePerGas = 4_000_000n;
+    evidenceFront.baseFeePerGas = 4_000_000n;
+  }
+  const accept = standardAccept({ amount: DEMO_UPSTREAM_AMOUNT, network: TEST_BASE_SEPOLIA_NETWORK, asset: TEST_BASE_SEPOLIA_USDC, payTo: DEMO_UPSTREAM_PAY_TO, extra: { name: "USDC", version: "2" } });
+  const settling = options.settling === true ? await startSettlingUpstream({ tls, host: DEMO_UPSTREAM_HOST, chain, chainId: TEST_BASE_SEPOLIA_CHAIN_ID, usdc: TEST_BASE_SEPOLIA_USDC, accept }) : undefined;
+  const upstream = settling ?? (await startX402Upstream(tls, DEMO_UPSTREAM_HOST));
+  upstream.state.accepts = [accept];
   const dirs: string[] = [];
   return {
     tls,
@@ -72,11 +90,15 @@ export async function startDemoWorld(): Promise<DemoWorld> {
     sendFront,
     evidenceFront,
     upstream,
+    settling,
+    taps,
     dirs,
     close: async () => {
       await sendFront.close();
       await evidenceFront.close();
       await upstream.close();
+      await taps?.send.close();
+      await taps?.evidence.close();
       await chain.close();
       tls.cleanup();
       for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
@@ -93,7 +115,7 @@ export interface DemoDeployment {
   readonly ledgerFile: string;
   readonly permitDir: string;
   /** 通しの入口に頼む（`entry.ts` の口。`{op:"begin",…}`・`{op:"abandon",…}`）。 */
-  command(body: Record<string, unknown>): Promise<Record<string, unknown>>;
+  command(body: Record<string, unknown>, timeoutMs?: number): Promise<Record<string, unknown>>;
   readonly approvalFile: string;
   readonly keyFiles: { readonly buyer: string; readonly router: string; readonly gas: string };
   readonly addresses: { readonly buyer: string; readonly router: string; readonly gas: string };
@@ -106,7 +128,7 @@ export interface DemoDeployment {
   writeScope(scope: Record<string, any>): void;
 }
 
-export async function prepareDemoDeployment(world: DemoWorld, options: { readonly keyFiles?: boolean } = {}): Promise<DemoDeployment> {
+export async function prepareDemoDeployment(world: DemoWorld, options: { readonly keyFiles?: boolean; readonly witnessIntervalMs?: number } = {}): Promise<DemoDeployment> {
   const dir = mkdtempSync(path.join(tmpdir(), "mainnet-live-"));
   world.dirs.push(dir);
   // 鍵は、試験ごとに新しい種から求める合成の鍵（合成の道は、この鍵だけで動く。`tests/live/synthetic.ts`）。
@@ -198,16 +220,17 @@ export async function prepareDemoDeployment(world: DemoWorld, options: { readonl
     [LIVE_DEMO_ENV.caPath]: caPath,
     [LIVE_DEMO_ENV.seed]: seed,
     [LIVE_DEMO_COMMAND_DIR_ENV]: commandDir,
+    ...(options.witnessIntervalMs === undefined ? {} : { [LIVE_DEMO_WITNESS_INTERVAL_ENV]: String(options.witnessIntervalMs) }),
   };
   /** 通しの入口に、試みを始める・終えるを頼む（結果のファイルを待つ）。 */
   let commandSeq = 0;
-  const command = async (body: Record<string, unknown>): Promise<Record<string, unknown>> => {
+  const command = async (body: Record<string, unknown>, timeoutMs = 10_000): Promise<Record<string, unknown>> => {
     commandSeq += 1;
     const name = String(commandSeq).padStart(4, "0");
     writeFileSync(path.join(commandDir, `${name}.cmd.tmp`), JSON.stringify(body));
     renameSync(path.join(commandDir, `${name}.cmd.tmp`), path.join(commandDir, `${name}.cmd.json`));
     const out = path.join(commandDir, `${name}.out.json`);
-    for (let waited = 0; waited < 10_000; waited += 25) {
+    for (let waited = 0; waited < timeoutMs; waited += 25) {
       if (existsSync(out)) {
         try {
           return JSON.parse(readFileSync(out, "utf8")) as Record<string, unknown>;

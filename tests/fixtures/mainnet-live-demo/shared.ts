@@ -29,8 +29,19 @@ export const LIVE_DEMO_ENV = Object.freeze({
 /** 通しの入口だけが読む: 試験が「試みを始める・終える」を頼むファイルを置く directory（子には渡さない）。 */
 export const LIVE_DEMO_COMMAND_DIR_ENV = "MAINNET_LIVE_DEMO_COMMAND_DIR";
 
+/**
+ * 任意（b5）。通しの Router の子だけが読む: 見届けの間隔（ms）。入口が生成した見届けの設定（`SUBETHA_MAINNET_WITNESS`）の `intervalMs` だけを
+ * 短くする（P-T12 の試験の入口の `MAINNET_SHAPE_TEST_WITNESS_INTERVAL_MS` と同じ扱い。本番の既定は変えない）。
+ */
+export const LIVE_DEMO_WITNESS_INTERVAL_ENV = "MAINNET_LIVE_DEMO_WITNESS_INTERVAL_MS";
+
+/** 任意（b5）。通しの購入の道具の入口（`driver.ts`）だけが読む、試験の口（JSON。落とす段・取り消す段・待つ時間）。 */
+export const LIVE_DEMO_DRIVER_ENV = "MAINNET_LIVE_DEMO_DRIVER";
+
 export const LIVE_DEMO_SCRIPTS = Object.freeze({
   entry: "tests/fixtures/mainnet-live-demo/entry.ts",
+  /** b5: 買い手の道具と照らし合わせを動かす入口。 */
+  driver: "tests/fixtures/mainnet-live-demo/driver.ts",
   router: "tests/fixtures/mainnet-live-demo/router-child.ts",
   facilitator: "tests/fixtures/mainnet-live-demo/facilitator-child.ts",
 });
@@ -75,5 +86,7 @@ export function demoHooks(): DynamicTransportHooks {
 export function demoChildEnv(): Record<string, string> {
   const out: Record<string, string> = {};
   for (const name of Object.values(LIVE_DEMO_ENV)) out[name] = required(name);
+  const witness = process.env[LIVE_DEMO_WITNESS_INTERVAL_ENV];
+  if (witness !== undefined && witness !== "") out[LIVE_DEMO_WITNESS_INTERVAL_ENV] = witness;
   return out;
 }

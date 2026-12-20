@@ -559,6 +559,25 @@ describe("試みの進め方（`attempt.ts`）", () => {
     expect(w.gate.admitted()).toBe("a-1");
   });
 
+  // b5（レビュー 2 回目の should-fix 5）: 止める行が書けなかった時、結果の行を 1 つも書かずに終える口。
+  test("結果を書かずに終える（`withholdResults`）: 門を閉じ・関門を待ち・許しを取り消すが、結果の行は 1 つも書かない。試みは進んでいるまま（次を始めない）。開き直すと、全て未決", async () => {
+    const w = await attemptWorld();
+    w.attempts.begin({ attempt: "a-1", orderId: ORDER, ...GAS_IN });
+    const before = w.rows().length;
+    expect(await w.attempts.finish("a-1", OK, { withholdResults: true })).toEqual({ barrier: "settled", recorded: { purchase: "unknown", buyerSign: "unknown", routerSign: "unknown", send: "unknown", gas: { outcome: "unknown" } }, withheld: true });
+    expect(w.rows().length).toBe(before);
+    expect(w.rows().some((row) => row.startsWith("result"))).toBe(false);
+    // 門は閉じていて、許しは取り消してある。
+    expect(w.gate.admitted()).toBeUndefined();
+    expect([permitMarkerStateOf(w.permitDir, "router_sign", "a-1"), permitMarkerStateOf(w.permitDir, "send", "a-1")]).toEqual(["revoked", "revoked"]);
+    expect(w.attempts.active()).toBe("a-1");
+    expect(codeOf(() => w.attempts.begin({ attempt: "a-2", orderId: "cd".repeat(32), ...GAS_IN }))).toBe("attempt/busy");
+    w.ledger.close();
+    const again = openCountLedger(w.file, IDENTITY(w.scope));
+    ledgers.push(again);
+    expect(again.unresolved().map((r) => r.kind).sort()).toEqual(["buyer_sign", "gas", "purchase", "router_sign", "send"]);
+  });
+
   test("終える: 先に門を閉じ、それから結果を書く。次の試みを始められる", async () => {
     const w = await attemptWorld();
     w.attempts.begin({ attempt: "a-1", orderId: ORDER, ...GAS_IN });

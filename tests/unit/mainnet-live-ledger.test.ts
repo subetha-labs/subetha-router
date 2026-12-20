@@ -11,12 +11,12 @@
  * - 限界: 前の正しい写しへの巻き戻しは見つけられない（そのことを固定する試験）。
  */
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
-import { initCountLedger, LEDGER_KINDS, LedgerRefusal, ledgerHeldByAnotherProcess, openCountLedger, type CountLedger, type LedgerIdentity, type LedgerIo, type LedgerKind, type LedgerLimits } from "../live/ledger.js";
+import { initCountLedger, inspectCountLedger, LEDGER_KINDS, LedgerRefusal, ledgerHeldByAnotherProcess, openCountLedger, type CountLedger, type LedgerIdentity, type LedgerIo, type LedgerKind, type LedgerLimits } from "../live/ledger.js";
 import { runToExit, startListening, type Listening } from "../fixtures/loopback.js";
 
 vi.setConfig({ testTimeout: 60_000 });
@@ -551,6 +551,117 @@ describe("止めた状態と再開", () => {
     expect(codeOf(() => ledger.reserve("send", "s-1"))).toBe("ledger_closed");
     expect(codeOf(() => ledger.stop("x"))).toBe("ledger_closed");
     ledger.close();
+  });
+});
+
+// b5（レビュー 2 回目の必須 3）: 再開してよい止めた理由を、開く側が決められる（既定は、前と同じ: どの理由でも再開できる）。
+describe("再開してよい止めた理由（`resumable`）", () => {
+  test("再開できない理由で止めた記録は、止めた行を名指す新しい承認でも開かない（`ledger_retired`）。再開の行も起動の行も書かない", () => {
+    const file = fresh();
+    const ledger = opened(file);
+    const stopHash = ledger.stop("paid_without_delivery");
+    ledger.close();
+    const before = readFileSync(file);
+    const seen: string[] = [];
+    const resumable = (reason: string): boolean => (seen.push(reason), reason === "gas_actual_over_reserved");
+    const next = { ...ID, approvalId: "approval-2", resumesStop: stopHash };
+    expect(codeOf(() => openCountLedger(file, next, { resumable }))).toBe("ledger_retired");
+    expect(seen).toEqual(["paid_without_delivery"]);
+    expect(readFileSync(file).equals(before)).toBe(true);
+    // 同じ承認・名指しの無い承認は、前と同じ拒否（`ledger_stopped`）。
+    expect(codeOf(() => openCountLedger(file, ID, { resumable }))).toBe("ledger_stopped");
+    expect(codeOf(() => openCountLedger(file, { ...ID, approvalId: "approval-2" }, { resumable }))).toBe("ledger_stopped");
+    // 既定（決める口を渡さない）は、前と同じに再開する。
+    opened(file, next).close();
+  });
+
+  test("gas の実費が予約を越えて止まった記録（止める行は、その結果の行）は、理由 `gas_actual_over_reserved` として見える", () => {
+    const file = fresh();
+    const ledger = opened(file);
+    ledger.reserve("gas", "g-1", 10n);
+    ledger.result("gas", "g-1", "succeeded", 11n);
+    ledger.close();
+    const stopHash = String(rowsOf(file).at(-1)!["hash"]);
+    const seen: string[] = [];
+    const reopened = openCountLedger(file, { ...ID, approvalId: "approval-2", resumesStop: stopHash }, { resumable: (reason) => (seen.push(reason), reason === "gas_actual_over_reserved") });
+    open.push(reopened);
+    expect(seen).toEqual(["gas_actual_over_reserved"]);
+    expect(rowsOf(file).slice(-2).map((row) => row["type"])).toEqual(["resume", "open"]);
+  });
+});
+
+// b5（レビュー 2 回目の必須 1）: 確かめるだけの起動が使う、読むだけの口。
+describe("読むだけの口（`inspectCountLedger`）", () => {
+  test("何も書かない（起動の行も足さない）。数・未決・予約は読める。書く口は全て `ledger_read_only`", () => {
+    const file = fresh();
+    const ledger = opened(file);
+    ledger.reserve("purchase", "p-1");
+    ledger.result("purchase", "p-1", "succeeded");
+    ledger.reserve("send", "s-1");
+    ledger.reserve("gas", "g-1", 10n);
+    ledger.result("gas", "g-1", "unknown");
+    const counts = ledger.counts();
+    ledger.close();
+    const before = readFileSync(file);
+    const view = inspectCountLedger(file, ID);
+    // 前の起動の、結果の無い予約と、「分からない」の予約は、どちらも未決。
+    expect(view.counts()).toEqual({ ...counts, unresolved: 2 });
+    expect(view.unresolved()).toEqual([{ kind: "send", attempt: "s-1" }, { kind: "gas", attempt: "g-1" }]);
+    expect(view.reservation("purchase", "p-1")?.state).toBe("resolved");
+    expect(view.reservation("send", "s-1")?.state).toBe("unresolved");
+    expect([view.session, view.sessionNonce]).toEqual(["", ""]);
+    expect(codeOf(() => view.reserve("send", "s-2"))).toBe("ledger_read_only");
+    expect(codeOf(() => view.grant("send", "s-1", "ab".repeat(32)))).toBe("ledger_read_only");
+    expect(codeOf(() => view.result("send", "s-1", "failed"))).toBe("ledger_read_only");
+    expect(codeOf(() => view.reconcile("send", "s-1", "not_performed"))).toBe("ledger_read_only");
+    expect(codeOf(() => view.stop("x"))).toBe("ledger_read_only");
+    view.close();
+    view.close();
+    expect(readFileSync(file).equals(before)).toBe(true);
+    // 閉じた後は、書く口で開ける（lock が残っていない）。
+    opened(file).close();
+  });
+
+  test("止めてある記録: 今の承認か、止めた行を名指す新しい承認なら読める。**再開の行は書かない**。ほかの承認は拒む", () => {
+    const file = fresh();
+    const ledger = opened(file);
+    const stopHash = ledger.stop("unknown_outcome");
+    ledger.close();
+    const before = readFileSync(file);
+    inspectCountLedger(file, ID).close();
+    inspectCountLedger(file, { ...ID, approvalId: "approval-2", resumesStop: stopHash }).close();
+    expect(codeOf(() => inspectCountLedger(file, { ...ID, approvalId: "approval-2" }))).toBe("ledger_stopped");
+    expect(codeOf(() => inspectCountLedger(file, { ...ID, approvalId: "approval-2", resumesStop: "ab".repeat(32) }))).toBe("ledger_stopped");
+    expect(readFileSync(file).equals(before)).toBe(true);
+    expect(rowsOf(file).some((row) => row["type"] === "resume")).toBe(false);
+    // 止まったまま。
+    expect(codeOf(() => openCountLedger(file, ID))).toBe("ledger_stopped");
+  });
+
+  test("開く時の検査は、書く口と同じ（無い・範囲・上限・承認・壊れた記録・symlink）", () => {
+    const file = fresh();
+    expect(codeOf(() => inspectCountLedger(`${file}.none`, ID))).toBe("ledger_missing");
+    expect(codeOf(() => inspectCountLedger(file, { ...ID, scopeSha256: "b".repeat(64) }))).toBe("ledger_scope_mismatch");
+    expect(codeOf(() => inspectCountLedger(file, { ...ID, limits: { ...LIMITS, maxSends: 7 } }))).toBe("ledger_limits_mismatch");
+    expect(codeOf(() => inspectCountLedger(file, { ...ID, approvalId: "approval-9" }))).toBe("ledger_approval_mismatch");
+    const link = `${file}.link`;
+    symlinkSync(file, link);
+    expect(codeOf(() => inspectCountLedger(link, ID))).toBe("ledger_alias");
+    const text = readFileSync(file, "utf8");
+    writeFileSync(file, text.slice(0, -2));
+    expect(codeOf(() => inspectCountLedger(file, ID))).toBe("ledger_corrupt");
+  });
+
+  test("書く口が開いている間は、読むだけの口は拒む（`ledger_locked`）。読むだけの口が開いている間は、書く口が拒む", () => {
+    const file = fresh();
+    const writer = opened(file);
+    expect(codeOf(() => inspectCountLedger(file, ID))).toBe("ledger_locked");
+    writer.close();
+    const view = inspectCountLedger(file, ID);
+    expect(codeOf(() => openCountLedger(file, ID))).toBe("ledger_locked");
+    // 読むだけの口どうしは、同時に開ける。
+    inspectCountLedger(file, ID).close();
+    view.close();
   });
 });
 

@@ -60,6 +60,17 @@ export interface LiveAttemptFinish {
   readonly barrier: LiveGateBarrier;
   /** 実際に書いた結果（関門と印によって、呼ぶ側の結果から「分からない」に変わることがある）。 */
   readonly recorded: LiveAttemptOutcomes;
+  /** 結果の行を 1 つも書かなかった（`withholdResults`）。`recorded` は全て「分からない」（書いていない）。 */
+  readonly withheld?: true;
+}
+
+export interface LiveAttemptFinishOptions {
+  /**
+   * b5（レビュー 2 回目の should-fix 5）: **結果の行を 1 つも書かない**。門を閉じる・関門を待つ・許しを取り消す、までは同じ。呼ぶ側が、止める行を
+   * 書けなかった時に使う（結果の行だけが残ると、次の起動が「止まっていない・未決も無い」に見え得る）。試みは「進んでいる」ままになり、この起動では
+   * 次の試みは始まらない。予約は結果の無いまま残り、次の起動で未決になる（照らし合わせだけの起動）。
+   */
+  readonly withholdResults?: boolean;
 }
 
 export interface LiveAttempts {
@@ -68,7 +79,7 @@ export interface LiveAttempts {
   /** 進んでいる試みの id（終える途中も）。 */
   active(): string | undefined;
   /** 試みを終える（門を閉じ、渡した要求が済むのを待ち、許しを取り消してから、結果を書く）。 */
-  finish(attempt: string, outcomes: LiveAttemptOutcomes): Promise<LiveAttemptFinish>;
+  finish(attempt: string, outcomes: LiveAttemptOutcomes, options?: LiveAttemptFinishOptions): Promise<LiveAttemptFinish>;
 }
 
 export interface LiveAttemptDeps {
@@ -150,7 +161,7 @@ export function liveAttemptsOf(deps: LiveAttemptDeps): LiveAttempts {
       return { path };
     },
     active: () => active,
-    async finish(attempt, outcomes) {
+    async finish(attempt, outcomes, options) {
       if (active === undefined || attempt !== active || finishing) throw refuse("not_active");
       finishing = true;
       try {
@@ -161,6 +172,8 @@ export function liveAttemptsOf(deps: LiveAttemptDeps): LiveAttempts {
         // 3. 許しを取り消す（この後、遅れた子は、結果の行の前でも、署名も送信もできない）。
         const signRevoked = revoked("router_sign", attempt);
         const sendRevoked = revoked("send", attempt);
+        // 結果を書かない終わり方: ここまで（門・関門・取り消し）で止める。試みは「進んでいる」まま。
+        if (options?.withholdResults === true) return { barrier, recorded: { purchase: "unknown", buyerSign: "unknown", routerSign: "unknown", send: "unknown", gas: { outcome: "unknown" } }, withheld: true };
         // 4. 書く結果を決める。
         const settled = barrier === "settled";
         const actionOf = (claimed: LedgerOutcome, wasRevoked: boolean): LedgerOutcome => {

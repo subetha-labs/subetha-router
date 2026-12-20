@@ -278,3 +278,40 @@ describe("本物の道を直接に import して呼ぶ（承認の記録は「�
     expect(spy.spawns).toEqual([]);
   });
 });
+
+describe("b5: 購入の進め方（`driver-run.ts`）は、入口が返したものだけを受ける", () => {
+  test("購入の数を env で頼んでも、本物の入口は `approval/not_approved` で拒み、何も起きない（進め方は呼ばれない）", async () => {
+    process.env[LIVE_ENV.purchases] = "3";
+    process.argv[1] = path.join(REPO, LIVE_ENTRY_SCRIPT);
+    expect(await refusalOf(() => entryCore.runRealLiveEntry())).toBe("approval/not_approved");
+    expectInert();
+  });
+
+  // レビュー 2 回目の必須 1: 確かめるだけの起動も、本物の道では、リポジトリの承認の記録が「未承認」の間、何もしない。
+  test.each([["初期化の指定あり", true], ["初期化の指定なし（数の記録のファイルが実在する）", false]])("確かめるだけの起動を env で頼んでも（%s）、本物の入口は `approval/not_approved` で拒み、何も起きない（数の記録を開かない）", async (_label, init) => {
+    process.env[LIVE_ENV.verifyOnly] = "1";
+    if (!init) {
+      delete process.env[LIVE_ENV.ledgerInit];
+      fs.writeFileSync(path.join(dir, "counts.ndjson"), "not a ledger\n");
+      spy.fs.length = 0;
+    }
+    process.argv[1] = path.join(REPO, LIVE_ENTRY_SCRIPT);
+    expect(await refusalOf(() => entryCore.runRealLiveEntry())).toBe("approval/not_approved");
+    if (!init) {
+      expect(fs.readFileSync(path.join(dir, "counts.ndjson"), "utf8")).toBe("not a ledger\n");
+      fs.rmSync(path.join(dir, "counts.ndjson"));
+    }
+    expectInert();
+  });
+
+  test("進め方の module は、import しただけでは何もしない。口は 1 つで、入口の戻り値だけを受ける（承認の記録・鍵・差し替えを受けない）", async () => {
+    const driverRun = await import("../live/driver-run.js");
+    const driver = await import("../live/driver.js");
+    expect(Object.keys(driverRun).sort()).toEqual(["LIVE_SETTLE_POLL_MS", "LIVE_SETTLE_WAIT_MS", "purchasesRequestedOf", "runLivePurchases"]);
+    expect(driverRun.runLivePurchases.length).toBe(1);
+    expect(driver.liveDriverOf.length).toBe(1);
+    expectInert();
+    // 購入の数: 0〜99 の 10 進だけ。それ以外は 0（買わない）。
+    expect(["3", "0", "99", undefined, "", "100", "-1", "1e1", " 2", "0x2"].map(driverRun.purchasesRequestedOf)).toEqual([3, 0, 99, 0, 0, 0, 0, 0, 0, 0]);
+  });
+});

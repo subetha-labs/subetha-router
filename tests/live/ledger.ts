@@ -64,6 +64,8 @@ export type LedgerRefusalCode =
   | "ledger_approval_mismatch"
   | "ledger_stopped"
   | "ledger_closed"
+  | "ledger_read_only"
+  | "ledger_retired"
   | "ledger_io"
   | "limit_reached"
   | "unresolved_reservation"
@@ -110,7 +112,16 @@ const nodeIo: LedgerIo = {
 export interface LedgerOptions {
   readonly io?: LedgerIo;
   readonly now?: () => number;
+  /**
+   * b5（レビュー 2 回目の必須 3）: **再開してよい止めた理由か**を、開く側が決める（`openCountLedger` だけ。渡さなければ、どの理由でも再開できる）。
+   * `false` を返した理由で止めた記録は、止めた行を名指す新しい承認でも開かない（`ledger_retired`。再開の行も起動の行も書かない）。
+   * 理由は、止める行の理由。gas の実費が予約を越えて止まった記録は `gas_actual_over_reserved`。
+   */
+  readonly resumable?: (reason: string) => boolean;
 }
+
+/** gas の実費が予約を越えた結果の行が止めた時の、止めた理由（止める行は別に無い: その結果の行そのもの）。 */
+export const GAS_OVER_RESERVED_STOP = "gas_actual_over_reserved";
 
 export interface LedgerIdentity {
   /** 承認した範囲のファイルの sha256（小文字の hex）。 */
@@ -426,6 +437,8 @@ interface State {
   approvalId: string;
   approvalIds: Set<string>;
   stopHash: string | undefined;
+  /** 効いている止めた理由（止まっていなければ `undefined`）。 */
+  stopReason: string | undefined;
   reservations: Map<string, Reservation>;
 }
 
@@ -512,12 +525,15 @@ function applyRow(state: State, row: Record<string, unknown>, hash: string): voi
       found.finalWei = wei;
       // gas の実費が予約を越えた行は、**その行そのものが止める行**（別の行に頼らない: 実費の記録と止めることの間で落ちる所が無い。
       // 読み直しも、この同じ所で止まった状態を求める）。再開が名指すのは、この行の hash。
-      if (kind === "gas" && wei !== undefined && wei > found.wei! && state.stopHash === undefined) state.stopHash = hash;
+      if (kind === "gas" && wei !== undefined && wei > found.wei! && state.stopHash === undefined) {
+        state.stopHash = hash;
+        state.stopReason = GAS_OVER_RESERVED_STOP;
+      }
       break;
     }
     case "stop": {
       keys("reason");
-      str("reason", REASON);
+      state.stopReason = str("reason", REASON);
       state.stopHash = hash;
       break;
     }
@@ -526,6 +542,7 @@ function applyRow(state: State, row: Record<string, unknown>, hash: string): voi
       const approvalId = str("approvalId", APPROVAL_ID);
       if (state.stopHash === undefined || str("stopHash", SHA256) !== state.stopHash || state.approvalIds.has(approvalId)) throw corrupt();
       state.stopHash = undefined;
+      state.stopReason = undefined;
       state.approvalId = approvalId;
       state.approvalIds.add(approvalId);
       break;
@@ -560,7 +577,7 @@ function replay(text: string): State {
       const limits = limitsOf(record["limits"]);
       const allowed = ["seq", "prev", "hash", "type", "at", "v", "scopeSha256", "approvalId", "limits"];
       if (record["type"] !== "init" || record["v"] !== 1 || typeof record["at"] !== "string" || typeof record["scopeSha256"] !== "string" || !SHA256.test(record["scopeSha256"]) || typeof record["approvalId"] !== "string" || !APPROVAL_ID.test(record["approvalId"]) || limits === undefined || Object.keys(record).some((key) => !allowed.includes(key))) throw corrupt();
-      state = { lastOpen: undefined, seq: 0, head: hash, scopeSha256: record["scopeSha256"], limits, approvalId: record["approvalId"], approvalIds: new Set([record["approvalId"]]), stopHash: undefined, reservations: new Map() };
+      state = { lastOpen: undefined, seq: 0, head: hash, scopeSha256: record["scopeSha256"], limits, approvalId: record["approvalId"], approvalIds: new Set([record["approvalId"]]), stopHash: undefined, stopReason: undefined, reservations: new Map() };
     } else {
       applyRow(state!, record, hash);
       state!.seq = index;
@@ -569,6 +586,115 @@ function replay(text: string): State {
     prev = hash;
   }
   return state!;
+}
+
+/**
+ * 状態を読む口（書く口 `openCountLedger` と、読むだけの口 `inspectCountLedger` が、同じ数え方を使う）。`session` = 見ている起動の id
+ * （読むだけの口は、どの起動でもない: 空の文字列。結果の無い予約は、全て未決に見える）。
+ */
+function readersOf(state: State, session: string) {
+  const all = (): Reservation[] => [...state.reservations.values()];
+  const counted = (kind: LedgerKind): number => all().filter((r) => r.kind === kind && r.outcome !== "not_performed").length;
+  const successes = (): number => all().filter((r) => r.kind === "purchase" && r.outcome === "succeeded").length;
+  const openPurchases = (): number => all().filter((r) => r.kind === "purchase" && (r.outcome === undefined || r.outcome === "unknown")).length;
+  const gasWei = (): bigint =>
+    all()
+      .filter((r) => r.kind === "gas")
+      .reduce((sum, r) => sum + (r.outcome === "not_performed" ? 0n : r.outcome === "succeeded" || r.outcome === "failed" ? r.finalWei! : r.wei!), 0n);
+  const isUnresolved = (r: Reservation): boolean => r.outcome === "unknown" || (r.outcome === undefined && r.session !== session);
+  const maxGas = BigInt(state.limits.maxGasSpendWei);
+  /** 達している上限（新しい購入の試みを始めてよいかの判定）。 */
+  const limitReached = (): LedgerLimitName | undefined => {
+    if (counted("purchase") >= state.limits.maxAttempts) return "attempts";
+    // 出ている購入が全て成功しても、成功の上限を越えないこと。
+    if (successes() + openPurchases() >= state.limits.maxSuccesses) return "successes";
+    if (counted("buyer_sign") >= state.limits.maxBuyerSignatures) return "buyer_signatures";
+    if (counted("router_sign") >= state.limits.maxRouterSignatures) return "router_signatures";
+    if (counted("send") >= state.limits.maxSends) return "sends";
+    if (gasWei() >= maxGas) return "gas";
+    return undefined;
+  };
+  const counts = (): LedgerCounts => ({ purchaseAttempts: counted("purchase"), successes: successes(), buyerSignatures: counted("buyer_sign"), routerSignatures: counted("router_sign"), sends: counted("send"), gasWei: gasWei(), unresolved: all().filter(isUnresolved).length });
+  const unresolved = (): { kind: LedgerKind; attempt: string }[] => all().filter(isUnresolved).map((r) => ({ kind: r.kind, attempt: r.attempt }));
+  const reservation = (kind: LedgerKind, attempt: string): LedgerReservationView | undefined => {
+    const found = state.reservations.get(keyOf(kind, attempt));
+    if (found === undefined) return undefined;
+    const view = isUnresolved(found) ? "unresolved" : found.outcome === undefined ? "open" : "resolved";
+    return { state: view, granted: found.granted, ...(found.bound === undefined ? {} : { bound: found.bound }), ...(found.terms === undefined ? {} : { terms: found.terms }), ...(found.wei === undefined ? {} : { wei: found.wei }) };
+  };
+  return { all, counted, gasWei, isUnresolved, maxGas, limitReached, counts, unresolved, reservation };
+}
+
+/**
+ * **読むだけの口**（b5。レビュー 2 回目の必須 1: 確かめるだけの起動が使う）。記録を読むだけで開き（`O_RDONLY`）、**何も書かない**: 起動の行
+ * （`open`）も、再開の行（`resume`）も足さない。ファイルは 1 byte も変わらない。開く時の検査は、書く口と同じ（symlink・別名・鎖・行の中身・
+ * 範囲・上限）。共有の lock を取る: 書く口（入口）が開いている間は拒み（`ledger_locked`）、この口が開いている間は、書く口が拒む。
+ * - 承認: 記録の今の承認の id か、**止めてある記録**の止めた行の hash を名指す、まだ使っていない承認の id（再開の承認。再開はしない）。
+ * - 止めてある記録・未決のある記録も読める。結果の無い予約は、全て未決に見える（この口は、どの起動でもない）。
+ * - 書く口（予約・許し・結果・照らし合わせ・止める）は、全て `ledger_read_only` で拒む。
+ */
+export function inspectCountLedger(file: string, identity: LedgerIdentity): CountLedger {
+  const checked = identityOf(identity);
+  let fd: number;
+  try {
+    fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch (error) {
+    const code = codeOfError(error);
+    throw new LedgerRefusal(code === "ENOENT" ? "ledger_missing" : code === "ELOOP" || code === "EMLINK" ? "ledger_alias" : "ledger_io");
+  }
+  try {
+    const before = sameSingleFile(fd, file);
+    if (before !== "ok") throw new LedgerRefusal(before === "alias" ? "ledger_alias" : "ledger_replaced");
+    try {
+      fsExt.flockSync(fd, "shnb");
+    } catch (error) {
+      throw new LedgerRefusal(wouldBlock(error) ? "ledger_locked" : "ledger_io");
+    }
+    const locked = sameSingleFile(fd, file);
+    if (locked !== "ok") throw new LedgerRefusal(locked === "alias" ? "ledger_alias" : "ledger_replaced");
+    let text: string;
+    try {
+      text = readAll(fd);
+    } catch {
+      throw new LedgerRefusal("ledger_io");
+    }
+    const state = replay(text);
+    if (state.scopeSha256 !== checked.scopeSha256) throw new LedgerRefusal("ledger_scope_mismatch");
+    if (!sameLimits(state.limits, checked.limits)) throw new LedgerRefusal("ledger_limits_mismatch");
+    if (state.approvalId !== checked.approvalId) {
+      // 今の承認でない id は、止めてある記録の、止めた行を名指す新しい承認だけ（書く口の再開と同じ条件。ここでは再開しない）。
+      if (state.stopHash === undefined) throw new LedgerRefusal("ledger_approval_mismatch");
+      if (state.approvalIds.has(checked.approvalId) || checked.resumesStop !== state.stopHash) throw new LedgerRefusal("ledger_stopped");
+    }
+    const { limitReached, counts, unresolved, reservation } = readersOf(state, "");
+    const readOnly = (): never => {
+      throw new LedgerRefusal("ledger_read_only");
+    };
+    let closed = false;
+    const ownFd = fd;
+    return {
+      session: "",
+      sessionNonce: "",
+      counts,
+      unresolved,
+      limitReached,
+      exhausted: () => limitReached() !== undefined,
+      reservation,
+      reserve: readOnly,
+      grant: readOnly,
+      result: readOnly,
+      reconcile: readOnly,
+      stop: readOnly,
+      close() {
+        if (closed) return;
+        closed = true;
+        closeSync(ownFd);
+      },
+    };
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
 }
 
 /**
@@ -612,6 +738,8 @@ export function openCountLedger(file: string, identity: LedgerIdentity, options:
     if (resuming) {
       // 再開: 今までに使っていない承認の id と、止めた行の hash の名指しが要る。
       if (state.approvalIds.has(checked.approvalId) || checked.resumesStop !== state.stopHash) throw new LedgerRefusal("ledger_stopped");
+      // b5: 開く側が「再開できない」と決めた理由で止めた記録は、開かない（何も書かない）。
+      if (options.resumable !== undefined && !options.resumable(state.stopReason ?? "")) throw new LedgerRefusal("ledger_retired");
     } else if (state.approvalId !== checked.approvalId) {
       throw new LedgerRefusal("ledger_approval_mismatch");
     }
@@ -653,27 +781,7 @@ export function openCountLedger(file: string, identity: LedgerIdentity, options:
     if (resuming) write({ type: "resume", approvalId: checked.approvalId, stopHash: state.stopHash });
     write({ type: "open", session, approvalId: state.approvalId, pid: process.pid, nonceHash: sessionNonceHashOf(sessionNonce) });
 
-    const all = (): Reservation[] => [...state.reservations.values()];
-    const counted = (kind: LedgerKind): number => all().filter((r) => r.kind === kind && r.outcome !== "not_performed").length;
-    const successes = (): number => all().filter((r) => r.kind === "purchase" && r.outcome === "succeeded").length;
-    const openPurchases = (): number => all().filter((r) => r.kind === "purchase" && (r.outcome === undefined || r.outcome === "unknown")).length;
-    const gasWei = (): bigint =>
-      all()
-        .filter((r) => r.kind === "gas")
-        .reduce((sum, r) => sum + (r.outcome === "not_performed" ? 0n : r.outcome === "succeeded" || r.outcome === "failed" ? r.finalWei! : r.wei!), 0n);
-    const isUnresolved = (r: Reservation): boolean => r.outcome === "unknown" || (r.outcome === undefined && r.session !== session);
-    const maxGas = BigInt(state.limits.maxGasSpendWei);
-    /** 達している上限（新しい購入の試みを始めてよいかの判定）。 */
-    const limitReached = (): LedgerLimitName | undefined => {
-      if (counted("purchase") >= state.limits.maxAttempts) return "attempts";
-      // 出ている購入が全て成功しても、成功の上限を越えないこと。
-      if (successes() + openPurchases() >= state.limits.maxSuccesses) return "successes";
-      if (counted("buyer_sign") >= state.limits.maxBuyerSignatures) return "buyer_signatures";
-      if (counted("router_sign") >= state.limits.maxRouterSignatures) return "router_signatures";
-      if (counted("send") >= state.limits.maxSends) return "sends";
-      if (gasWei() >= maxGas) return "gas";
-      return undefined;
-    };
+    const { all, counted, gasWei, isUnresolved, maxGas, limitReached, counts, unresolved, reservation } = readersOf(state, session);
     /** 決着（結果・照らし合わせ）の前の検査。止まった後でも、予約済みの行いの決着は書ける（分かっている結果を失わない）。 */
     const usable = (): void => {
       if (closed) throw new LedgerRefusal("ledger_closed");
@@ -691,16 +799,11 @@ export function openCountLedger(file: string, identity: LedgerIdentity, options:
     return {
       session,
       sessionNonce,
-      counts: () => ({ purchaseAttempts: counted("purchase"), successes: successes(), buyerSignatures: counted("buyer_sign"), routerSignatures: counted("router_sign"), sends: counted("send"), gasWei: gasWei(), unresolved: all().filter(isUnresolved).length }),
-      unresolved: () => all().filter(isUnresolved).map((r) => ({ kind: r.kind, attempt: r.attempt })),
+      counts,
+      unresolved,
       limitReached,
       exhausted: () => limitReached() !== undefined,
-      reservation(kind, attempt) {
-        const found = state.reservations.get(keyOf(kind, attempt));
-        if (found === undefined) return undefined;
-        const view = isUnresolved(found) ? "unresolved" : found.outcome === undefined ? "open" : "resolved";
-        return { state: view, granted: found.granted, ...(found.bound === undefined ? {} : { bound: found.bound }), ...(found.terms === undefined ? {} : { terms: found.terms }), ...(found.wei === undefined ? {} : { wei: found.wei }) };
-      },
+      reservation,
       reserve(kind, attempt, wei) {
         guard();
         argsOf(kind, attempt);

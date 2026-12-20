@@ -231,13 +231,22 @@ export interface LiveStartupInput<T> {
   readonly readKeys: () => LiveKeys | Promise<LiveKeys>;
   /** (6) transport を作る（子の起動を含む）。 */
   readonly buildTransports: (context: LiveStartupContext, keys: LiveKeys) => Promise<T>;
+  /**
+   * b5: 確かめるだけの起動を頼むか（既定は頼まない）。(1)〜(3) は同じ。**数の記録を開く前に決まる**（レビュー 2 回目の必須 1）: (4) は、書く口
+   * `openLedger` ではなく、読むだけの口 `inspectLedger` で開く。未決のある記録・止めてある記録でも、照らし合わせにも再開にも入らない。
+   */
+  readonly verifyOnly?: boolean;
+  /** (4) の読むだけの口（確かめるだけの起動だけが使う。何も書かない: 起動の行も、再開の行も足さない）。 */
+  readonly inspectLedger?: (identity: LedgerIdentity) => CountLedger;
 }
 
 /**
  * 起動の結果。`run` = 全ての段を通った（`running` に、立てたもの）。`reconcile` = **照らし合わせだけの起動**: 数の記録に未決の予約が
  * あるので、鍵を読まず、transport も作っていない（署名・送信・買い手の要求の口が無い）。できるのは、照らし合わせの行を書くことだけ。
+ * `verify` = **確かめるだけの起動**（頼まれた時だけ）: 鍵を読まず、transport も作っていない。数の記録は、読むだけの口で開いてある（書く口は
+ * 全て拒む）。未決のある記録・止めてある記録でも、この起動になる（照らし合わせ・再開をしない）。できるのは、読むことだけ。
  */
-export type LiveStarted<T> = LiveStartupContext & ({ readonly mode: "run"; readonly running: T } | { readonly mode: "reconcile" });
+export type LiveStarted<T> = LiveStartupContext & ({ readonly mode: "run"; readonly running: T } | { readonly mode: "reconcile" } | { readonly mode: "verify" });
 
 /** 起動の順を通す。拒否は `LiveRefusal`（段と符号）。 */
 export async function runLiveStartup<T>(input: LiveStartupInput<T>): Promise<LiveStarted<T>> {
@@ -254,16 +263,21 @@ export async function runLiveStartup<T>(input: LiveStartupInput<T>): Promise<Liv
     throw error instanceof LiveRefusal ? error : new LiveRefusal("config", "unreadable");
   }
   assertScopeMatchesConfig(scope, config);
-  // (4)
+  // (4) 確かめるだけの起動は、**ここで決まる**（数の記録を開く前。レビュー 2 回目の必須 1）: 読むだけの口で開き、書く口は呼ばない。
+  // 鍵を読まない・transport を作らない。未決・止めた記録・上限に達した記録でも、確かめるだけ（照らし合わせ・再開・新しい試みに入らない）。
+  const verifyOnly = input.verifyOnly === true;
+  const identity: LedgerIdentity = { scopeSha256: approval.scopeSha256, approvalId: approval.id, limits: scope.limits, resumesStop: approval.resumesStop };
   let ledger: CountLedger;
   try {
-    ledger = input.openLedger({ scopeSha256: approval.scopeSha256, approvalId: approval.id, limits: scope.limits, resumesStop: approval.resumesStop });
+    if (verifyOnly && input.inspectLedger === undefined) throw new LiveRefusal("ledger", "inspection_unavailable");
+    ledger = verifyOnly ? input.inspectLedger!(identity) : input.openLedger(identity);
   } catch (error) {
     if (error instanceof LiveRefusal) throw error;
     throw new LiveRefusal("ledger", error instanceof LedgerRefusal ? error.code : "ledger_io");
   }
   try {
     const base = { approval, scope, ledger, guarded: guardedActionOf(approval, ledger) };
+    if (verifyOnly) return { ...base, mode: "verify" };
     // 未決の予約がある間は、照らし合わせだけ: 鍵を読まない・transport を作らない。
     if (ledger.unresolved().length > 0) return { ...base, mode: "reconcile" };
     // どれかの上限に達していて、新しい購入がもう 1 件もできないなら、起動しない。

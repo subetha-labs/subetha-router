@@ -37,6 +37,14 @@ export const LIVE_ENV = Object.freeze({
   pids: "MAINNET_LIVE_PIDS",
   /** facilitator の核の log を書くファイル（決まった欄だけ。任意）。 */
   events: "MAINNET_LIVE_EVENTS",
+  /** b5: この起動で行う購入の数（任意。0〜99。既定 0 = 買わない）。入口が立った後の進め方（`driver-run.ts`）だけが読む。 */
+  purchases: "MAINNET_LIVE_PURCHASES",
+  /**
+   * b5（レビュー 1 回目の後）: `1` の時だけ、**確かめるだけの起動**（鍵を読まない・子を起動しない・署名も送信も新しい試みもしない。数の記録の
+   * 数を変えない）。成功の上限に達した後に、最後の購入の見届けを読むだけで確かめるのに使う。初期化の指定（`MAINNET_LIVE_LEDGER_INIT`）とは
+   * 一緒に使えない。入口の中身（`entry-core.ts`）だけが読む。
+   */
+  verifyOnly: "MAINNET_LIVE_VERIFY_ONLY",
   /** 送信用の RPC が受ける `eth_getLogs` の block の幅（任意。既定 500）。 */
   maxLogRange: "MAINNET_LIVE_MAX_LOG_RANGE",
 });

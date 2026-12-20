@@ -41,9 +41,11 @@ import { composeRealLiveHost, composeSyntheticLiveHost, type LiveHostComposeInpu
 import { LIVE_CHILD_ENV_NAMES, LIVE_ENTRY_SCRIPT, LIVE_ENV, LIVE_FACILITATOR_CHILD_SCRIPT, LIVE_ROUTER_CHILD_SCRIPT, portOf } from "./env.js";
 import { startLiveGate, type LiveGate } from "./gate.js";
 import { readLiveKeyFile } from "./key-file.js";
-import { initCountLedger, LedgerRefusal, openCountLedger } from "./ledger.js";
+import { initCountLedger, inspectCountLedger, LedgerRefusal, openCountLedger } from "./ledger.js";
 import { ensurePermitDir } from "./permit.js";
+import { recoveryClassOfStop } from "./reconcile.js";
 import { LiveRefusal } from "./refusal.js";
+import { retirementFileOf, retirementSignalOf } from "./retirement.js";
 import { runLiveStartup, type LiveConfig, type LiveKeys, type LiveStartupContext } from "./startup.js";
 import { assertSyntheticScripts, assertSyntheticSeed, syntheticLiveKeysOf, syntheticLoopbackHooksOf } from "./synthetic.js";
 
@@ -89,7 +91,39 @@ export interface SyntheticLiveEntryInput {
   readonly compose?: (input: LiveComposeInput) => Promise<LiveHostStarted>;
 }
 
-export type LiveRunning = LiveStartupContext &
+/**
+ * b5 の道具（買い手・照らし合わせ）が外を読む口と、手元の場所。**どちらの起動でもある**（照らし合わせだけの起動でも: 証拠を読むため）。
+ * 接続は、呼ばれた時に初めて作る（照らし合わせだけの起動は、呼ばれるまで 1 つも接続しない）。鍵は持たない。
+ * - `rpc`: 送信用・証拠用の RPC に、JSON-RPC を 1 回（https だけ・loopback を許さない transport。合成の道は、行き先の差し替えで loopback だけ）。
+ *   答えの `result` を返す。届かない・error の答え・形の違う答えは投げる（符号だけ。「読めない」）。
+ * - `upstreamGet`: 範囲の上流の URL ちょうどに、GET を 1 回（渡された header を 1 つ付ける）。redirect は追わない。
+ */
+export interface LiveIo {
+  rpc(role: "send" | "evidence", method: string, params: readonly unknown[]): Promise<unknown>;
+  upstreamGet(header: { readonly name: string; readonly value: string }, signal: AbortSignal): Promise<{ readonly status: number; readonly paymentResponse: string | undefined; readonly body: Uint8Array }>;
+  readonly usdc: string;
+  readonly ledgerFile: string;
+  readonly permitDir: string;
+  readonly journalPath: string;
+  readonly facilitatorJournalPath: string;
+  /** 受信の facilitator の準備の口（loopback）と、その token（鍵ではない。出力に出さない）。 */
+  readonly facilitatorReady: { readonly url: string; readonly token: string };
+  /** 束の gas の上限（1 件の gas の量・1 gas の値段・L1 の分の予約）。 */
+  readonly gasCaps: { readonly maxGasPerTransaction: bigint; readonly maxGasPriceWei: bigint; readonly l1ReserveWei: bigint };
+}
+
+/** 外を読む口の失敗（符号だけ。URL・答えの本文を持たない）。 */
+class LiveIoError extends Error {
+  override readonly name = "LiveIoError";
+  constructor(readonly code: "unavailable" | "rpc_error" | "malformed") {
+    super(`live io ${code}`);
+  }
+}
+
+const IO_DEADLINE_MS = 10_000;
+const IO_MAX_RESPONSE_BYTES = 1024 * 1024;
+
+export type LiveRunning = LiveStartupContext & { readonly io: LiveIo } &
   (
     | {
         readonly mode: "run";
@@ -103,6 +137,8 @@ export type LiveRunning = LiveStartupContext &
         close(): Promise<void>;
       }
     | { readonly mode: "reconcile"; close(): Promise<void> }
+    /** 確かめるだけの起動（鍵も子も無い。読むだけ）。 */
+    | { readonly mode: "verify"; close(): Promise<void> }
   );
 
 /** env から、入口が実際に使う設定を組む（鍵は読まない）。 */
@@ -201,6 +237,57 @@ async function gasBalanceOf(url: string, address: string, hooks: DynamicTranspor
   return BigInt(result);
 }
 
+/** b5 の道具の口を組む（接続は、呼ばれた時に作る）。 */
+function liveIoOf(env: Env, scope: LiveStartupContext["scope"], hooks: DynamicTransportHooks | undefined, facilitatorPort: number): LiveIo {
+  const shape = baseSepoliaShapeConstantsOf(facilitatorPort).mainnetShape!;
+  let guarded: ReturnType<typeof createGuardedTransport> | undefined;
+  const guardedOf = (): ReturnType<typeof createGuardedTransport> => (guarded ??= createGuardedTransport({ ...(hooks ?? {}), allowLoopback: false, report: () => {}, dns: { timeoutMs: 3_000, maxInFlight: 4 } }));
+  const urls = { send: env[H.sendRpcUrl] ?? "", evidence: env[H.evidenceRpcUrl] ?? "" };
+  let id = 500_000;
+  const journalPath = env[LIVE_ENV.journal] ?? "";
+  return {
+    rpc: async (role, method, params) => {
+      const own = (id += 1);
+      let text: string;
+      try {
+        const transport = createHttpsJsonRpcTransport({ url: urls[role], guarded: guardedOf(), context: { operation: `live_driver_${role}` }, deadlineMs: IO_DEADLINE_MS, maxResponseBytes: IO_MAX_RESPONSE_BYTES });
+        text = await transport.send(JSON.stringify({ jsonrpc: "2.0", id: own, method, params }), AbortSignal.timeout(IO_DEADLINE_MS));
+      } catch {
+        throw new LiveIoError("unavailable");
+      }
+      let answer: unknown;
+      try {
+        answer = JSON.parse(text);
+      } catch {
+        throw new LiveIoError("malformed");
+      }
+      if (typeof answer !== "object" || answer === null || Array.isArray(answer)) throw new LiveIoError("malformed");
+      const record = answer as Record<string, unknown>;
+      if (record["jsonrpc"] !== "2.0" || record["id"] !== own) throw new LiveIoError("malformed");
+      if (Object.hasOwn(record, "error")) throw new LiveIoError("rpc_error");
+      if (!Object.hasOwn(record, "result")) throw new LiveIoError("malformed");
+      return record["result"];
+    },
+    upstreamGet: async (header, signal) => {
+      try {
+        const response = await guardedOf().fetch(`${scope.upstream.origin}${scope.upstream.path}`, { method: "GET", redirect: "manual", headers: { [header.name]: header.value }, signal: AbortSignal.any([signal, AbortSignal.timeout(3 * IO_DEADLINE_MS)]) }, { operation: "live_driver_upstream" });
+        const body = new Uint8Array(await response.arrayBuffer());
+        if (body.byteLength > IO_MAX_RESPONSE_BYTES) throw new LiveIoError("malformed");
+        return { status: response.status, paymentResponse: response.headers.get("payment-response") ?? undefined, body };
+      } catch (error) {
+        throw error instanceof LiveIoError ? error : new LiveIoError("unavailable");
+      }
+    },
+    usdc: shape.usdc.asset,
+    ledgerFile: env[LIVE_ENV.ledgerFile] ?? "",
+    permitDir: env[LIVE_ENV.permitDir] ?? "",
+    journalPath,
+    facilitatorJournalPath: path.join(path.dirname(journalPath), "facilitator", "journal.ndjson"),
+    facilitatorReady: { url: `http://127.0.0.1:${String(facilitatorPort)}/ready`, token: env[H.readinessToken] ?? "" },
+    gasCaps: { maxGasPerTransaction: BigInt(shape.gas.maxGasPerTransaction), maxGasPriceWei: BigInt(shape.gas.maxGasPriceWei), l1ReserveWei: MAINNET_L1_FEE_RESERVE_MAX_WEI },
+  };
+}
+
 /** 2 つの道の違い（この module の中だけで作る）。 */
 interface EntryParts {
   /** transport の差し替え（本物の道は `undefined`）。 */
@@ -223,6 +310,8 @@ async function runEntry(parts: EntryParts): Promise<LiveRunning> {
   if (facilitatorPort === undefined) throw new LiveRefusal("invocation", "facilitator_port");
   const bundle = baseSepoliaShapeConstantsOf(facilitatorPort);
   let buyerKey = "";
+  // 確かめるだけの起動（b5。レビュー 1 回目の後）: 承認の記録・範囲・設定・数の記録の検査は同じ。鍵を読まず、子も transport も作らない。
+  const verifyOnly = env[LIVE_ENV.verifyOnly] === "1";
 
   const started = await runLiveStartup<{ readonly handles: LiveHostHandles; readonly gate: LiveGate }>({
     invocation: { chainId: Number(env[LIVE_ENV.chain] ?? ""), bundle, mainScript: parts.mainScript, allowedMainScripts: parts.allowedMainScripts, envNames: Object.keys(env) },
@@ -233,8 +322,18 @@ async function runEntry(parts: EntryParts): Promise<LiveRunning> {
       const config = liveConfigOf(env, facilitatorPort);
       // 起動に要る、鍵でない値（無ければ、鍵を読む前に拒む）。
       if (portOf(env[LIVE_ENV.entryPort]) === undefined || (env[LIVE_ENV.journal] ?? "") === "" || (env[LIVE_ENV.permitDir] ?? "") === "") throw new LiveRefusal("config", "env_missing");
-      parts.precheck();
+      // 確かめるだけの起動は、鍵のファイルを求めない（読まない）。初期化とは一緒に頼めない（確かめる記録が無い）。
+      if (verifyOnly) {
+        if (env[LIVE_ENV.ledgerInit] === "1") throw new LiveRefusal("config", "verify_with_init");
+      } else parts.precheck();
       return config;
+    },
+    verifyOnly,
+    // 確かめるだけの起動: 読むだけの口（何も書かない。使った印の directory も作らない・触れない）。
+    inspectLedger: (identity) => {
+      const file = env[LIVE_ENV.ledgerFile];
+      if (file === undefined || file === "") throw new LedgerRefusal("ledger_missing");
+      return inspectCountLedger(file, identity);
     },
     openLedger: (identity) => {
       const file = env[LIVE_ENV.ledgerFile];
@@ -242,7 +341,11 @@ async function runEntry(parts: EntryParts): Promise<LiveRunning> {
       // 初期化は明示の時だけ（既にある記録は、初期化の指定があれば拒む）。
       const init = env[LIVE_ENV.ledgerInit] === "1";
       if (init) initCountLedger(file, identity);
-      const ledger = openCountLedger(file, identity);
+      // 再開できるのは、閉じた表（`reconcile.ts` の `STOP_RECOVERY`）が「新しい承認 1 つで再開」とする止めた理由だけ。ほかの理由で止めた記録は、
+      // 止めた行を名指す新しい承認でも開かない（`ledger/ledger_retired`: この数の記録での実施は終わり。レビュー 2 回目の必須 3）。
+      // b5（レビュー 3 回目）: 再開できる理由で止まっていても、**実施を終える印**（`retirement.ts`: 止まっている間に見つかった、実施を終える理由。
+      // 読めない印も同じ）があれば、開かない。再開の承認は、競合する実施を終える理由が無い時だけ受ける。
+      const ledger = openCountLedger(file, identity, { resumable: (reason) => recoveryClassOfStop(reason) === "resume_by_one_approval" && retirementSignalOf(path.dirname(retirementFileOf(file))) === undefined });
       try {
         // 使った印の directory: 初期化の時は新しく作る。そうでなければ、既にあること（消された印を、無かったことにしない）。
         ensurePermitDir(env[LIVE_ENV.permitDir]!, init);
@@ -286,8 +389,9 @@ async function runEntry(parts: EntryParts): Promise<LiveRunning> {
   });
 
   const { approval, scope, ledger, guarded } = started;
-  if (started.mode === "reconcile") {
-    return { approval, scope, ledger, guarded, mode: "reconcile", close: async () => ledger.close() };
+  const io = liveIoOf(env, scope, parts.hooks, facilitatorPort);
+  if (started.mode === "reconcile" || started.mode === "verify") {
+    return { approval, scope, ledger, guarded, io, mode: started.mode, close: async () => ledger.close() };
   }
   const { handles, gate } = started.running;
   return {
@@ -295,6 +399,7 @@ async function runEntry(parts: EntryParts): Promise<LiveRunning> {
     scope,
     ledger,
     guarded,
+    io,
     mode: "run",
     running: handles,
     buyerKey,

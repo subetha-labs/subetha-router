@@ -27,7 +27,7 @@ import { ROUTER_KEY_ENV, syntheticLiveFacilitatorChildOptions, syntheticLiveRout
 import { runSyntheticLiveEntry, type LiveComposeInput, type SyntheticLiveEntryInput } from "../live/entry-core.js";
 import { syntheticLiveKeysOf } from "../live/synthetic.js";
 import { LIVE_ENTRY_SCRIPT, LIVE_ENV, LIVE_FACILITATOR_CHILD_SCRIPT, LIVE_ROUTER_CHILD_SCRIPT } from "../live/env.js";
-import { initCountLedger, openCountLedger, type CountLedger, type LedgerIdentity } from "../live/ledger.js";
+import { initCountLedger, inspectCountLedger, openCountLedger, type CountLedger, type LedgerIdentity } from "../live/ledger.js";
 import { LiveRefusal } from "../live/refusal.js";
 import { scopeSha256Of } from "../live/scope.js";
 import { guardedActionOf, runLiveStartup, type LiveConfig, type LiveInvocation, type LiveKeys, type LiveStartupInput } from "../live/startup.js";
@@ -187,6 +187,12 @@ function gateInput(rec: Recorder, o: GateOptions = {}): LiveStartupInput<string>
         initCountLedger(ledgerFile, identity);
       }
       const ledger = openCountLedger(ledgerFile, { ...identity, ...o.identityPatch });
+      ledgers.push(ledger);
+      return ledger;
+    },
+    inspectLedger: (identity) => {
+      rec.calls.push("inspectLedger");
+      const ledger = inspectCountLedger(ledgerFile ?? path.join(tempDir(), "none.ndjson"), { ...identity, ...o.identityPatch });
       ledgers.push(ledger);
       return ledger;
     },
@@ -597,6 +603,98 @@ describe("起動の順（記録つきの代わり）", () => {
       await expectRefusal({ ledgerFile: file }, "ledger/limit_reached", calls);
     });
 
+    // b5（レビュー 1 回目の後）: 確かめるだけの起動。
+    test("**確かめるだけの起動**（頼まれた時だけ）: 成功の上限に達していても開く。鍵を読まない・transport を作らない。数の記録の数は変わらない", async () => {
+      const identity = { scopeSha256: scopeSha256Of(bytesOf(scopeObject())), approvalId: "approval-1", limits: scopeObject()["limits"] };
+      const file = path.join(tempDir(), "counts.ndjson");
+      initCountLedger(file, identity);
+      const ledger = openCountLedger(file, identity);
+      for (const id of ["p-1", "p-2", "p-3"]) {
+        ledger.reserve("purchase", id);
+        ledger.result("purchase", id, "succeeded");
+      }
+      const before = ledger.counts();
+      ledger.close();
+      // 頼まなければ、上限で拒む（上の試験と同じ）。
+      await expectRefusal({ ledgerFile: file }, "ledger/limit_reached", calls);
+      const bytesBefore = readFileSync(file);
+      const rec = recorder();
+      const started = await runLiveStartup({ ...gateInput(rec, { ledgerFile: file }), verifyOnly: true });
+      ledgers.push(started.ledger);
+      expect(started.mode).toBe("verify");
+      expect("running" in started).toBe(false);
+      // レビュー 2 回目の必須 1（b5 の期待の変更）: 数の記録は、読むだけの口で開く（書く口 `openLedger` は呼ばれない。起動の行も足さない）。
+      expect(rec.calls).toEqual(["readScope", "configOf", "inspectLedger"]);
+      expect([rec.keyReads(), rec.transports()]).toEqual([0, 0]);
+      expect(started.ledger.counts()).toEqual(before);
+      // 書く口は、全て拒む（読むだけ）。
+      for (const write of [() => started.ledger.reserve("purchase", "p-4"), () => started.ledger.grant("purchase", "p-1", "ab".repeat(32)), () => started.ledger.result("purchase", "p-1", "failed"), () => started.ledger.reconcile("purchase", "p-1", "failed"), () => started.ledger.stop("x")]) {
+        expect(write).toThrow(/ledger_read_only/);
+      }
+      expect(started.ledger.counts()).toEqual(before);
+      started.ledger.close();
+      expect(readFileSync(file).equals(bytesBefore)).toBe(true);
+    });
+
+    // レビュー 2 回目の必須 1（b5 の期待の変更）: 前は「未決があれば、照らし合わせだけの起動が先」。今は、確かめるだけの起動が先に決まる
+    // （照らし合わせに入らない: 結果の行を書く口が無い）。
+    test("確かめるだけの起動を頼むと、未決の予約があっても、確かめるだけ（照らし合わせに入らない）。数の記録は 1 byte も変わらない", async () => {
+      const identity = { scopeSha256: scopeSha256Of(bytesOf(scopeObject())), approvalId: "approval-1", limits: scopeObject()["limits"] };
+      const file = path.join(tempDir(), "counts.ndjson");
+      initCountLedger(file, identity);
+      const ledger = openCountLedger(file, identity);
+      ledger.reserve("send", "s-1");
+      ledger.close();
+      const bytesBefore = readFileSync(file);
+      const rec = recorder();
+      const started = await runLiveStartup({ ...gateInput(rec, { ledgerFile: file }), verifyOnly: true });
+      ledgers.push(started.ledger);
+      expect(started.mode).toBe("verify");
+      expect(rec.calls).toEqual(["readScope", "configOf", "inspectLedger"]);
+      expect([rec.keyReads(), rec.transports()]).toEqual([0, 0]);
+      // 未決は、未決として見える（前の起動の、結果の無い予約）。
+      expect(started.ledger.unresolved()).toEqual([{ kind: "send", attempt: "s-1" }]);
+      expect(started.ledger.reservation("send", "s-1")?.state).toBe("unresolved");
+      expect(() => started.ledger.reconcile("send", "s-1", "not_performed")).toThrow(/ledger_read_only/);
+      started.ledger.close();
+      expect(readFileSync(file).equals(bytesBefore)).toBe(true);
+    });
+
+    test("確かめるだけの起動は、止めてある記録も読む。**止めた行を名指す新しい承認でも、再開の行を書かない**（1 byte も変わらない）", async () => {
+      const bytes = bytesOf(scopeObject());
+      const identity = { scopeSha256: scopeSha256Of(bytes), approvalId: "approval-1", limits: scopeObject()["limits"] };
+      const file = path.join(tempDir(), "counts.ndjson");
+      initCountLedger(file, identity);
+      const ledger = openCountLedger(file, identity);
+      const stopHash = ledger.stop("unknown_outcome");
+      ledger.close();
+      const bytesBefore = readFileSync(file);
+      for (const record of [approvedFor(bytes), approvedFor(bytes, { id: "approval-2", resumesStop: stopHash })]) {
+        const rec = recorder();
+        const started = await runLiveStartup({ ...gateInput(rec, { ledgerFile: file, record }), verifyOnly: true });
+        expect(started.mode).toBe("verify");
+        expect(rec.calls).toEqual(["readScope", "configOf", "inspectLedger"]);
+        started.ledger.close();
+        expect(readFileSync(file).equals(bytesBefore)).toBe(true);
+      }
+      // 止めた行を名指さない別の承認・違う行を名指す承認は、読むだけでも拒む。
+      for (const record of [approvedFor(bytes, { id: "approval-3" }), approvedFor(bytes, { id: "approval-3", resumesStop: "ab".repeat(32) })]) {
+        const rec = recorder();
+        expect(await refusalOf(runLiveStartup({ ...gateInput(rec, { ledgerFile: file, record }), verifyOnly: true }))).toBe("ledger/ledger_stopped");
+        expect([rec.keyReads(), rec.transports()]).toEqual([0, 0]);
+      }
+      expect(readFileSync(file).equals(bytesBefore)).toBe(true);
+      // 止めた記録は、止まったまま（同じ承認の、確かめるだけでない起動は、前と同じに拒む）。
+      await expectRefusal({ ledgerFile: file }, "ledger/ledger_stopped", calls);
+    });
+
+    test("確かめるだけの起動は、読むだけの口が無ければ拒む（書く口で開き直さない）", async () => {
+      const rec = recorder();
+      const { inspectLedger: _dropped, ...input } = gateInput(rec);
+      expect(await refusalOf(runLiveStartup({ ...input, verifyOnly: true }))).toBe("ledger/inspection_unavailable");
+      expect(rec.calls).toEqual(["readScope", "configOf"]);
+    });
+
     test("**未決の予約がある間は、照らし合わせだけの起動**: 鍵を読まない・transport を作らない（署名・送信・買い手の要求の口が無い）", async () => {
       const identity = { scopeSha256: scopeSha256Of(bytesOf(scopeObject())), approvalId: "approval-1", limits: scopeObject()["limits"] };
       const file = path.join(tempDir(), "counts.ndjson");
@@ -997,7 +1095,8 @@ describe("入口の中身（合成の道 `runSyntheticLiveEntry`）: env から�
     expect(second.mode).toBe("reconcile");
     expect(second.ledger.unresolved()).toEqual([{ kind: "purchase", attempt: "p-1" }]);
     expect(world.composed).toEqual([]);
-    expect(Object.keys(second).sort()).toEqual(["approval", "close", "guarded", "ledger", "mode", "scope"]);
+    // b5 で `io`（証拠を読む口。鍵・門・子は持たない）が増えた。鍵（`buyerKey`）・門（`running`）・試みの口（`attempts`）は、無いまま。
+    expect(Object.keys(second).sort()).toEqual(["approval", "close", "guarded", "io", "ledger", "mode", "scope"]);
     // 入口の port には誰も listen していない（買い手の要求の口が無い）。
     await expect(fetch(`http://127.0.0.1:${String(entryPort)}/`)).rejects.toThrow();
   });
