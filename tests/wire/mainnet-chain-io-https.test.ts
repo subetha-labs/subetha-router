@@ -7,6 +7,7 @@
  */
 import { randomBytes } from "node:crypto";
 import http from "node:http";
+import net, { type AddressInfo } from "node:net";
 import { inspect } from "node:util";
 import { resetAssetContractCache } from "@x402/evm";
 import { encodeAbiParameters, encodeErrorResult, encodeFunctionData, toFunctionSelector, getAddress, parseAbi, parseSignature, type Hex } from "viem";
@@ -18,7 +19,7 @@ import { EvidenceResponseTooLargeError, EvidenceTransportError, EvmEvidenceReade
 import { createHttpsJsonRpcTransport, HttpsJsonRpcError, type HttpsJsonRpcTransport } from "../../src/adapters/chain/https-json-rpc.js";
 import type { MainnetShapeConstants } from "../../src/deployment-constants.js";
 import { createGuardedTransport } from "../../src/net/guarded-fetch.js";
-import { strictReaderOf, isInconsistentAnswer } from "../../tools/evm-facilitator.js";
+import { strictReaderOf, isInconsistentAnswer, transferCalldataOf as coreTransferCalldataOf, type TransferAuthorizationCall } from "../../tools/evm-facilitator.js";
 import type { MainnetFacilitatorEntryOptions } from "../../tools/evm-facilitator-mainnet.js";
 import { CHAIN_IO_NETWORK_MISMATCH, MainnetChainIoError, mainnetChainIoOf, mainnetVerifyClientOf } from "../../tools/evm-facilitator-mainnet-chain-io.js";
 import { TOPIC_AUTHORIZATION_USED } from "../fixtures/chain-rpc.js";
@@ -165,6 +166,12 @@ async function broadcast(w: World, s: Signed, sender: PrivateKeyAccount, txNonce
   const raw = await sender.signTransaction({ type: "eip1559", chainId: w.shape.chainId, nonce: txNonce, to: w.shape.usdc.asset as Hex, data, gas: 120_000n, maxFeePerGas: 10_000_000n, maxPriorityFeePerGas: 1_000_000n, value: 0n });
   const answer = JSON.parse(await w.transport.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_sendRawTransaction", params: [raw] }), new AbortController().signal)) as { result?: string; error?: unknown };
   return { hash: String(answer.result), answer };
+}
+
+/** 核が gas の見積もりに渡す形（署名した authorization と、その資産）。 */
+function transferCallOf(shape: MainnetShapeConstants, s: Signed): TransferAuthorizationCall {
+  const a = s.authorization;
+  return { asset: shape.usdc.asset as Hex, from: a.from, to: a.to, value: BigInt(a.value), validAfter: BigInt(a.validAfter), validBefore: BigInt(a.validBefore), nonce: a.nonce, signature: s.signature };
 }
 
 const SELECTOR_TRANSFER_VRS = toFunctionSelector("transferWithAuthorization(address,address,uint256,uint256,uint256,bytes32,uint8,bytes32,bytes32)");
@@ -557,14 +564,56 @@ describe.each(SHAPES)("本物の chain の読み取りと SDK の verify: %s", (
       expect(isInconsistentAnswer(missing)).toBe(false);
     });
 
-    test("作らない読み取り（gas の見積もり・receipt を待つ）は、要求を出さずに失敗する", async () => {
+    test("作らない読み取り（receipt を待つ）は、要求を出さずに失敗する。署名の形が読めない gas の見積もりも、要求を出さない", async () => {
       const before = w.front.requests();
       await expect(io.reader.waitForReceipt(`0x${"cd".repeat(32)}`, 1_000)).rejects.toMatchObject({ code: "unsupported" });
+      // P-T14b の b5 の直し: gas の見積もりは作る（核が settle のたびに呼ぶ）。calldata を作れない署名（r・s・v に分けられない）だけ、要求を出さずに断る。
       await expect(io.reader.estimateTransferGas({ asset: shape.usdc.asset as Hex, from: PAY_TO, to: PAY_TO, value: 1n, validAfter: 0n, validBefore: 1n, nonce: `0x${"00".repeat(32)}`, signature: "0x" })).rejects.toMatchObject({ code: "unsupported" });
       expect(w.front.requests()).toBe(before);
     });
 
+    test("gas の見積もりは、https の口に `eth_estimateGas` を 1 回だけ出す（合成の chain はこの方法を持たないので、node の error = `rpc_error`。再送しない）", async () => {
+      const s = await signed(shape);
+      const before = w.front.requests();
+      const error = await io.reader.estimateTransferGas(transferCallOf(shape, s)).then(() => undefined, (e: unknown) => e);
+      expect(error).toBeInstanceOf(MainnetChainIoError);
+      expect((error as MainnetChainIoError).code).toBe("rpc_error");
+      expectNoLeak(error);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(w.front.requests() - before).toBe(1);
+      expect(w.front.methods.at(-1)).toBe("eth_estimateGas");
+    });
+
+    test("gas の見積もりの期限は、ほかの読み取りと同じ（transport の 1 回の呼び出しの期限。答えない口では、同じ符号で同じ頃に終わる）", async () => {
+      // 接続は受けるが答えない口。
+      const sockets: net.Socket[] = [];
+      const silent = net.createServer((socket) => void sockets.push(socket));
+      await new Promise<void>((resolve) => silent.listen(0, "127.0.0.1", () => resolve()));
+      try {
+        const slow = mainnetChainIoOf({ maxLogRange: 500n })({ network: shape.network, transport: transportTo((silent.address() as AddressInfo).port, { deadlineMs: 400 }), signer: FACILITATOR });
+        const s = await signed(shape);
+        const timed = async (work: () => Promise<unknown>): Promise<{ code: unknown; ms: number }> => {
+          const started = Date.now();
+          const error = await work().then(() => undefined, (e: unknown) => e);
+          expect(error).toBeInstanceOf(MainnetChainIoError);
+          expectNoLeak(error);
+          return { code: (error as MainnetChainIoError).code, ms: Date.now() - started };
+        };
+        const balance = await timed(() => slow.reader.nativeBalance!(PAY_TO));
+        const estimate = await timed(() => slow.reader.estimateTransferGas(transferCallOf(shape, s)));
+        expect([balance.code, estimate.code]).toEqual(["rpc_unavailable", "rpc_unavailable"]);
+        for (const ms of [balance.ms, estimate.ms]) {
+          expect(ms).toBeGreaterThanOrEqual(300);
+          expect(ms).toBeLessThan(3_000);
+        }
+      } finally {
+        for (const socket of sockets) socket.destroy();
+        await new Promise<void>((resolve) => silent.close(() => resolve()));
+      }
+    });
+
     test.each(["status_500", "drop"] as const)("口が落ちる間（%s）: どの読み取りも要求 1 回で、決まった失敗（URL・答えの本文を持たない）", async (mode) => {
+      const estimateSigned = await signed(shape);
       w.front.mode = mode;
       const reads: [string, () => Promise<unknown>][] = [
         ["authorizationState", () => io.reader.authorizationState(shape.usdc.asset as Hex, PAY_TO, `0x${"ab".repeat(32)}`)],
@@ -574,6 +623,7 @@ describe.each(SHAPES)("本物の chain の読み取りと SDK の verify: %s", (
         ["receipt", () => io.reader.receipt(`0x${"cd".repeat(32)}`)],
         ["feesPerGas", () => io.reader.feesPerGas()],
         ["nativeBalance", () => io.reader.nativeBalance!(PAY_TO)],
+        ["estimateTransferGas", () => io.reader.estimateTransferGas(transferCallOf(shape, estimateSigned))],
       ];
       for (const [name, read] of reads) {
         const before = w.front.requests();
@@ -874,6 +924,140 @@ describe("作る時の値の検査", () => {
       answerOf = make;
       await expect(io.reader.nativeBalance!(PAY_TO)).rejects.toMatchObject({ code: "rpc_unavailable" });
     }
+  });
+});
+
+describe("gas の見積もり（`estimateTransferGas`。P-T14b の b5 で見つけた b3 の抜けの直し: mainnet の形の核は settle のたびに呼ぶ）", () => {
+  const SHAPE = baseMainnetShapeConstantsOf(18402).mainnetShape!;
+  const SIGNER = "0x2222222222222222222222222222222222222AbC";
+  const sent: { id: number; method: string; params: unknown[]; aborted: boolean }[] = [];
+  let answerOf: (id: number) => string | Promise<string> = () => "";
+  const scripted: HttpsJsonRpcTransport = {
+    send: async (body, signal) => {
+      const request = JSON.parse(body) as { id: number; method: string; params: unknown[] };
+      sent.push({ ...request, aborted: signal.aborted });
+      return answerOf(request.id);
+    },
+  };
+  const io = mainnetChainIoOf({ maxLogRange: 500n })({ network: SHAPE.network, transport: scripted, signer: SIGNER });
+  const result = (value: unknown) => (id: number) => JSON.stringify({ jsonrpc: "2.0", id, result: value });
+  let call: TransferAuthorizationCall;
+  let s: Signed;
+  beforeAll(async () => {
+    s = await signed(SHAPE);
+    call = transferCallOf(SHAPE, s);
+  });
+  beforeEach(() => {
+    sent.length = 0;
+  });
+
+  test("`eth_estimateGas` をちょうど 1 回: gas の署名者から token へ、`transferWithAuthorization`（v・r・s）の calldata（params を丸ごと比べる）", async () => {
+    answerOf = result("0x13880");
+    expect(await io.reader.estimateTransferGas(call)).toBe(80_000n);
+    // 期待する calldata は、核が送る取引の data を作る関数（`transferCalldataOf`）から取る（見積もりの側の作り方を写さない）。
+    const data = coreTransferCalldataOf(call)!;
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ method: "eth_estimateGas", aborted: false });
+    // 欄は 3 つだけ（gas・値段・value・block の指定を足さない）。アドレスは小文字。
+    expect(sent[0]!.params).toEqual([{ from: SIGNER.toLowerCase(), to: SHAPE.usdc.asset.toLowerCase(), data }]);
+    expect(data.startsWith(SELECTOR_TRANSFER_VRS)).toBe(true);
+  });
+
+  // レビュー 1 回目の M1: 見積もる calldata は、核が送る calldata と 1 byte も違わない（署名の最後の byte を、27・28 に直さない）。
+  test.each(["00", "01", "1b", "1c"])("署名の最後の byte が %s: 見積もる calldata は、核の `transferCalldataOf` の値と同じ（v の語は、その byte のまま）", async (last) => {
+    answerOf = result("0x13880");
+    const fixed: TransferAuthorizationCall = {
+      asset: SHAPE.usdc.asset as Hex,
+      from: "0x1111111111111111111111111111111111111111",
+      to: "0x3333333333333333333333333333333333333333",
+      value: 10_000n,
+      validAfter: 1_700_000_000n,
+      validBefore: 1_700_000_600n,
+      nonce: `0x${"ab".repeat(32)}`,
+      signature: `0x${"11".repeat(32)}${"22".repeat(32)}${last}`,
+    };
+    const expected = coreTransferCalldataOf(fixed);
+    expect(expected).toBeDefined();
+    await io.reader.estimateTransferGas(fixed);
+    expect(sent).toHaveLength(1);
+    const data = (sent[0]!.params[0] as { data: string }).data;
+    expect(data).toBe(expected);
+    // v の語（7 番目の引数）: selector 4 byte + 6 語の後の 1 語。
+    expect(data.slice(10 + 64 * 6, 10 + 64 * 7)).toBe(`${"0".repeat(62)}${last}`);
+  });
+
+  test.each([
+    ["0x1", 1n],
+    ["0x5208", 21_000n],
+    ["0xffffffffffffffff", 2n ** 64n - 1n],
+  ])("正しい形の正の数 %s を受ける", async (answer, expected) => {
+    answerOf = result(answer);
+    expect(await io.reader.estimateTransferGas(call)).toBe(expected);
+    expect(sent).toHaveLength(1);
+  });
+
+  test.each([
+    ["0（送れない見積もり）", "0x0"],
+    ["大きすぎる値（uint64 を越える）", "0x10000000000000000"],
+    ["先頭に 0 のある数", "0x013880"],
+    ["0x だけ", "0x"],
+    ["10 進の文字列", "80000"],
+    ["数", 80_000],
+    ["null", null],
+    ["真偽", true],
+    ["object", { gas: "0x13880" }],
+    ["配列", ["0x13880"]],
+    ["hex でない", "0xzz"],
+  ])("形の違う答え（%s）は `malformed_answer`。要求は 1 回（再送・ほかの方法への落ち方は無い）", async (_label, answer) => {
+    answerOf = result(answer);
+    const error = await io.reader.estimateTransferGas(call).then(() => undefined, (e: unknown) => e);
+    expect(error).toBeInstanceOf(MainnetChainIoError);
+    expect((error as MainnetChainIoError).code).toBe("malformed_answer");
+    expect(sent.map((r) => r.method)).toEqual(["eth_estimateGas"]);
+  });
+
+  test("JSON-RPC の error（revert を含む）は `rpc_error`（node の番号だけ。文・`data` を持たない）。要求は 1 回", async () => {
+    answerOf = (id) => JSON.stringify({ jsonrpc: "2.0", id, error: { code: 3, message: `execution reverted ${RPC_URL}`, data: "0x08c379a0" } });
+    const error = await io.reader.estimateTransferGas(call).then(() => undefined, (e: unknown) => e);
+    expect(error).toMatchObject({ code: "rpc_error", rpcCode: 3 });
+    expectNoLeak(error);
+    expect(JSON.stringify(error)).not.toContain("08c379a0");
+    expect(sent.map((r) => r.method)).toEqual(["eth_estimateGas"]);
+  });
+
+  test.each([
+    ["id の違う答え", (id: number) => JSON.stringify({ jsonrpc: "2.0", id: id + 1, result: "0x13880" })],
+    ["batch の答え", (id: number) => JSON.stringify([{ jsonrpc: "2.0", id, result: "0x13880" }])],
+    ["JSON でない", () => "not json"],
+    ["result も error も無い", (id: number) => JSON.stringify({ jsonrpc: "2.0", id })],
+    ["transport が落ちる（期限・取り消し・届かない）", () => Promise.reject(new Error(`aborted ${RPC_URL}`))],
+  ])("%s は `rpc_unavailable`（ほかの読み取りと同じ）。要求は 1 回", async (_label, make) => {
+    answerOf = make;
+    const error = await io.reader.estimateTransferGas(call).then(() => undefined, (e: unknown) => e);
+    expect(error).toBeInstanceOf(MainnetChainIoError);
+    expect((error as MainnetChainIoError).code).toBe("rpc_unavailable");
+    expectNoLeak(error);
+    expect(sent).toHaveLength(1);
+    // 対照: 残高の読み取りも、同じ答えに同じ符号。
+    await expect(io.reader.nativeBalance!(PAY_TO)).rejects.toMatchObject({ code: "rpc_unavailable" });
+  });
+
+  test.each([
+    ["空", "0x"],
+    ["短い", `0x${"ab".repeat(64)}`],
+    ["hex でない", `0x${"zz".repeat(65)}`],
+  ])("r・s・v に分けられない署名（%s）は、要求を出さずに `unsupported`", async (_label, signature) => {
+    answerOf = result("0x13880");
+    await expect(io.reader.estimateTransferGas({ ...call, signature: signature as Hex })).rejects.toMatchObject({ code: "unsupported" });
+    expect(sent).toEqual([]);
+  });
+
+  test("核の厳しい読み口（`strictReaderOf`）を通しても、値と失敗はそのまま", async () => {
+    const strict = strictReaderOf(io.reader);
+    answerOf = result("0x13880");
+    expect(await strict.estimateTransferGas(call)).toBe(80_000n);
+    answerOf = result("0x0");
+    await expect(strict.estimateTransferGas(call)).rejects.toMatchObject({ code: "malformed_answer" });
   });
 });
 

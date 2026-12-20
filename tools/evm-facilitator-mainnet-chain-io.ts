@@ -17,7 +17,12 @@
  *   （SDK・viem の文は外に出さない）。
  * - 送信はここに無い。mainnet の形の送信は、入口の送る口（`mainnetSendOf`）が同じ transport に 1 回だけ出す。`mainnetVerifyClientOf` の
  *   viem の client も、どの方法でも（生の取引の送信を含めて）transport を 1 回だけ呼ぶ。
- * - gas の見積もり（`estimateTransferGas`）と receipt を待つ読み取り（`waitForReceipt`）は mainnet の形の核が使わないので、作らない（呼べば失敗）。
+ * - gas の見積もり（`estimateTransferGas`）: mainnet の形の核は、settle のたびに送る前に呼ぶ（読めなければ `gas_estimate_unreadable` で送らない）。
+ *   `eth_estimateGas` を 1 回だけ出す（gas の署名者から資産へ、送る取引と同じ `transferWithAuthorization` の calldata。欄は `from`・`to`・`data`
+ *   だけ）。答えは、正しい形の正の数（uint64 の内）だけを受ける。0・大きすぎる値・形の違う答えは `malformed_answer`、node の error（revert を
+ *   含む）は `rpc_error`。再送しない・ほかの方法に落ちない。見積もりは上限ではない（上限は核が掛ける）。
+ * - receipt を待つ読み取り（`waitForReceipt`）は作らない（呼べば失敗）。mainnet の形の核は使わない: 送った後の receipt は入口の送る口
+ *   （`mainnetSend.receipt`）、起動の時の照合は `receipt`・`authorizationState` で読む（待つ読み取りは testnet の形の settle だけが使う）。
  * - 失敗の値は決まった符号だけ（URL・答えの本文・元の例外を持たない）。
  */
 import { toFacilitatorEvmSigner } from "@x402/evm";
@@ -26,7 +31,7 @@ import { createPublicClient, custom, decodeAbiParameters, defineChain, encodeAbi
 
 import type { EvidenceRpcTransport } from "../src/adapters/chain/evm-evidence-reader.js";
 import { evmChainIdOf } from "../src/shared/networks.js";
-import { l1FeeWeiOf, type ChainReader, type Hex, type LogView, type ReceiptView, type SdkVerify } from "./evm-facilitator.js";
+import { l1FeeWeiOf, transferCalldataOf, type ChainReader, type Hex, type LogView, type ReceiptView, type SdkVerify, type TransferAuthorizationCall } from "./evm-facilitator.js";
 import type { MainnetChainReads } from "./evm-facilitator-mainnet.js";
 
 /** `eth_getLogs` 1 回の block の幅の上限の上限（呼ぶ側の値がこれを越えたら作らない）。 */
@@ -127,7 +132,22 @@ function receiptViewOf(answer: unknown, hash: string): ReceiptView | undefined {
   return { status: status === "0x1" ? "success" : "reverted", blockNumber, gasUsed, effectiveGasPrice, ...(l1FeeWei === undefined ? {} : { l1FeeWei }), logs: views };
 }
 
-function readerOf(call: Call): ChainReader {
+/** gas の見積もりとして受ける値の上限（EVM の gas は uint64）。 */
+const MAX_GAS_ESTIMATE = 2n ** 64n - 1n;
+
+/**
+ * 送る取引と同じ calldata。**核が送る取引の data を作る関数そのもの**（`evm-facilitator.ts` の `transferCalldataOf`）を使う: 見積もる
+ * calldata と送る calldata が、1 byte も違わない（ここで作り直さない）。作れない署名・値は `undefined`。
+ */
+function estimateCalldataOf(args: TransferAuthorizationCall): string | undefined {
+  try {
+    return transferCalldataOf(args);
+  } catch {
+    return undefined;
+  }
+}
+
+function readerOf(call: Call, signer: string): ChainReader {
   const unsupported = (): Promise<never> => Promise.reject(new MainnetChainIoError("unsupported"));
   const latestBlock = (): Promise<unknown> => call("eth_getBlockByNumber", ["latest", false]);
   return Object.freeze({
@@ -178,7 +198,15 @@ function readerOf(call: Call): ChainReader {
       if (maxPriorityFeePerGas === undefined) throw new MainnetChainIoError("malformed_answer");
       return { maxFeePerGas: (baseFee * 12n) / 10n + maxPriorityFeePerGas, maxPriorityFeePerGas };
     },
-    estimateTransferGas: unsupported,
+    estimateTransferGas: async (args: TransferAuthorizationCall) => {
+      // calldata を作れない呼び出しは、要求を出さずに断る。
+      const data = typeof args.asset === "string" && ADDRESS.test(args.asset) ? estimateCalldataOf(args) : undefined;
+      if (data === undefined) throw new MainnetChainIoError("unsupported");
+      const estimate = quantityOf(await call("eth_estimateGas", [{ from: signer.toLowerCase(), to: args.asset.toLowerCase(), data }]));
+      // 0 の見積もり・uint64 を越える値は、読めた値として核に渡さない。
+      if (estimate === undefined || estimate < 1n || estimate > MAX_GAS_ESTIMATE) throw new MainnetChainIoError("malformed_answer");
+      return estimate;
+    },
     nativeBalance: async (address: Hex) => {
       const balance = quantityOf(await call("eth_getBalance", [address.toLowerCase(), "latest"]));
       if (balance === undefined) throw new MainnetChainIoError("malformed_answer");
@@ -285,7 +313,7 @@ export function mainnetChainIoOf(options: { readonly maxLogRange: bigint }): (in
     const chainId = typeof network === "string" ? evmChainIdOf(network) : undefined;
     if (chainId === undefined || typeof input.signer !== "string" || !ADDRESS.test(input.signer)) throw new MainnetChainIoError("config_invalid");
     const call = callOf(input.transport);
-    const reader = readerOf(call);
+    const reader = readerOf(call, input.signer);
     const checked = checkedCallOf(call);
     // 作る時に 1 度、client が作れることを確かめる（verify ごとの client は下で作る）。
     clientOf(checked, chainId);
