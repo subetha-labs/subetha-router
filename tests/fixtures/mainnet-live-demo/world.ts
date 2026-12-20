@@ -19,7 +19,7 @@ import { LIVE_ENV } from "../../live/env.js";
 import { scopeSha256Of } from "../../live/scope.js";
 import { syntheticLiveKeysOf } from "../../live/synthetic.js";
 import { standardAccept, startX402Upstream, type X402Upstream } from "../dynamic/x402-upstream.js";
-import { freePort } from "../mainnet-shape-flow-harness.js";
+import { freePorts } from "./free-ports.js";
 import { startShapeChainServer, type ShapeChainServer } from "../mainnet-shape-chain-server.js";
 import { TEST_DEPLOYMENT_ID } from "../mainnet-shape-config.js";
 import { TEST_BASE_SEPOLIA_CHAIN_ID, TEST_BASE_SEPOLIA_IMPLEMENTATION, TEST_BASE_SEPOLIA_NETWORK, TEST_BASE_SEPOLIA_USDC } from "../mainnet-shape-host.js";
@@ -164,7 +164,8 @@ export async function prepareDemoDeployment(world: DemoWorld, options: { readonl
   writeFileSync(caPath, world.tls.ca);
   const journalPath = path.join(dir, "state", "journal.ndjson");
   mkdirSync(path.dirname(journalPath), { recursive: true });
-  const [facilitatorPort, entryPort, operatorPort] = [await freePort(), await freePort(), await freePort()];
+  // 3 つの port は、3 つの socket を**同時に**開いたまま選ぶ（1 つずつ開いて閉じると、同じ番号が 2 度選ばれることがある）。
+  const [facilitatorPort, entryPort, operatorPort] = (await freePorts(3)) as [number, number, number];
   const writeScope = (value: Record<string, any>): void => writeFileSync(scopeFile, `${JSON.stringify(value, null, 2)}\n`);
   writeScope(scope);
   const writeApproval = (patch: Record<string, unknown> = {}): Record<string, unknown> => {

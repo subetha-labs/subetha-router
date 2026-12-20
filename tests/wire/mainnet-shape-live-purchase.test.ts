@@ -1,6 +1,7 @@
 // P-T14b の b5: 購入の道具を、手元の通し（本物の子・合成の chain の前の https の口・手元の https の上流）で動かす。本物の相手には届かない。
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
@@ -1403,13 +1404,17 @@ describe("(k) レビュー 4 回目の後: 書けなかった印は、先に立�
     if (!markerOnDisk) {
       // レビュー 5 回目の M1: 理由を残した試みの記録が、**一時、読めない**（権限）。読めない記録は、終える側: 再開を受けず、数の記録は
       // 1 byte も変わらない（再開の行が無い = 承認は使われていない）。
-      chmodSync(recordFile(deployment, "a-1"), 0o000);
+      // 読めない形は、権限に頼らずに作る（root では、権限を落としても読めてしまう）: その名前の所に、一時、directory を置く（読むと `EISDIR`）。
+      const [file, away] = [recordFile(deployment, "a-1"), `${recordFile(deployment, "a-1")}.away`];
+      renameSync(file, away);
+      mkdirSync(file);
       try {
         const blind = await runToExit(LIVE_DEMO_SCRIPTS.driver, [], envOf(deployment, {}, false));
         expect([blind.code, blind.stderr.trim()]).toEqual([2, "live entry refused: ledger/ledger_retired"]);
         expect(readFileSync(deployment.ledgerFile).equals(bytes)).toBe(true);
       } finally {
-        chmodSync(recordFile(deployment, "a-1"), 0o600);
+        rmSync(file, { recursive: true });
+        renameSync(away, file);
       }
     }
     const refused = await runToExit(LIVE_DEMO_SCRIPTS.driver, [], envOf(deployment, {}, false));
@@ -1508,7 +1513,28 @@ describe("(k) レビュー 4 回目の後: 書けなかった印は、先に立�
 
   // レビュー 5 回目の M2: 書けなかったことを知らせる道は、その後の診断の書き込みの失敗で、消えない。記録の directory 全体が、続けて書け
   // ない時も、進んでいた試みの片付けは行い、本物の進め方は、元の理由で `ended` を出して、終了の符号 1 で終わる（最後の行まで、pipe に届く）。
-  test("M2（5 回目） 本物の進め方: 始めた直後に準備を失い、記録の directory 全体が書けない: 片付け（門・許しの取り消し）は行い、`ended`（元の理由）を出して、終了の符号 1 で終わる", async () => {
+  //
+  // この 2 件は、directory の権限を落として「書けない」を作る（本物の進め方には、書き方を差し替える口が無い）。権限が効かない環境
+  // （Linux の root など）では、失敗の条件が成り立たない: **通ったことにせず、理由を名前に出して飛ばす**。権限が効くかは、下で 1 度だけ確かめる。
+  const permissionDenialWorks = ((): boolean => {
+    const dir = mkdtempSync(path.join(tmpdir(), "live-permission-probe-"));
+    try {
+      chmodSync(dir, 0o500);
+      try {
+        writeFileSync(path.join(dir, "probe"), "1");
+        return false;
+      } catch {
+        return true;
+      }
+    } finally {
+      chmodSync(dir, 0o700);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  })();
+  const NO_DENIAL = " [SKIPPED: directory permissions are not enforced in this environment (root?), so the write failure cannot be produced]";
+  const permissionTest = (name: string, fn: () => Promise<void>): void => void (permissionDenialWorks ? test(name, fn) : test.skip(`${name}${NO_DENIAL}`, fn));
+
+  permissionTest("M2（5 回目） 本物の進め方: 始めた直後に準備を失い、記録の directory 全体が書けない: 片付け（門・許しの取り消し）は行い、`ended`（元の理由）を出して、終了の符号 1 で終わる", async () => {
     const { world, deployment } = await setup();
     const records = recordsOf(deployment);
     const host = await startListening(LIVE_DEMO_SCRIPTS.driver, [], { ...envOf(deployment, { runner: true, runnerNotReadyAfterReads: 1, recordsReadOnlyAt: "not_ready" }, true), [LIVE_ENV.purchases]: "2" }, { listenTimeoutMs: 120_000 });
@@ -1537,7 +1563,7 @@ describe("(k) レビュー 4 回目の後: 書けなかった印は、先に立�
     }
   });
 
-  test("M2（5 回目） 本物の進め方: gas の越えの後に食い違いが見つかり、記録の directory 全体が書けない（実施を終える理由の 2 つの書き込みが、どちらも失敗）: `ended`（元の理由）を出して、終了の符号 1 で終わる", async () => {
+  permissionTest("M2（5 回目） 本物の進め方: gas の越えの後に食い違いが見つかり、記録の directory 全体が書けない（実施を終える理由の 2 つの書き込みが、どちらも失敗）: `ended`（元の理由）を出して、終了の符号 1 で終わる", async () => {
     const { world, deployment } = await setup({ witnessIntervalMs: 60_000 });
     const records = recordsOf(deployment);
     const settler = world.settling!.settler;

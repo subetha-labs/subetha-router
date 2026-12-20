@@ -134,7 +134,8 @@ runSyntheticLiveEntry({
       };
     }
     // 記録の directory 全体を、その時から書けなくする（directory の権限を落とす: どのファイルも、別名を作れない）。先に、隣に旗のファイルを
-    // 置く（試験の側が、その時から証拠を書き換えるため）。試験が、後で権限を戻す。
+    // 置く（試験の側が、その時から証拠を書き換えるため）。試験が、後で権限を戻す。権限が効かない環境（root）では、書けなくならない:
+    // この knob を使う試験は、権限が効くことを先に確かめ、効かなければ、理由を出して飛ばす（通ったことにしない）。
     const recordsDirOfRun = path.join(path.dirname(process.env[LIVE_ENV.ledgerFile] ?? ""), "records");
     const recordsReadOnly = (at: string): void => {
       if (knobs.recordsReadOnlyAt !== at) return;

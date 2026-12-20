@@ -1,7 +1,7 @@
 // P-T14b の b5（レビュー 1 回目の後）: 証拠の読み手（journal・買い手の答え・上流の答え・印）と、記録の書き方。相手は loopback と一時のファイルだけ。
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { chmodSync, closeSync, fsyncSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, fsyncSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
@@ -541,14 +541,14 @@ describe("実施を終える印（`retirement.ts`）", () => {
     expect(retirementSignalOf(records, "skip")).toBeUndefined();
     rmSync(path.join(records, "a-0.json"));
     expect(retirementSignalOf(records)).toBeUndefined();
-    // 一時の読みの失敗（権限）: 中に理由が残っている記録が読めない間は、終える側。読めるようになれば、その理由。
+    // 一時の読みの失敗: 中に理由が残っている記録が読めない間は、終える側。読めるようになれば、その理由。読めない形は、権限に頼らずに
+    // 作る（root では、権限を落としても読めてしまう）: その名前の所に、一時、directory を置く（読むと `EISDIR`）。
     writeFileSync(path.join(records, "a-3.json"), JSON.stringify({ v: 1, attempt: "a-3", retirementPending: { reason: "reconciliation_mismatch_gas", stopHash } }));
-    chmodSync(path.join(records, "a-3.json"), 0o000);
-    try {
-      expect(retirementSignalOf(records)).toEqual(UNREADABLE_RETIREMENT);
-    } finally {
-      chmodSync(path.join(records, "a-3.json"), 0o600);
-    }
+    renameSync(path.join(records, "a-3.json"), path.join(records, "a-3.away"));
+    mkdirSync(path.join(records, "a-3.json"));
+    expect(retirementSignalOf(records)).toEqual(UNREADABLE_RETIREMENT);
+    rmSync(path.join(records, "a-3.json"), { recursive: true });
+    renameSync(path.join(records, "a-3.away"), path.join(records, "a-3.json"));
     expect(retirementSignalOf(records)).toEqual({ reason: "reconciliation_mismatch_gas", stopHash });
     rmSync(path.join(records, "a-3.json"));
     // `.json` の名前の directory（読めない）も、終える側。

@@ -5,6 +5,8 @@
  *
  * **今は必ず拒む**: リポジトリの承認の記録（`approval-record.ts`）が「未承認」なので、起動の順の (2) で、env の指すファイルを開く前・鍵を読む前・
  * transport を作る前に止まる（`live entry refused: approval/not_approved`、終了 2）。承認の記録を書き換えるのは、オーナーが P-T14c を承認した時だけ。
+ * 拒む順は、起動の設定が先: 設定の無い、裸の起動（上の 1 行だけ）は、起動の符号で拒む（例: `live entry refused: invocation/facilitator_port`）。
+ * `approval/not_approved` は、起動の設定が全てそろっている時の拒否。
  *
  * 起動の順は `startup.ts`、env の名前は `env.ts`、範囲のファイルの形は `scope.ts`（見本は `scope.example.json`）、数の記録は `ledger.ts`、
  * 許しは `permit.ts`、門は `gate.ts`。本物の道（`runRealLiveEntry`）は引数を受けない: 承認の記録・鍵の読み方・子の起動・transport の差し替えを
