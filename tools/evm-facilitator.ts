@@ -610,22 +610,149 @@ export interface MainnetFrame {
   readonly ready: () => boolean;
 }
 
+/**
+ * 核の枠の組（タスク P-T14b の b2）。network・chain id・資産・EIP-712 の domain・承認した実装・network の表を **1 組**として扱う。
+ * 核が受けるのは、下の閉じた 2 つの組のどちらかと**全ての値が同じ**、凍った object だけ（`knownCoreFrameOf`）。欄を 1 つずつ替える口は無く、
+ * env・コマンドの引数・要求の欄・`MainnetFrame` の欄で組を選ぶ口も無い。通った後に核が使うのは、渡された object ではなく、ここに持つ自分の組。
+ * - 本番の組（Base mainnet。`STAGE_A_APPROVED` と `KNOWN_NETWORKS`）: `createEvmFacilitator` が渡すのはこれだけ。
+ * - Base Sepolia の形の組（84532。実装は P-T14a で読んだ値）: 渡すのは `tests/` の下の試験だけの factory。`tools/`・`src/` のどこからも渡さない
+ *   （`createEvmFacilitatorWithCoreFrame` を呼ぶのは `tools/evm-facilitator-mainnet.ts` の中継だけで、その中継を呼ぶのは `tests/` だけ。静的な試験で固定する）。
+ * 額の上限・gas の方針・その digest・枠の入力の検査（`coreFrameOf`）・journal の再生の検査は、どちらの組でも同じ。
+ */
+export interface MainnetCoreFrame {
+  readonly network: string;
+  readonly chainId: number;
+  /** 表と同じ綴り（journal の印は小文字）。 */
+  readonly asset: string;
+  readonly domain: { readonly name: string; readonly version: string };
+  readonly expectedImplementation: string;
+  readonly networks: readonly KnownNetwork[];
+}
+
+/**
+ * 核が持つ組と、その組に固定の除外（自前の facilitator の testnet の network のうち、この組の核が受けないもの。呼ぶ側は選べない）。
+ * 除外は凍った配列（`knownCoreFrameOf` が核の組そのものを返すので、返った先から中身を変えられない形にする。凍った `Set` は中身を変えられる）。
+ */
+export interface KnownCoreFrame {
+  readonly frame: MainnetCoreFrame;
+  readonly excluded: readonly string[];
+  /** 本番の組か（Base mainnet）。 */
+  readonly production: boolean;
+}
+
+function frozenCoreFrameOf(frame: MainnetCoreFrame): MainnetCoreFrame {
+  return Object.freeze({ ...frame, domain: Object.freeze({ name: frame.domain.name, version: frame.domain.version }) });
+}
+
+/** 本番の組（Base mainnet）。本番の入口と停止中の道具が使うのはこれだけ。 */
+export const PRODUCTION_KNOWN_CORE_FRAME: KnownCoreFrame = Object.freeze({
+  frame: frozenCoreFrameOf({
+    network: STAGE_A_APPROVED.network,
+    chainId: STAGE_A_APPROVED.chainId,
+    asset: STAGE_A_APPROVED.usdc.asset,
+    domain: STAGE_A_APPROVED.usdc.domain,
+    expectedImplementation: STAGE_A_APPROVED.usdc.expectedImplementation,
+    networks: KNOWN_NETWORKS,
+  }),
+  excluded: Object.freeze([...SELF_FACILITATOR_NETWORKS]),
+  production: true,
+});
+
+/** Base Sepolia の形の組（試験だけ。本番の表の 84532 の行だけを種別 `mainnet` にした表。除外は 84532 を除いた testnet）。 */
+const BASE_SEPOLIA_SHAPE_KNOWN_CORE_FRAME: KnownCoreFrame = Object.freeze({
+  frame: frozenCoreFrameOf({
+    network: BASE_SEPOLIA_NETWORK,
+    chainId: 84532,
+    asset: "0x036CbD53842c5426634e7929541eC2318f3dCF7e",
+    domain: { name: "USDC", version: "2" },
+    expectedImplementation: "0xd74cc5d436923b8ba2c179b4bca2841d8a52c5b5",
+    networks: Object.freeze(KNOWN_NETWORKS.map((entry) => (entry.network === BASE_SEPOLIA_NETWORK ? Object.freeze({ ...entry, environment: "mainnet" as const }) : entry))),
+  }),
+  excluded: Object.freeze([...SELF_FACILITATOR_NETWORKS].filter((network) => network !== BASE_SEPOLIA_NETWORK)),
+  production: false,
+});
+
+const KNOWN_CORE_FRAMES: readonly KnownCoreFrame[] = Object.freeze([PRODUCTION_KNOWN_CORE_FRAME, BASE_SEPOLIA_SHAPE_KNOWN_CORE_FRAME]);
+const CORE_FRAME_KEYS: readonly string[] = Object.freeze(["asset", "chainId", "domain", "expectedImplementation", "network", "networks"]);
+
+/** 凍った、素の object で、own の欄がちょうど `keys`（全て値の欄。getter は受けない）。その値の写し。違えば `undefined`。 */
+function frozenPlainValuesOf(value: unknown, keys: readonly string[]): Record<string, unknown> | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value) || Object.getPrototypeOf(value) !== Object.prototype || !Object.isFrozen(value)) return undefined;
+  const own = Reflect.ownKeys(value);
+  if (own.length !== keys.length || !keys.every((key) => own.includes(key))) return undefined;
+  const out: Record<string, unknown> = {};
+  for (const key of keys) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    if (descriptor === undefined || !("value" in descriptor)) return undefined;
+    out[key] = descriptor.value as unknown;
+  }
+  return out;
+}
+
+/** 素の値だけか（原始の値、または、own の欄が全て文字列の名前の値の欄である素の object・配列を、深く。getter・class の instance・関数は違う）。getter は呼ばない。 */
+function isPlainData(value: unknown): boolean {
+  if (value === null || typeof value === "string" || typeof value === "number" || typeof value === "boolean") return true;
+  if (typeof value !== "object") return false;
+  const prototype = Object.getPrototypeOf(value) as unknown;
+  if (Array.isArray(value) ? prototype !== Array.prototype : prototype !== Object.prototype) return false;
+  return Reflect.ownKeys(value).every((key) => {
+    if (Array.isArray(value) && key === "length") return true;
+    const descriptor = typeof key === "string" ? Object.getOwnPropertyDescriptor(value, key) : undefined;
+    return descriptor !== undefined && "value" in descriptor && isPlainData(descriptor.value);
+  });
+}
+
+/**
+ * 渡された組を、閉じた 2 つの組と**値で**比べる（P-T14b の b2）。全ての欄（network・chain id・資産・domain・実装・表の全ての行）が同じ組が
+ * ちょうど 1 つあれば、核の自分の組を返す。欄の余り・欠け・凍っていない object・2 つの組の値の混ざり・表の食い違いは、どれも投げる。
+ * 表の検査の強さ: 組と domain と表の配列は凍っていること。表の行（とその中）は、素の値だけであること（`isPlainData`。getter を呼ばずに確かめるので、
+ * 比べた値と後で読める値がずれない）と、直列にした値が同じこと。行が深く凍っていることは求めない（合った後は渡された表を使わず、核の自分の表を使うため）。
+ */
+export function knownCoreFrameOf(input: unknown): KnownCoreFrame {
+  const refuse = (): never => {
+    throw new Error("core frame: not one of the known frames (the network, chain id, asset, domain, implementation and network table are one set)");
+  };
+  const top = frozenPlainValuesOf(input, CORE_FRAME_KEYS);
+  if (top === undefined) return refuse();
+  const domain = frozenPlainValuesOf(top["domain"], ["name", "version"]);
+  const networks = top["networks"];
+  if (domain === undefined || !Array.isArray(networks) || !Object.isFrozen(networks) || !isPlainData(networks)) return refuse();
+  let table: string;
+  try {
+    table = stableJson(networks);
+  } catch {
+    return refuse();
+  }
+  const matches = KNOWN_CORE_FRAMES.filter(
+    ({ frame }) =>
+      top["network"] === frame.network &&
+      top["chainId"] === frame.chainId &&
+      top["asset"] === frame.asset &&
+      domain["name"] === frame.domain.name &&
+      domain["version"] === frame.domain.version &&
+      top["expectedImplementation"] === frame.expectedImplementation &&
+      table === stableJson(frame.networks),
+  );
+  if (matches.length !== 1) return refuse();
+  return matches[0]!;
+}
+
 /** mainnet の形の核の network と額の上限（承認した値から核が求める。呼ぶ側の値は使わない）。束の値と計算が違えば投げる。 */
-function mainnetFrameLimitsOf(): { readonly network: string; readonly maxAmount: bigint } {
+function mainnetFrameLimitsOf(known: KnownCoreFrame): { readonly network: string; readonly maxAmount: bigint } {
   const approved = STAGE_A_APPROVED;
-  const computed = approvedHandoverLimitsOf({ network: approved.network, asset: approved.usdc.asset, maxPurchases: approved.limits.maxPurchases, maxUpstreamAmount: approved.limits.maxUpstreamAmount, fee: approved.fee });
+  const computed = approvedHandoverLimitsOf({ network: known.frame.network, asset: known.frame.asset, maxPurchases: approved.limits.maxPurchases, maxUpstreamAmount: approved.limits.maxUpstreamAmount, fee: approved.fee });
   if (computed.maxInboundAmount !== approved.limits.maxInboundAmount) throw new Error("mainnet frame: the approved amount cap does not hold");
-  return { network: approved.network, maxAmount: BigInt(computed.maxInboundAmount) };
+  return { network: known.frame.network, maxAmount: BigInt(computed.maxInboundAmount) };
 }
 
 /** 呼ぶ側の枠から核の枠を作る。呼ぶ側は network・上限を選べない（`kind` と `ready` だけを受ける。ほかの欄は、それだけで拒む）。 */
-function coreFrameOf(input: MainnetFrame | undefined): (MainnetFrame & { readonly network: string; readonly maxAmount: bigint }) | undefined {
+function coreFrameOf(input: MainnetFrame | undefined, known: KnownCoreFrame): (MainnetFrame & { readonly network: string; readonly maxAmount: bigint }) | undefined {
   if (input === undefined) return undefined;
   const own = Object.getOwnPropertyNames(input);
   if (input.kind !== "mainnet" || typeof input.ready !== "function" || own.some((name) => name !== "kind" && name !== "ready")) {
     throw new Error("mainnet frame: only kind and ready may be given (the network and the amount cap are the core's own)");
   }
-  const limits = mainnetFrameLimitsOf();
+  const limits = mainnetFrameLimitsOf(known);
   return { kind: "mainnet", ready: input.ready, network: limits.network, maxAmount: limits.maxAmount };
 }
 
@@ -1479,8 +1606,8 @@ export function blockAnswerOf(answer: unknown): ReaderAnswer<EvidenceBlock> {
  *   見ていれば、番号も同じ。
  * - 同じ block の取引の log（Codex 9）: block の hash と log の番号には取引が 1 つ（範囲が重ならない）。log の範囲は取引の位置の順
  *   （前の位置の取引の log は、後の位置の取引の log より前）。
- * - 時の順（Codex 9・12）: N < M の block の時刻は 時刻(M) ≥ 時刻(N) + (M − N)（block ごとに厳しく進む）。続く番号（N と N+1）の
- *   block は、N+1 の親の hash が N の hash（Codex 10 #3）。
+ * - 時の順（Codex 9・12。タスク P-T14b の b1 で「時刻は減らない」に置き換えた）: N < M の block の時刻は 時刻(M) ≥ 時刻(N)（同じ時刻の
+ *   続く block を受ける）。続く番号（N と N+1）の block は、N+1 の親の hash が N の hash（Codex 10 #3）。
  * - 自分の receipt の正規の block（Codex 12。`blockAgreementOf`）: 答えに取引の一覧があれば receipt の位置がその取引、gas の量があれば
  *   それが receipt の累計以上、base fee があれば区間をその値に縮める（`ownBaseFee`）。無い欄は比べない（限界）。
  * - 隣の位置の取引の log（Codex 10 #4）: 同じ block で続く位置（i と i+1。間に見ていない位置が無い）の取引は、log の番号も続く（log の
@@ -1533,13 +1660,13 @@ function sameBlock(a: EvidenceBlock, b: EvidenceBlock): boolean {
 }
 
 /**
- * 番号の違う 2 つの block の時の順。block の時刻は親より厳しく後なので、N < M なら 時刻(M) ≥ 時刻(N) + (M − N)（Codex 12: 離れた
- * block も）。N+1 は親の hash が N の hash。同じ番号は比べない。
+ * 番号の違う 2 つの block の時の順。時刻は減らない: N < M なら 時刻(M) ≥ 時刻(N)（離れた block も。Base は 1 秒に 5 block で、続く正規の
+ * block が同じ時刻を持つ: P-T14a の実測。限界: 時刻の進みが不自然に小さい組は拒まない）。N+1 は親の hash が N の hash。同じ番号は比べない。
  */
 function chronological(a: EvidenceBlock, b: EvidenceBlock): boolean {
   const [low, high] = a.number < b.number ? [a, b] : [b, a];
   if (low.number === high.number) return true;
-  if (high.timestamp < low.timestamp + (high.number - low.number)) return false;
+  if (high.timestamp < low.timestamp) return false;
   return !(high.number === low.number + 1n && high.parentHash !== low.hash);
 }
 
@@ -2689,19 +2816,46 @@ export function revokeMainnetListen(facilitator: EvmFacilitator): void {
 const NOT_RECOVERABLE: ReadonlySet<string> = new Set(["transfer_mismatch", "journal_write_failed"]);
 
 export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilitator {
+  // 本番の組（Base mainnet）だけ。この関数に組を選ぶ引数は無い。
+  return createEvmFacilitatorOn(options, PRODUCTION_KNOWN_CORE_FRAME);
+}
+
+/**
+ * 組を受ける核の入口（P-T14b の b2。**`tests/` の下の試験だけの factory のための中継**）。組は `knownCoreFrameOf` が値で確かめる（閉じた 2 つだけ）。
+ * 本番でない組は、mainnet の形の枠（`frame`）と一緒の時だけで、表の上書き（`knownNetworks`）とは組めない（表は組のもの）。
+ * `tools/`・`src/` でこれを呼ぶのは `tools/evm-facilitator-mainnet.ts` の中継 1 か所だけ（静的な試験で固定する）。
+ */
+export function createEvmFacilitatorWithCoreFrame(options: EvmFacilitatorOptions, coreFrame: MainnetCoreFrame): EvmFacilitator {
+  const known = knownCoreFrameOf(coreFrame);
+  // 選択肢は 1 度だけ読んで写す（確かめた値と、核が使う値を同じにする。accessor が 2 度目に違う値を返しても効かない）。
+  const snapshot: EvmFacilitatorOptions = { ...options };
+  if (!known.production && (snapshot.frame === undefined || snapshot.knownNetworks !== undefined)) {
+    throw new Error("core frame: a non-production frame needs the mainnet frame and takes no network table of its own");
+  }
+  return createEvmFacilitatorOn(snapshot, known);
+}
+
+function createEvmFacilitatorOn(options: EvmFacilitatorOptions, known: KnownCoreFrame): EvmFacilitator {
   const clock = options.clock ?? { now: () => Date.now() };
   const timer = options.timer ?? realTimer;
   const within = <T>(promise: Promise<T>, deadlineAt: number): Promise<T> => withDeadline(promise, clock, deadlineAt, timer);
   const deadlinesOf = options.deadlinesOf ?? defaultDeadlinesOf;
   const log: Logger = options.log ?? (() => {});
-  const table = options.knownNetworks ?? KNOWN_NETWORKS;
+  // 表は組のもの（本番の組は `KNOWN_NETWORKS` そのもの）。
+  const table = options.knownNetworks ?? known.frame.networks;
   const diagnostics = options.diagnostics ?? NOOP_DIAGNOSTICS;
   const enabled = new Set(options.networks);
-  const frame = coreFrameOf(options.frame);
+  const frame = coreFrameOf(options.frame, known);
+  /**
+   * Base Sepolia の testnet の形の振る舞い（設計 §2.3〜§2.5: 残高と準備の条件・保留からの裏の復帰・古い形の照合 `reconcile`）は、枠の無い核だけ。
+   * 枠のある核は、network が 84532 でも（Base Sepolia の形の組。P-T14b の b2）mainnet の形のまま: 守られた復旧（`recoverAtStart`）と receipt の結び付けだけで、
+   * 裏の復帰も古い形の照合もしない。
+   */
+  const isLegacyGuarded = (network: string): boolean => frame === undefined && isGuardedNetwork(network);
   if (frame !== undefined) {
     // 有効な network は核の network ちょうど 1 つで、表で `mainnet`（testnet との混在・testnet だけ・ほかの network を拒む）。
     const entry = knownNetworkOf(table, frame.network);
-    if (entry?.environment !== "mainnet" || enabled.size !== 1 || !enabled.has(frame.network) || SELF_FACILITATOR_NETWORKS.has(frame.network)) {
+    if (entry?.environment !== "mainnet" || enabled.size !== 1 || !enabled.has(frame.network) || known.excluded.includes(frame.network)) {
       throw new Error("mainnet frame: the networks must be exactly the frame's mainnet network (mixed with testnet or another network)");
     }
     // 受取先は Router の受取先ちょうど 1 つ（network ごとの一覧は使わない）。
@@ -2818,7 +2972,7 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
     }
     set.add(key);
     log({ event: "network_held", network, key, reason });
-    if (isGuardedNetwork(network) && !NOT_RECOVERABLE.has(reason)) scheduleRecovery(network, key);
+    if (isLegacyGuarded(network) && !NOT_RECOVERABLE.has(reason)) scheduleRecovery(network, key);
   }
 
   /* ── Base だけ（設計 §2.3〜§2.5）: 使えるか・終わっていない仕事・復帰 ── */
@@ -4301,7 +4455,7 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
     // mainnet の形の枠: 準備ができていなければ 503（Router は「決済を始めない」と読む。records §5.1 の 4 行目）。条件の検査の後。
     if (frame !== undefined && !(await frameReady(receivedAt + deadlines.facilitatorMs))) return { status: 503, body: { isValid: false, invalidReason: "facilitator_not_ready" } };
     // Base だけ: settle できる見込みが無ければ、支払いの前に断る（設計 §2.3）。
-    if (isGuardedNetwork(id.network) && !(await isReady(id.network))) {
+    if (isLegacyGuarded(id.network) && !(await isReady(id.network))) {
       return { status: 200, body: { isValid: false, invalidReason: "facilitator_not_ready", payer: id.authorization.from } };
     }
     try {
@@ -4336,7 +4490,7 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
   async function ready(): Promise<FacilitatorResponse> {
     const networks: Record<string, { ready: boolean }> = {};
     if (frame !== undefined) networks[frame.network] = { ready: await frameReady(clock.now() + READY_READ_MS) };
-    for (const network of enabled) if (isGuardedNetwork(network)) networks[network] = { ready: await isReady(network) };
+    for (const network of enabled) if (isLegacyGuarded(network)) networks[network] = { ready: await isReady(network) };
     return { status: 200, body: { networks } };
   }
 
@@ -4584,7 +4738,8 @@ export function createEvmFacilitator(options: EvmFacilitatorOptions): EvmFacilit
 
   /** 印の期待（配置の id・chain・token・方針）。 */
   function markExpectedOf(): Omit<MainnetMark, "signer"> {
-    return { deploymentId: marked!.deploymentId, network: frame!.network, asset: STAGE_A_APPROVED.usdc.asset.toLowerCase(), policy: mainnetPolicyDigestOf() };
+    // 資産は組のもの（印を作る時と確かめる時で同じ 1 つの値。本番の組は `STAGE_A_APPROVED.usdc.asset`）。
+    return { deploymentId: marked!.deploymentId, network: frame!.network, asset: known.frame.asset.toLowerCase(), policy: mainnetPolicyDigestOf() };
   }
 
   /**

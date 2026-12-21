@@ -199,6 +199,1322 @@ v1 は独立レビューで REVISE（必須 3、推奨 14、細部 3）。v2 は
 
 **まだ確かめていないこと**: 84532 の USDC の proxy と実装の中身（上の表）。facilitator の見積もりの `maxFeePerGas`（上の表）。receipt が実費を全て説明すること（P-T14c の 1 件目で確かめる）。本物の x402 SDK の verify が `extra.entry = "handover"` の offer を受けること（P-T14b の手元の試験で確かめる）。上流の provider の今の offer（受取先・額）は、P-T14c の承認の前に読んで範囲に固定する。
 
+## P-T14b の設計と小分け（2026-12-20）
+
+**承認**: オーナーが 2026-12-20 に、P-T14b を始めることを承認した。範囲は、コードの追加と、手元の試験（合成の chain と試験用の鍵だけ）と Codex のレビューまで。本物の RPC への接続・本物の鍵・入金・購入（P-T14c）は含まない。本番の 3 つの拒否は外さない。
+
+**守ること**（全ての小分けに共通）:
+
+- 本番の入口（`tools/remote-mcp.ts`、facilitator の実行ファイル、Router の設定の検査）の拒否と、本番の束・8453 の道のふるまいを変えない。例外は b1 の時刻の順の規則だけ（P-T13 の公開の条件の 2 に当たる、決めてあった変更）。
+- 既存の試験の期待は、本書の先頭の決まりの 4 つの場合の外では変えない。P-T11 の静的な守り（`tools/`・`src/` から 84532 の試験の束を参照しない）は残す。
+- この段では、本物の RPC の URL に 1 回も呼び出さない。足す部品の試験は、手元の合成の chain（loopback）と、試験の中で立てる https の相手だけを使う。
+- 試験を先に書き、守りは 1 つずつ外して試験が落ちることを確かめる（sabotage）。
+
+| 小分け | 中身 | 置き場所 | 終わりの条件 |
+|---|---|---|---|
+| b1 | **時刻の順の規則**: facilitator の核の `chronological` を「高さが上なら時刻は減らない」に置き換える。同じ高さの block は全ての欄が同じ、同じ hash は同じ高さ、隣り合う block の親の hash、authorization の有効な時間（`validAfter < 時刻 < validBefore`）、正規であることの検査は残す | `tools/evm-facilitator.ts`（本番の道） | 同じ時刻の続く block の組を受ける。時刻が戻る組は今のとおり拒む。起動の復旧と生きた束縛の両方で。規則に依っていた既存の試験は、規則の変更に当たる分だけ期待を直し、本書に 1 件ずつ記録する |
+| b2 | **本物の核を 84532 の束で動かす試験だけの道**: 核の枠（network・資産・上限・network の表・自前の facilitator の network の除外・journal の印の資産）を、試験の入口だけが渡せる 1 つの引数にまとめる。本番の入口はその引数を渡さず、渡す口も持たない。束の USDC の実装のアドレスを、P-T14a で読んだ値に置き換える | 核は `tools/evm-facilitator.ts`・`tools/evm-facilitator-mainnet.ts`。引数を渡す側は `tests/` の下だけ | 84532 の束で、本物の核が合成の chain の上で受信・送信・復旧を通す。引数を渡さない時のふるまいは、8453 の今の試験が 1 件も変わらずに通る。本番の実行ファイルから 84532 の束に届く道が無いことを、静的な試験と起動の試験で示す |
+| b3 | **本物の接続の部品**: (a) https の JSON-RPC の transport（再送なし、転送に従わない、期限つき、答えの大きさの上限、URL を記録に出さない）。(b) facilitator の本物の chain の読み取りと、x402 SDK の verify（`ExactEvmScheme`。`extra.entry = "handover"` の offer を受けることを確かめる）。(c) 見積もりの `maxFeePerGas` の読み取り | `tools/` の下の、どの入口からも参照されない部品（P-T13 でも同じ部品を使うため）。**参照してよいのは `tests/` の下の試験の入口だけ**で、それを静的な試験で守る | 試験の中の https の相手に対して、再送しない・転送に従わない・期限で切る・大きすぎる答えを断る。SDK の verify が、印のある offer の正しい署名を受け、違う chain・contract・額・期限の署名を断る |
+| b4 | **試験の入口**（表の `tools/mainnet-shape-testnet.ts` に当たる。置き場所は `tests/` の下）: 起動の順は、(1) 8453・本番の束・本番の入口からの呼び出しを拒む、(2) 承認の記録を確かめる、(3) 数の記録を確かめる、(4) 鍵を読む、(5) transport を作る。**承認の記録**は、リポジトリに置く 1 つのファイル（P-T14c の承認の時に、範囲のファイルの sha256 と承認の日付を書く。今は「未承認」）。未承認の間は (2) で必ず拒む。**数の記録**は、立て直しをまたいで残るファイルで、購入の試み・買い手の署名・Router の署名・送信・gas の支出を別々に数え、それぞれの行いの直前に確かめる | `tests/` の下 | 未承認・sha256 の違い・範囲と設定の違い（chain・上流・受取先・額・アドレス）・数の上限・数の記録が読めない、のどれでも、鍵を読む前・transport を作る前に拒む（鍵と transport の口を記録つきの代わりで確かめる）。この段の間、入口は必ず (2) で止まる |
+| b5 | **買い手の実行の道具と照らし合わせ**: 公式の `@x402/fetch` 2.28.0 のままで、署名を返す形の入口に払う。1 件ごとに、買い手の支払いの取引・Router の証拠の行・発行・上流の領収・見届けの決着・facilitator の費用の記録と receipt を照らし合わせ、鍵・署名の値・注文の値を出さない記録を書く。止める条件（結果が不明、引退、食い違い、想定していない取引）で次を始めない | `tests/` の下 | 合成の chain の上で、b2 の 84532 の束と本物の核で、成功 1 件・facilitator の立て直しをはさむ 1 件・止める条件のそれぞれを通す |
+
+**設計のレビューを受けて決めたこと（v2。上の表より細かく、食い違う所はこちらが勝つ）**
+
+Codex の設計のレビュー（gpt-6.3-astra、2026-12-20）: 1 回目 **REVISE**（必須 5、推奨 4、細部 2）。2 回目 **REVISE**（必須 2: 数の記録の巻き戻しは見つけられないこと、購入そのものの承認。推奨 1: 置き場所の例外）。3 回目 **APPROVE**（必須なし、推奨なし、細部なし）。下に全て反映した。
+
+*b1（時刻の順の規則）*
+
+- **既存の試験の期待の例外**: 先頭の決まりの 4 つの場合の外だが、オーナーが承認した規則の変更（P-T13 の公開の条件の 2）そのものに当たる期待だけは直してよい。直すのは「高さ 1 つに 1 秒未満の、時刻が減らない組を拒む」ことを固定していた期待だけ。時刻が戻る組を拒む場合は残す。直した期待は 1 件ずつ記録する。
+- **失う守り**: 前の規則は、高さと時刻の進みが不自然に詰まった組（遠い block どうしを含む）も拒んでいた。新しい規則はそれを拒まない（実際の chain と合う形）。限界として記録する。
+- 足す試験: 同じ時刻が続く場合、離れた高さ、観測の順が逆の場合、authorization の有効な時間の境。確認の深さ 20 と、log の窓・見届けの遅れの公開の条件はそのまま。
+
+*b2（84532 の試験だけの道）*
+
+- 「引数 1 つ」ではなく、**試験だけの別の factory** にする。本番の関数の形（引数・戻り値）は変えない。中身は非公開の共通の実装で、本番の factory は 8453 の決まった値だけを渡す。
+- 試験の factory が受けるのは、**変えられない、辻褄の合った 84532 の設定 1 つだけ**（network・chain id・資産・domain・実装・network の表が 1 組）。network・上限・除外を別々に上書きする口は作らない。上限・gas の決まり・その digest・`coreFrameOf` の入力の検査・journal の再生の検査は本番と同じ。journal の印は、作る時と確かめる時で同じ資産を使う。
+- 試験の factory と 84532 の束は `tests/` の下に置く。`tools/`・`src/` からは、直接にも間接にも（re-export・動的な import を含む）届かない。
+- sabotage と拒否の試験（名前を付けて記録する）: 本番の呼び出しが env・コマンドの引数・枠の余分な欄で試験の道を選べない。network の混ざり・chain や資産や domain のすり替え・上限の引き上げ・network の表の食い違いを拒む。束をまたいだ journal の再生と、印だけを壊した journal を拒む。本番の実行ファイルの起動と `resolve`・`raise-cap` は、拒む時に鍵の読み取り・listen・送信が 0 回。
+
+*b3（本物の接続の部品）*
+
+- **既にある決まりとの関係**: 「P-T13 の承認まで、どの入口も本物の RPC の transport を作らない」は、本番の入口についてそのまま残る。例外は 1 つだけで、P-T14c の承認の記録がある時の、`tests/` の下の試験の入口による 84532 への接続。`tools/rails-entry.ts` の注記に、この例外を書き足す（ふるまいは変えない）。
+- 部品は `tools/` の下の、どの入口からも参照されない module（P-T13 で同じ部品を使うため）。**置き場所の例外**: 先頭の決まりは chain の読み取りの部品を `src/adapters/chain/` に置くが、facilitator の側の chain の読み取りと SDK の verify は、facilitator が自分のプロセスの中で使う部品で、今の testnet 用の同じ役の部品も `tools/evm-facilitator.ts` にある。facilitator の側の部品は `tools/` に置く（狭い例外）。Router の証拠の読み取りは今のまま `src/adapters/chain/` で、そこに足すのは https の transport をつなぐ所だけ。束の組み立てと実行ファイルへのつなぎは `tests/` の下。静的な守りは、新しい module の名前・re-export・動的な import・本番の入口からの到達を見る。
+- transport が拒む・守ること（1 つずつ別の試験）: https だけ。URL に認証の情報が無いこと。転送に従わない。どの層でも自動の再送をしない。答えは流しながら数えて、上限で切る。呼び出しの全体に期限。取り消せる。失敗と記録に URL と答えの本文を出さない。送信の後に答えが落ちた場合（届いたか分からない）は、再送せずに「分からない」を返す。
+
+*b4（試験の入口と、数の記録）*
+
+- **承認の記録**: リポジトリに置く決まった場所のファイル 1 つ。行いの種類ごと（接続・買い手の署名・Router の署名・送信・**購入そのもの**。入金は人が行うので記録だけ）に承認の有無を持つ。購入の承認は、接続・署名・送信の承認とは別に要り、無ければ鍵を読む前に拒む。承認された範囲は、起動の時に検査して、変えられない写しにする。
+- **起動の順**: (1) 8453・本番の束・本番の入口を拒む、(2) 承認の記録と範囲の sha256、(3) 範囲と設定（chain・上流の origin と path・offer・受取先・額・届け出たアドレス・RPC の事業者）の一致、(4) 数の記録、(5) 鍵を読み、鍵から求めたアドレスが届け出と同じことを確かめる、(6) transport を作る。子プロセスを直接に起動して承認を飛ばす道は、子の側でも拒む。
+- **RPC の事業者**: 承認された 2 つの事業者（host の一覧つき）を範囲に書き、送信用と証拠用が別の事業者であることを確かめる（host の名前が違うだけでは通さない）。
+- **数の記録（多くても 1 回）**: 1 つのプロセスだけが持つ（排他の lock。2 つ目の起動は拒む）。それぞれの行いの**前**に、試みの id つきの予約を、追記と fsync で残してから行う。行いの後に結果を残す。予約の後・結果の前に落ちた試みは、予約を残したまま「未決」として数え、照らし合わせが済むまで次を始めない。gas は、出ている予約を足して数える。成功の数（3）は試みの数（6）と別に数える。止めた状態は残り、再開には新しい承認の記録が要る。記録が無い（初期化していない）・壊れている・範囲の sha256 が違う時は拒む（行の鎖で、途中の書き換えと欠けを見つける）。**前提と限界**: 記録の置き場所は運用者が信頼できる手元の disk。そこを書き換えられる相手からは守らない。**前の正しい状態への巻き戻し（古い写しに戻すこと）は見つけられない**（最新の状態を指す、独立の残る参照を持たないため）。testnet の実行の限界として記録し、巻き戻しを見つけるとは言わない。chain の上の署名者の nonce と残高の照らし合わせ（b5）が、送信については独立の手がかりになる。
+- 試験: 同時の起動、それぞれの行いの前後での落ち方、上の全ての拒否。承認された枝は、差し込んだ合成の部品で通す（リポジトリの承認の記録は「未承認」のまま）。
+
+*b5（P-T14c の実行の道の全体と、照らし合わせ）*
+
+- **実行の道の組み立て**（P-T14c の承認を伺う前に、手元で通して示す）: 試験の入口が、84532 の network の表・本物の証拠の読み取り・見届け・承認された上流の一覧（署名を返す形の `handover.upstreams`）・普通の上流への transport（試験用の `dialForTest` を使わない）で、Router の子と facilitator を立てる。承認された path・offer・受取先・額に固定する。**知らせる origin**（https で loopback でない。mainnet の形の決まり）と、**listen する先・買い手が届く先**（loopback だけ）を分けて扱う。手元の通しでは、本物の RPC と本物の上流の代わりに、試験の中で立てる https の相手を、同じ transport の部品で読む。
+- **照らし合わせ**: 取引の hash・chain・authorization の同一性（署名者・nonce）・額・受取先・注文の対応で、買い手の側と上流の側の両方を結ぶ。見届けは確定（`finalized`）の決着まで。gas は、署名者の残高の減りと receipt と journal の 3 つを比べる。発行の**後**の facilitator の立て直し、同じ行いが 2 回起きないこと、開き直した後も照らし合わせが残ること。結びのそれぞれに、食い違わせる sabotage。
+
+*b4 のレビューを受けて足した決まり（2026-12-20。b4 の Codex の 1 回目: REVISE）*
+
+- **子の側の、1 回きりの許し**: Router の署名と facilitator の送信は子プロセスの中で起きるので、親（入口）が数を予約するだけでは上限を守れない。子の、署名の口（Router の上流への署名の capability）と送信の口（facilitator の chain io の送信）を `tests/live` の側で包み、**試みに結び付いた 1 回きりの許し**が無ければ署名も送信もしない。本番のコードは変えない（包むのは、試験の子が渡す部品）。
+- 許しは、親が数の記録に予約を残した**後**にだけ出す。1 つの許しは、試みの id・種類（Router の署名か送信か）・結び付ける値（上流の URL・offer・支払う側・額、送信なら gas の上限）を持ち、1 回使うと消える。違う値・2 回目・許しの無い行いは、子が拒む。
+- 親がいなくなった時（親のプロセスが終わった・lock を持っていない）は、残りの許しは無効。未決の予約がある間は、照らし合わせだけの起動を許し、新しい署名・送信・買い手の要求は受けない。
+- 購入は 1 件ずつ順に行う（同時に 2 件を進めない）。入口は、許しを出した試みの買い手の要求だけを通し、ほかの要求は Router に届く前に拒む。
+- **どれかの上限に達したら、新しい試みを始めない**（購入と成功だけでなく、買い手の署名・Router の署名・送信・gas のどれでも）。予約済みの試みを終えることは許す。gas の実費が予約を越えたら、実費を記録して止める。
+- 承認の確かめは、範囲のファイルを開く**前**に行う（未承認の間は、env が指すどのファイルも開かない）。承認の確かめは、組み立ての関数そのものの中に置き、差し替えた承認の記録を受ける口は、合成の部品だけを組む別の関数に分ける（本物の鍵・本物の transport に届く関数は、リポジトリの承認の記録だけを見る）。
+- 数の記録の排他は、道の名前ではなくファイルそのもの（inode）に対して取り、別名（symlink・hard link）と差し替えを拒む。読み直しと追記は同じ descriptor で行う。
+- 鍵のファイルは 1 回だけ開き、symlink と普通のファイルでないものを拒み、開いた descriptor で権限を確かめてから読む。
+
+**branch**: 先頭の決まりは I-1 の branch を指すが、その branch は PR 241 で main に入った。P-T14b は、文書の PR 242 の上に積んだ別の task の branch で行う（例外として記録）。
+
+**順**: b1 → b2 → b3 → b4 → b5。書き手は 1 人ずつ。b1 の後（本番のふるまいが変わるので単独で）、b2 の後、b3 の後、b4 と b5 の後に、それぞれ Codex のレビュー。最後に全体の試験と最終のレビュー。先頭の決まり（13〜17 行目）はそのまま守る。
+
+**この段で決めないこと**: P-T14c の範囲の値（承認の時に確定する）。本番の値。b3 の部品を本番の入口につなぐこと（P-T13）。
+
+## P-T14b の記録
+
+### b1（時刻の順の規則。2026-12-20）
+
+**Codex のレビュー**（gpt-6.3-astra、2026-12-20。差分と新しい試験）: **APPROVE WITH CHANGES**（必須なし、推奨 1、細部 2。全て反映）。reviewer は、かかわる 3 つの試験のファイルを自分で走らせ、336 件が通ることを確かめた。
+
+**変えたこと**: `tools/evm-facilitator.ts` の `chronological` の時刻の比べ方を 1 行だけ変えた。前は 番号 N < M に 時刻(M) ≥ 時刻(N) + (M − N)、今は 時刻(M) ≥ 時刻(N)（時刻は減らない）。同じ関数の、隣り合う block の親の hash の検査はそのまま。呼ぶ側は 2 つで、どちらも観測の帳簿（`ObservationLedger`）の中: `block`（1 つの判断の中の block の観測）と `ownBlock`（要求をまたいで覚える自分の receipt の block）。起動の復旧（`recoverAtStart`）と生きた束縛（送った process の `bindReceipt`）は、同じ帳簿の同じ 2 つの口を通る。残した検査: 同じ高さの block は全ての欄が同じ（`sameBlock`）、同じ hash は同じ高さ、隣り合う block の親の hash、authorization の有効な時間（`withinAuthorizationWindow`: `validAfter < 時刻 < validBefore`）、正規であることの検査（`blockAgreementOf`）。確認の深さ・予算の値・本番の 3 つの拒否は変えていない。
+
+**触ったファイル**: `tools/evm-facilitator.ts`（比べ方の 1 行と、その規則を説明する注記 2 か所。行の数は変えていないので、`src/shared/payment-reasons.ts` の行の番号の固定は直していない）、新規 `tests/unit/evm-facilitator-mainnet-block-order.test.ts`（帳簿の 2 つの口を直接に見る 33 件）、`tests/unit/evm-facilitator-mainnet-recovery.test.ts`（起動の復旧）、`tests/unit/evm-facilitator-mainnet-send.test.ts`（生きた束縛）、本書。合成の chain の fixture（`tests/fixtures/chain-rpc.ts`・`tests/fixtures/mainnet-shape-chain-server.ts`）は変えていない（同じ時刻の block は、試験の中で block の答えを差し替えて作った）。
+
+**足した試験**（先に書き、規則を変える前に、受ける側の 21 件が落ちることを確かめた。拒む側と有効な時間の境の試験は、変える前から通る）:
+
+- 帳簿（`block`・`ownBlock` のそれぞれ）: 続く block が同じ時刻、同じ時刻が 5 つずつ続く、離れた高さ（N と N+40）、観測の順が逆（高い block が先）を受ける。時刻が戻る組（隣・離れた高さ・観測の順が逆・同じ時刻の並びの中の 1 つ）、親の hash の違い（同じ時刻でも）、同じ高さで欄が違う、同じ hash が違う高さ、を拒む。要求をまたいだ場合と、並んだ 2 つの判断が戻す場合。
+- 起動の復旧: 自分の取引が N と N+1 で同じ時刻、N から頭まで全ての block が同じ時刻（自分の取引は N と N+1、N と N+3）を受ける。N+1・N+2・N+3 の時刻が N より前、finalized の頭の時刻が親より前、を拒む。
+- 生きた束縛: 同じ時刻の block（N、N+1、N+3）に 1 件ずつ載って全て 200、続く頭の block の時刻が 1 秒戻ると 500 `submission_unresolved`。N+1 の時刻が N より前は 500。同じ時刻でも親の hash が違えば 500。
+- authorization の有効な時間の境: `withinAuthorizationWindow` の両端（= は外、1 つ内側は内）。送った process で、正規の block の時刻が `validBefore − 1` なら 200、`validBefore` ちょうどなら 500。起動の復旧の境の試験は前からある（変えていない）。
+
+**期待を変えた既存の試験**（v2 の狭い例外: 「高さ 1 つに 1 秒未満の、時刻が減らない組を拒む」ことを固定していた期待だけ。4 件）:
+
+| ファイル | 試験 | 前の期待 | 今の期待 |
+|---|---|---|---|
+| `tests/unit/evm-facilitator-mainnet-recovery.test.ts` | 「自分の取引が block N と N+2 で %s」[N+2 の時刻が N と同じ] | 起動しない（`recovery_inconsistent`） | 起動する（どちらも `settled`） |
+| 同上 | 同じ試験 [N+2 の時刻が N + 1]（題の「間の block の分が足りない」を「高さ 2 つに 1 秒」に直した） | 起動しない（`recovery_inconsistent`） | 起動する（どちらも `settled`） |
+| 同上 | 「自分の成功の receipt が頭の 1 つ前、finalized の頭の時刻が%s → 起動しない…」[親と同じ]（表から外して、単独の試験「…finalized の頭の時刻が親と同じ → `settled`」にした） | 起動しない（`recovery_inconsistent`）、行 2 | 起動する（`settled` 1 行） |
+| `tests/unit/evm-facilitator-mainnet-send.test.ts` | 「1 件目が block N、2 件目が N+1 で %s」[N+1 の時刻が N と同じ] | 500、`settled` は 1 行 | 200、`settled` は 2 行 |
+
+同じ 3 つの表には、時刻が戻る行（N より 1 秒前・5 秒前、親より 1 秒前）を足した。前からある「親より前（−5 秒）」の行は、題を「親より 5 秒前」に変えただけで期待は同じ。N と N+2 の表は、受けた時に `settled` が 2 行・拒んだ時に journal が 3 行のままであることも見るようにした。
+
+**sabotage**: 時刻の比べ方を「いつも通る」にした版で、3 つのファイルの 336 件のうち 19 件が落ちた（帳簿の 10 件、起動の復旧の 6 件、生きた束縛の 3 件。全て時刻が戻る組を拒む試験）。戻して 336 件が通る。
+
+**試験の結果**: `tests/unit/evm-facilitator*.test.ts`・`tests/wire/mainnet-shape-*.test.ts`・`tests/wire/mainnet-recovery-only.test.ts`・`tests/unit/mainnet-*.test.ts`・`tests/unit/payment-reasons-pin.test.ts` で 38 ファイル・2,708 件が全て通る（変える前は 37 ファイル・2,661 件。差の 47 件は足した試験）。`npm run types` は通る。全体の試験（ほかのファイル）は、この小分けでは回していない。
+
+**失う守り（限界）**: 前の規則は、高さと時刻の進みが不自然に詰まった組（遠い block どうしを含む。たとえば N と N+40 が同じ時刻）も拒んでいた。新しい規則は、時刻が減らなければ受ける（実際の chain は 1 秒に 5 block で、この形が正しい）。高さの進みに対する時刻の進みの下限は、もう見ていない。
+
+**決めたこと**:
+
+- 「1 秒に高々 5 block」のような、新しい上限の規則は足さない（頼まれた範囲は「減らない」への置き換えだけ。chain の決まりが変われば、また本物の block を拒む）。
+- 規則の説明の注記は、行の数を変えない形で書き直した（行の番号の固定を動かさないため）。
+- 同じ時刻の block を作るための fixture の mode は足さなかった（試験の中の答えの差し替えで足りた）。
+
+**ほかに見つけた、block の間隔に依る所**（どれも変えていない）:
+
+- 「1 block に 1 秒以上」を求める検査は、`tools/evm-facilitator.ts`・`tools/evm-facilitator-mainnet.ts`・`src/` の中に、ほかには見つからなかった。Router の証拠の読み取り（`src/adapters/chain/evm-evidence-reader.ts:696`〜`697`）は、もう「時刻は減らない」の形。
+- `tests/fixtures/mainnet-shape-chain-server.ts:102`〜`109`: 注記が「block の時刻は親より厳しく後（facilitator の核の `chronological` が見る）」と書き、`stamp` が 1 block に 1 秒ずつ進める。今の規則では要らない前提だが、通しの試験の時間の組み立てに依るので残した（注記は古い）。`tests/fixtures/chain-rpc.ts:250` の既定も 1 block に 1 秒（`tests/wire/mainnet-recovery-only.test.ts:78`〜`104` の `stamp` も同じ）。
+- `tools/evm-facilitator.ts:3380`〜`3403`（`blockAtOrBefore`。testnet の形の照合 `reconcile` の、時刻から block を当てる探索）: 1 秒の前提は無い（最新と 100 前の block から間隔を測り、下限は 0.05 秒）。ただし 0.2 秒の block では、`RECONCILE_LOOKBACK_SECONDS`（3,600 秒。`tools/evm-facilitator.ts:134`）が約 18,000 block に当たり、`maxLogRange` ごとの読み取りの回数が増える。**本番の 8453 の道は、`reconcile` にも `blockAtOrBefore` にも届かない**（Codex の b1 のレビューで確認: 生きた決済は mainnet の枝で先に返り、起動は古い形の復旧を通らず、裏の復旧は Sepolia の network だけ）。P-T13 の本番には問題にならない。**b2 への持ち越し**: 84532 の枠を足すと、この裏の復旧（古い形で、mainnet の receipt の束縛を通らない）が 84532 で動きうる。b2 で、試験の道ではこの裏の復旧を動かさないことを決めて、試験で示す。
+- `sameBlock`（同じ高さの block の一致）は、取引の一覧・base fee・gas の欄を、両方の観測にある時だけ比べる（前からの形。「全ての欄が同じ」は、ある欄について）。
+- 証拠の窓と予算（`confirmations` 20・`budgetMs`・`searchReserveMs`・`logWindowBlocks`。`src/config-mainnet.ts`）は block の間隔に依るが、P-T13 の公開の条件の 4 と 5 のとおりで、ここでは触っていない（この節の最後の「P-T13 に持ち越すこと（まとめ）」の 2）。
+
+### b2（本物の核を 84532 の試験の束で動かす、試験だけの道。2026-12-20）
+
+Codex のレビューは親が回す（1 回目の結果と反映は、この節の終わり）。書き手は commit していない。
+
+**境界の形**: 核が「組」（network・chain id・資産・EIP-712 の domain・承認した実装・network の表の 6 つを 1 組）を、閉じた 2 つだけ持つ。
+
+- `tools/evm-facilitator.ts`: 本番の組 `PRODUCTION_KNOWN_CORE_FRAME`（`STAGE_A_APPROVED` と `KNOWN_NETWORKS` から作る）と、Base Sepolia の形の組（export しない定数。84532・その USDC・domain `USDC`/`2`・P-T14a で読んだ実装 `0xd74c…c5b5`・84532 の行だけを `mainnet` にした表）。`knownCoreFrameOf` が、渡された組を**値で**この 2 つと比べる: 凍った素の object で、欄はちょうど 6 つ（domain はちょうど 2 つ）、全ての欄と表の全ての行が同じ組がちょうど 1 つ。合えば、渡された object ではなく核の自分の組を使う。
+- 本番の入口 `createEvmFacilitator(options)` は引数も型も変えていない。中身は、私的な共通の実装 `createEvmFacilitatorOn(options, 本番の組)` を呼ぶ 1 行。組を受ける入口 `createEvmFacilitatorWithCoreFrame(options, 組)` は別の関数で、本番でない組は mainnet の形の枠と一緒の時だけ（枠なし・表の上書き `knownNetworks` は拒む）。
+- `tools/evm-facilitator-mainnet.ts`: 本番の入口 `createMainnetFacilitatorForTest`・`startMainnetFacilitatorForTest` は、引数を変えず、本番の組だけを渡す。組を受ける中継 `createMainnetFacilitatorWithCoreFrame`・`startMainnetFacilitatorWithCoreFrame` を足した。束の検査 `bundlePortOf` は、本番でない組では、束の network・chain id・資産・domain・実装が組と全て同じことも求める（違えば `mainnet_bundle_mismatch`、env を読む前）。停止中の道具（`resolve`・`raise-cap`）は組を受けず、いつも本番の組（84532 の束を拒む）。
+- `tests/fixtures/mainnet-shape-84532-factory.ts`（試験だけの factory）: 試験の束（`tests/fixtures/mainnet-shape-host.ts`）の値から凍った組を 1 つ作り、中継に渡す。factory は組の引数を取らない。束と核の定数は別々に書かれていて、核が値で突き合わせる。
+- env・コマンドの引数・要求の欄・枠の欄のどれも、組を選ばない（組は、呼ぶコードが関数で選ぶだけ）。組の定義から枠の検査までのコードに env・`process`・`argv` の読み取りが無いことを、静的な試験で固定した。
+
+**この形にした理由**: 頼まれた「受け入れられる形」（凍った組を値で閉じた 2 つと比べる核の内側の入口、本番の入口は本番の組だけ）のとおり。より厳しくした所は 3 つ: (1) 84532 の組の定数を export しない（`tools/` のほかの file から名前で取れない）、(2) 合った後は渡された object を捨てて核の自分の組を使う（後からの書き換えが効かない）、(3) `tests/` の factory が束から自分で組を作るので、束の値（とくに実装）が核の定数とずれると、起動の前に拒まれる。上限・gas の方針・方針の digest・`coreFrameOf` の入力の検査・journal の再生の検査は、どちらの組でも同じコードで、値は `STAGE_A_APPROVED` のまま（組に上限の欄は無く、余分な欄は拒む）。
+
+**b1 からの持ち越し（裏の復旧）**: 核の中で Base Sepolia の testnet の形の振る舞いに入る条件を、1 つの述語 `isLegacyGuarded`（枠が無い、かつ 84532）にまとめた。3 か所（保留の後の `scheduleRecovery`、verify の準備の条件、準備の口の一覧）がこれを使う。枠のある核は、84532 でも、起動の復旧（`recoverAtStart`）と receipt の結び付けだけで、裏の復帰・`reconcile` を通らない。testnet の形の settle の中の 1 か所（枠のある核は先に返るので届かない）は `isGuardedNetwork` のまま。
+
+**journal の印**: 印の期待の資産は組のもの（`known.frame.asset`。前は `STAGE_A_APPROVED.usdc.asset`）。作る時（意図の資産と印の照合）と確かめる時で同じ 1 つの値。本番の組では前と同じ値。
+
+**触ったファイル**:
+
+- `tools/evm-facilitator.ts`: 組と `knownCoreFrameOf`、`createEvmFacilitatorWithCoreFrame`、`isLegacyGuarded`、印の資産、`mainnetFrameLimitsOf`・`coreFrameOf` が組を受ける。
+- `tools/evm-facilitator-mainnet.ts`: 中継 2 つ、`bundlePortOf` の組の検査。
+- `src/shared/payment-reasons.ts`: `tools/evm-facilitator.ts` の行が増えたので、`REASON_EXCLUSIONS` の `self_facilitator` の 13 行の行の番号を直した（レビューの前は前半 +109・後半 +135、1 回目のレビューの直しの後は前半 +127・後半 +155。値・理由は変えていない。前のタスクと同じ直し方）。
+- `tests/fixtures/mainnet-shape-host.ts`: 84532 の束の `expectedImplementation` を、合成の値から P-T14a で読んだ `0xd74cc5d436923b8ba2c179b4bca2841d8a52c5b5` に替えた（`tests/wire/mainnet-recovery-only.test.ts` の合成の chain はこの定数を使うので、そのまま付いてくる）。
+- `tests/fixtures/mainnet-shape-real-facilitator-process.ts`: 束の選択が `84532` の時だけ factory で起動する（無指定・`8453` は前と同じ）。
+- `tests/fixtures/mainnet-shape-flow-harness.ts`: `startWorld(shape)`（既定は 8453）。`openOrder` が、提示の network・domain・資産を選んだ束と比べる（8453 の既存の試験にも資産の確かめが 1 つ足された。期待は変えていない）。
+- 新規: `tests/fixtures/mainnet-shape-84532-factory.ts`、`tests/fixtures/mainnet-shape-84532-rig.ts`（8453 の部品 `mainnet-send.ts` を 84532 の値で組む）、`tests/unit/mainnet-shape-84532-frame.test.ts`（106 件）、`tests/unit/mainnet-shape-84532-boundary.test.ts`（静的、6 件）、`tests/wire/mainnet-shape-84532-flow.test.ts`（実プロセス、3 件）。
+- 既存の試験の期待は 1 つも変えていない。既存の静的な守り（`tests/wire/mainnet-recovery-only.test.ts`・`tests/wire/mainnet-shape-flow.test.ts`）も変えていない。`src/deployment-constants.ts`・本番の束・本番の 3 つの拒否は触っていない。
+
+**足した試験**:
+
+- 84532 で動く（単体）: settle が 1 回だけ送り（chain id 84532、宛先は 84532 の USDC）、receipt を結び付けて 200。印は 84532 とその USDC。立て直しは起動の復旧で `settled`（`via: startup`）、送らない。8453 の核と、準備の口・verify・settle の読み取りの列・書き込みの列・RPC の列・log の列が同じ。zUSDC は `asset_not_in_table`。受信の上限は本番と同じ。
+- 84532 で動く（実プロセス。本物の facilitator の子 + 確かめる合成の chain + 通しの harness）: 購入 1 件（送信 1 回、journal は `gas_cap_init`・`submit_intent`・`submitted`・`settled`、見届けが確定で決着、正常に停止）。送った直後に SIGKILL → 立て直した核が起動の復旧で結び付ける（送信は 1 回のまま、`recovered` は `own: settled` の 1 件、古い形の log は 0）、次の購入は通る。
+- 裏の復旧が動かない: 保留になった 84532 の核は 15 秒の timer を仕掛けない。捕まえた timer を全て鳴らし、古い照合なら解ける chain にしても、読み取り・行・log は増えず保留のまま。
+- 組の拒否（29 通り × 核と入口）: 余分な欄（上限・gas・除外・本番の印）、欄の欠け、凍っていない、network の混ざり、chain・資産・domain・実装のすり替え、表の食い違い（本番の表・ほかの行・資産の domain・空・凍っていない写し）、本番の値に 84532 の表、getter、class の instance。入口は env・transport・lock・journal・listen に触れない。
+- 束と組の食い違い（13 通り）: 8453 の束、値のすり替え、上限・gas の引き上げ → `mainnet_bundle_mismatch`。env の network の混ざり → 鍵を読む前に `mainnet_mixed_with_testnet`。chain のすり替え → `preflight_chain_id`、実装のすり替え → `preflight_implementation`。
+- 本番の道: `createMainnetFacilitatorForTest`・`startMainnetFacilitatorForTest`・`resolve`・`raise-cap`・`runMainnetToolCli` に 84532 の束 → `mainnet_bundle_mismatch`（鍵の読み取り 0・listen 0・送信 0・journal と控えは変わらない）。2 つ目の引数・余分な欄・env の名前・コマンドの引数で組を選べない。testnet の実行ファイルは mainnet の形の env を鍵の前に拒む。本物の facilitator の試験の入口に 84532 と本番の束 → 本番の拒否。
+- journal: 束をまたいだ再生は両方の向きで `journal_network_mismatch`（行は増えない）。ファイルの journal も束をまたいで読めない。印だけを壊した 84532 の journal（資産が 8453 の USDC・別の address・方針・配置の id）→ `journal_mark_mismatch`。逆（8453 の journal で印の資産だけ 84532）も拒む。
+- 静的: `tools/`・`src/` の全ての file から、静的な import・re-export・動的な import を辿っても factory・84532 の部品・84532 の束に着かない（`tools/` が import する `tests/fixtures/` の先も辿る）。文字列でない動的な import は無い。名前も無い。中継の呼び出しは決めた場所だけ。84532 の実装の値は核の 1 か所だけで、export されない。
+
+**sabotage**（1 つずつ外して、落ちる試験を確かめ、戻した。全て戻した後に全体が通る）:
+
+| 名前 | 外した守り | 落ちた試験 |
+|---|---|---|
+| S1 legacy-gate | `isLegacyGuarded` を `isGuardedNetwork` だけに | 2 件（裏の復帰の timer、8453 と同じふるまい） |
+| S2 mark-asset | 印の資産を `STAGE_A_APPROVED` に戻す | 8 件（単体 6、実プロセス 2） |
+| S3 frame-table | 組の表の比べ | 10 件 |
+| S4 frame-implementation | 組の実装の比べ | 4 件 |
+| S5 frame-asset | 組の資産の比べ | 6 件 |
+| S6 frame-network-chainid | 組の network と chain id の比べ | 6 件 |
+| S7 frame-domain | 組の domain の比べ | 4 件 |
+| S8 frame-extra-keys | 欄がちょうどであること | 10 件 |
+| S9 frame-frozen-plain | 凍った素の object であること | 6 件 |
+| S10 nonproduction-needs-frame | 本番でない組は枠と一緒・表の上書きなし | 1 件 |
+| S11 core-excluded | 核の `known.excluded` の検査 | **0 件**（下の限界） |
+| S12 bundle-equals-frame | `bundlePortOf` の、束と組が同じこと | 3 件 |
+| S13 production-picks-frame | 本番の入口と道具が、束の network で組を選ぶ | 8 件（本番の道の 7 件と静的 1 件） |
+| S14 static-import | `tools/demo-mcp.ts` が factory を import | 静的 2 件（到達・名前） |
+| S15 static-reexport | `tests/fixtures/loopback.ts`（`tools/` が import する）が factory を re-export | 静的 1 件（到達） |
+| S16 static-dynamic-import | 同じ file が factory を動的に import | 静的 1 件（到達） |
+
+**試験の結果**: 指定の組（`tests/unit/evm-facilitator*.test.ts`・`tests/wire/mainnet-shape-*.test.ts`・`tests/wire/mainnet-recovery-only.test.ts`・`tests/unit/mainnet-*.test.ts`・`tests/unit/payment-reasons-pin.test.ts`・`tests/unit/config-golden.test.ts`）で 42 ファイル・2,835 件が全て通る（うち足した 3 ファイルが 115 件）。`npm run types` は通る。全体の試験（ほかのファイル）は回していない。
+
+**決めたこと**:
+
+- 停止中の道具（`resolve`・`raise-cap`）は本番の組だけ。84532 の journal を道具で直す道は作らない（頼まれた「84532 の束を拒む」のとおり）。
+- 束と組が同じことの検査は、本番でない組だけ。本番の組の束の検査は、前と同じ式のまま（ふるまいを変えない）。
+- 実プロセスの fixture は、束の選択が `84532` と明示された時だけ factory を使う。
+- 核は、枠のある時に 84532 の表の行のうち x402 で受ける資産（USDC）だけを受ける（表の決まりのまま。コードは足していない）。
+
+**限界**:
+
+- 手順: 実装を先に書き、試験を後から書いた（頼まれた順は試験が先）。試験が守りを見ていることは、上の sabotage で示した。
+- 84532 の値（address 2 つと domain）は、閉じた組の定数として `tools/evm-facilitator.ts` に入った。`tools/` に 84532 を mainnet の形で動かすコードが在ること自体は、この形の前提。
+- 組を受ける中継 3 つは `tools/` の export。同じ process の中のコードは、84532 の組と同じ値の凍った object を自分で作って呼べる。これを止めるのは静的な試験（`tools/`・`src/` に呼び出しと名前が無いこと）だけで、実行時の守りではない。本番の実行ファイル・道具は中継を呼ばない。
+- S11: 核の `known.excluded` の検査は、どの試験でも落とせなかった。本番の組の network は 8453 に固定で除外に当たらず、84532 の組の除外は 84532 を含まないので、今の 2 つの組では届かない守り（b2 の前の `SELF_FACILITATOR_NETWORKS.has` も同じく届かなかった）。残してある。
+- getter の欄の検査も、単独では落とせない（getter を呼ばずに値を読むので、外しても値が合わず拒まれる）。
+- 静的な試験の import の辿りは、正規表現で読む（TypeScript の構文木ではない）。相対の指定と文字列の literal だけを辿る。文字列でない動的な import・`require` が `tools/`・`src/` に無いことは別に確かめている。子プロセスの script の名前は、名前の検査で見る。
+- 実プロセスの立て直しの試験は、送信の後・答えの前の 1 つの止まり方だけ。ほかの止まり方は単体（8453 の部品と同じ核）に依る。
+- 本物の Base Sepolia の RPC には 1 度も触れていない（全て loopback の合成の相手）。実装の値は P-T14a の読み取りの記録に依る。
+
+**Codex のレビュー 1 回目**（gpt-6.3-astra、2026-12-20。親が回した）: **APPROVE WITH CHANGES**（必須なし、推奨 3、細部 4。全て反映）。reviewer は試験を走らせていない（2,835 件は書き手の報告）。結論の要点: 本番の 8453 のふるまいに機能の違いは見つからない、本番の入口から 84532 の組に届く道は無い、本番の 3 つの拒否は残っている、既存の期待は弱めていない。reviewer の所見として、より強い形は「84532 の組と中継を含まない本番の build と、それを足す試験用の入口を分けること」（この小分けではやっていない。限界の 3 つ目のとおり）。
+
+反映したこと（今回は試験を先に書いた。下の「先に落ちた」は、直す前に落ちることを確かめた試験）:
+
+| 指摘 | 直したこと | 試験 |
+|---|---|---|
+| 推奨 1: 凍った `Set` は中身を変えられる | `KnownCoreFrame.excluded` を凍った配列にした（`includes` で見る。本番の組も `SELF_FACILITATOR_NETWORKS` の写し） | 先に落ちた: 「返る組の除外は変えられない…」（配列・凍っている・`push`/`splice`/代入が投げる・`add`/`delete`/`clear` が無い・組と中の値も凍っている） |
+| 推奨 2: 中継が `options.frame`・`options.knownNetworks` を 2 度読む | `createEvmFacilitatorWithCoreFrame` が選択肢を 1 度だけ写し（`{ ...options }`）、写しを確かめて、写しを核に渡す。本番の入口 `createEvmFacilitator` は変えていない | 先に落ちた: 「中継は枠と表の上書きを 1 度だけ読み…」（2 度目に違う値を返す accessor の 4 通り。読みは 1 回ずつ） |
+| 推奨 3: 本番の実行ファイルそのものの子プロセスの試験が無い。fixture の試験の題が言い過ぎ | 子プロセスの試験を 8 件足した: `tools/evm-facilitator-mainnet.ts` の `resolve`・`raise-cap`（env だけ、引数でも 84532 を名指し）・道具の名前なし・`start`、起動の実行ファイル `tools/evm-facilitator.ts`（testnet の env あり・なし）。84532 の journal と控え、84532 を選ぶ env、数えるだけの loopback の RPC を置き、終了 1・stderr は本番の拒否の 1 行だけ・stdout は空・directory の file の名前と中身が前後で同じ（lock を作らない）・RPC への接続 0 を見る。fixture の試験は、題と注記を「試験の入口は束を選ぶ env を先に読む。見ているのはその後の本番の拒否」に直した | 直す前から通る（前からある拒否を見る試験） |
+| 細部: 表の行の検査 | 強めて、注記にも書いた: 表の行は素の値だけ（`isPlainData`。getter・class の instance・関数を、getter を呼ばずに拒む）。行が深く凍っていることは求めない（合った後は核の自分の表を使う） | 先に落ちた: 「表の行は、素の値だけ…」（getter の行・instance の行・`toJSON` の行。getter の呼び出し 0） |
+| 細部: S11 | 核の `known.excluded` の検査は残した。どちらの組も、自分の選ぶ network を除外していないことを試験で固定した（上の除外の試験の中） | 同上 |
+| 細部: domain だけの食い違い、束をまたぐ journal の試験 | domain だけをすり替えた chain の試験を足した（`preflight_domain`）。束をまたぐ試験は、実際に 1 件を決済し終えた journal（印・意図・`submitted`・`settled`）を両方の束で作り、両方の向きで `journal_network_mismatch` ちょうどを見る形に直した（自分の束では開ける対照つき） | domain の試験は直す前から通る |
+| 細部: 文字列でない動的な import の検査 | `tools/`・`src/` から辿って届く全ての file（`tests/fixtures/` の中も）に広げた。辿りは正規表現のまま | 直す前から通る（該当なし） |
+
+行の番号の固定は、もう 1 度直した（b2 の全体で、前半 +127、後半 +155）。sabotage の表は 1 回目のレビューの前のもの（S1〜S16 は、この直しの後には回し直していない）。試験の数は、足した 3 ファイルで 127 件（単体 110、静的 6、実プロセス 11）。
+
+**1 回目のレビューの後の試験の結果**: 同じ指定の組で 42 ファイル・2,847 件が全て通る（前の 2,835 件に、足した 12 件）。`npm run types` は通る。
+
+**b2 の Codex の 2 回目のレビュー**（gpt-6.3-astra、2026-12-20）: **APPROVE**（必須なし、推奨なし、細部なし。1 回目の 7 件は全て閉じた）。controller が同じ試験の組を自分で走らせた: 42 ファイル、2,847 件が通り、落ちたものは 0 件。`npm run types` は通る。**P-T13 への持ち越し**（reviewer の案）: 本番用の組み立てから Sepolia の枠と relay の口を外す形にするかを、本番の拒否を外す前に決める（この節の最後の「P-T13 に持ち越すこと（まとめ）」の 1 と 6）。
+
+### b3（本物の接続の部品。どの入口からも使わない library。2026-12-20）
+
+**作ったもの**（3 つの module。`tools/`・`src/` のどの file も import しない。import するのは `tests/` の下だけ。本物の host には 1 度も触れていない）:
+
+| module | 役割と約束 |
+|---|---|
+| `src/adapters/chain/https-json-rpc.ts` | https の JSON-RPC の transport（`createHttpsJsonRpcTransport({ url, guarded, context, deadlineMs, maxResponseBytes })` → `{ send(body, signal) }`。証拠の読み取りの transport と同じ形なので、facilitator の送る口・読む口にも、Router の証拠の読み手にも渡せる）。既にある守り（`createGuardedTransport`、`readBoundedBody`）の上に作り、守りを写していない。https だけ（ほかの scheme は作る時に断る）。userinfo のある URL は作る時に断る。転送に従わない（3xx は失敗）。再送しない（1 回の呼び出しで HTTP の要求は 1 回。421 の送り直しも無い）。答えの本文は流しながら数え、上限を越えたら切る。期限は 1 回の呼び出しの全体（名前解決・接続・header・本文）に 1 つで、呼ぶ側が取り消せる。失敗は `HttpsJsonRpcError`（文は `https json-rpc <符号>` の決まった 1 つ、`cause` なし。URL・答えの本文を持たない）。符号: `request_refused`・`not_sent`・`cancelled`・`deadline_exceeded`・`outcome_unknown`・`http_status`・`response_too_large`・`malformed_response`。欄 `delivery` は `not_sent`（送っていないと言える）か `maybe_delivered`（届いたかもしれない）。JSON でない答え・id の違う答え・batch の答えは `malformed_response`。要求の側も、1 つの JSON-RPC 2.0 の要求（batch・通知でない）だけを送る |
+| `src/adapters/chain/evm-evidence-https.ts` | `httpsEvidenceRpcTransport(rpc)`。上の transport の失敗を、証拠の読み手が既に知っている 2 つの例外（`EvidenceResponseTooLargeError`、`EvidenceTransportError`）に写すだけ。証拠の読み手（`evm-evidence-reader.ts`）は 1 文字も変えていない |
+| `tools/evm-facilitator-mainnet-chain-io.ts` | facilitator の本物の chain の読み取り（`mainnetChainIoOf({ maxLogRange })` → 核の `chainIoOf`）。network ごとの定数を持たない（chain id は `eip155:<数>` から読む。8453 の組でも 84532 の組でも同じコード）。chain の読み取り（生の JSON-RPC を 1 回ずつ）、x402 の SDK の verify（`@x402/evm` 2.28.0 の `ExactEvmScheme`）、`feesPerGas` の見積もり。viem の client は再送 0 回・CCIP の読み取りは無効・batch なし。SDK に渡す signer の送る関数は呼ばれたら落とす |
+
+試験の CA を信じる口は、既にある `createGuardedTransport` の試験用の引数（`tls.ca`・`lookup`・`dialForTest`）だけ。3 つの module は env・`process`・引数を読まず、CA を受け取る引数を持たない（試験で固定）。loopback を許す transport と、名前解決に期限の無い transport は、作る時に断る（`transport_policy`）。
+
+**触った file**: 上の 3 つ（新規）。`tools/rails-entry.ts`（注記だけ。`mainnetRouterProcessCapabilitiesOf` の「実際の RPC への transport は、P-T13 の承認まで、どの入口も作らない」に、設計の例外 1 つ = P-T14c の承認の記録がある時の `tests/` の下の試験の入口による 84532 への接続、を書き足した。ふるまいは変えていない）。試験: `tests/wire/mainnet-https-json-rpc.test.ts`（90 件）、`tests/wire/mainnet-chain-io-https.test.ts`（71 件）、`tests/unit/mainnet-real-connection-boundary.test.ts`（6 件）、fixture `tests/fixtures/mainnet-shape-https-front.ts`（合成の chain の前に置く loopback の https の口。要求を数え、SDK の読み取り = `eth_getCode`・`transferWithAuthorization` の simulate・Multicall3 の診断、に検証つきで答える）。この文書の「### b3」。既にある試験の期待は変えていない。`tools/evm-facilitator.ts` は触っていないので、`payment-reasons-pin` の行の番号は直していない。
+
+**SDK の verify と、引き渡しの印のある offer**: 本物の `ExactEvmScheme.verify` は、`extra.entry = "handover"` を持つ offer への正しい署名の EIP-3009 の authorization を**受ける**（`isValid: true` と payer。両方の組の形で確かめた。読み取りは `eth_getCode` 3 回と `eth_call` 1 回）。SDK が `extra` から読むのは `name` と `version` だけで（`node_modules/@x402/evm/dist/esm/exact/facilitator/index.mjs:101-110`）、`entry` は見ない。断ることを確かめたもの: 違う chain（部品が SDK の前に断る。署名だけが違う chain のものは SDK が `invalid_exact_evm_signature`）、違う contract（署名の domain が違う。code の無い asset も）、違う額、違う宛先、期限切れ、まだ有効でない窓、使った nonce（1 回目を本物の送信の口で合成の chain に載せた後の 2 回目）、残高の不足。
+
+**SDK で見つけたこと（部品の側で受けた）**:
+
+- SDK は資産の code の確かめを先に始め（`index.mjs:140` の `startAssetContractCheck`、`chunk-BPTXPSEK.mjs:69-117`）、署名や額で先に断るとその結果を待たない。読み取りが落ちると、誰も受けない reject が残る。facilitator の実行ファイルは受けられない reject で終了する（`tools/evm-facilitator.ts`・`tools/evm-facilitator-mainnet.ts` の `unhandledRejection`）ので、RPC の一時の不調で process が落ち得た。最初の試験の実行で 4 件出て分かった。
+- SDK は、届かなかった読み取りを自分で飲み込んで「無効」と答える所がある（支払う人の code が読めない → 署名が無効、simulate が届かない → simulate の失敗）。
+- 直し: 部品は 1 回の verify の読み取りを見張り、届かなかった読み取りが 1 つでもあれば、SDK の答えに関わらず `verify_unavailable` を投げる（届かないことを「無効」とも「有効」とも読まない）。node が error で答えた読み取り（revert など）は SDK の判断のまま。SDK に渡す `getCode` は失敗しても reject しない（印を立てて `undefined`）。試験: 「読み取りが落ちる間の verify…」（受けられない reject が 0 件）、「simulate の読み取りだけが届かない時も…」。
+- SDK は資産の code の結果を process の中に 15 分覚える（`DEFAULT_ASSET_CONTRACT_CACHE_TTL_MS`）。試験は `resetAssetContractCache` で消している。
+
+**決めたこと**:
+
+- 置き場所: transport と証拠のつなぎは `src/adapters/chain/`（証拠の読み手の隣）、facilitator の読み取りは `tools/`（指示のとおり独立の module）。
+- transport は `GuardedTransport` を受け取る（自分では作らない）。宛先の判定・名前解決の固定・転送の拒否・421 の送り直しの拒否は、既にある守り A のもの。
+- `not_sent` は、守り A が「要求の前」と言える符号（宛先の拒否・名前解決の失敗・接続の失敗・入口の拒否）の時だけ。それ以外の失敗は、届いたかもしれない側に倒す。接続の途中で期限・取り消しが来た時も `maybe_delivered`（送っていないと証明できない）。
+- 3xx は `outcome_unknown` になる（`redirect: "error"` の下では、fetch の失敗が転送か切断かを見分けられない。転送先には 1 回も届かない）。
+- 生の取引の送信は、核の送る口（`mainnetSendOf`）がこの transport を直接呼ぶ。viem を通る送信の道は作っていない。部品に送る関数は無い。mainnet の核が使わない `estimateTransferGas`・`waitForReceipt` は `unsupported` で断る。**（この文は b3 の時点の記録。今は違う: `estimateTransferGas` は b5 で実装した（決済が使う）。`unsupported` のままなのは `waitForReceipt` だけ。直した所は「b5」の節の、本番のファイルの変更の記録。）**
+- `feesPerGas` は、最新の block の `baseFeePerGas` × 1.2 ＋ `eth_maxPriorityFeePerGas`（要求 2 回。`eth_gasPrice` への切り替えは無い。どちらかが読めなければ失敗）。
+- 読み取りの形の崩れは、核が分類する欄（`authorizationState`・`blockNumber`・`blockTimestamp`・`logs`）では核に渡し（無い → null、崩れ → 核が「食い違い」と読む値）、ほかは `malformed_answer` で落とす。
+- node の error の `data` は上に渡さない（文も渡さない。符号の数だけ）。
+
+**sabotage**（守りを 1 つずつ外し、落ちる試験を見て、戻した。`src/net/guarded-fetch.ts` に入れた 2 つも戻し、差分が無いことを確かめた）:
+
+| 記号 | 外したもの | 落ちた試験 |
+|---|---|---|
+| S1 | https だけ、の検査 | 6 件（「http / ws / wss / ftp / file / 大文字の HTTP の URL は作る時に断る」） |
+| S2 | userinfo の検査 | 3 件（「user と password / user だけ / password だけ のある URL は作る時に断る」） |
+| S3 | 受け取る transport の検査 | 2 件（「loopback を許す transport は受けない」「名前解決に期限の無い transport は受けない」） |
+| S4 | 転送に従わない（守り A の `redirect: "error"` を `follow` に。守り A はもう 1 つ、2 回目の dispatch の拒否でも止めるので、両方を外した） | 7 件（「301 / 302 / 303 / 307 / 308 の答えは失敗…」「同じ host の別の path への転送にも従わない」「421 → 要求は 1 回」）。`redirect` だけを外した時は 0 件（2 回目の dispatch の拒否が止める） |
+| S5 | 再送しない（部品に、失敗と 5xx で 1 回送り直す道を足した） | 13 件（「500 / 502 / 503 と Retry-After → 要求は 1 回」「要求を読んだ後に接続を切る → 要求は 1 回」「接続が 1 回目に拒まれても、つなぎ直さない」ほか） |
+| S5b | 421 の送り直しの拒否（守り A） | 1 件（「421（fetch の標準は新しい接続で送り直す） → 要求は 1 回」） |
+| S6 | 本文の上限 | 4 件（「Content-Length が上限を越える答えは…」「長さを言わずに流れ続ける答えは…」「上限ちょうどの答えは通る。1 バイト越えると断る」ほか） |
+| S7 | 全体の期限 | 7 件（「header が来ない / header の後に本文が止まる / 本文が少しずつ届き続けても / 接続が終わらない / 名前解決が終わらない → 期限で切る」ほか） |
+| S8 | 呼ぶ側の取り消し | 2 件（「呼ぶ側が途中で取り消す → すぐに `cancelled`」「本文を読んでいる途中の取り消しも効く」） |
+| S9a | 失敗の値に URL を持たせた | 7 件（「どの失敗の値にも、どの記録にも、URL の秘密の部分・host・答えの本文が無い」「失敗の文は符号ごとに決まった 1 つ」ほか） |
+| S9b | 失敗の値に答えの本文と `cause` を持たせた | 2 件（同じ秘密の試験ほか） |
+| S10a | 送る前の失敗を「分からない」にした | 8 件（「つながらない / 名前が引けない / 宛先が内部のアドレス / 宛先が loopback → `not_sent`」「証明書の名前が違う相手…」ほか） |
+| S10b | 送った後の失敗を「送っていない」にした | 12 件（「要求を読んだ後に接続が切れる → `outcome_unknown`…再送しない」ほか） |
+| S11 | 答えの id の検査 | 5 件（「id の違う答え（別の番号 / 同じ数字の文字列 / null / 無い）」ほか） |
+| S12 | batch の答えを通した | 4 件（「batch の答え（正しい答え 1 つの配列 / 空の配列 / 2 つの答えの配列）」ほか） |
+| S13 | JSON でない答えを通した | 6 件（「JSON でない / 空 / 途中で切れた JSON / UTF-8 でない → `malformed_response`」ほか） |
+| S14 | HTTP の status の検査 | 8 件（「200 でない答えは `http_status`」ほか） |
+| S15 | 要求の形の検査と、始める前の取り消し | 7 件（「batch の要求 / JSON でない要求 / id の無い要求 / … は送らない」「始める前に取り消されていれば、何も送らない」） |
+| C1 | viem の再送 0 回（3 回に） | 6 件（両方の組で「viem の client は再送しない…」ほか 2 つ） |
+| C2 | 届かなかった読み取りの印を見ない | 4 件（両方の組で「読み取りが落ちる間の verify…」「simulate の読み取りだけが届かない時も…」） |
+| C3 | `getCode` が reject する形に戻した | 2 件（「読み取りが落ちる間の verify…」。受けられない reject が出る） |
+| C4 | network の食い違いの検査 | 2 件（「違う chain の offer…は、SDK に渡す前に断る（読み取り 0 回）」） |
+| C5 | CCIP の読み取りの無効（と、error の `data` を上に渡す形） | 2 件（「simulate の revert が外の URL を名指しても…外へは 1 回も出ない」）。`data` だけを渡して `ccipRead: false` を残した時は 0 件（どちらか 1 つで止まる。守りは 2 つとも残してある） |
+| B1 | `tools/` の入口に部品の re-export を足した | 3 件（「import の到達…」「部品どうしの import は、決めた辺だけ…」「名前…」） |
+| B2 | `tools/` が import する `tests/fixtures/loopback.ts` に、部品への動的な import を足した | 1 件（「import の到達…」） |
+| B3 | `src/` の file に部品の静的な import（型だけ）を足した | 3 件（B1 と同じ 3 つ） |
+
+**試験の結果**: 足した 3 ファイルで 167 件（transport 90、chain の読み取り 71、静的 6）。指定の組（足した 3 ファイル ＋ `tests/unit/evm-facilitator*.test.ts`・`tests/wire/mainnet-shape-*.test.ts`・`tests/wire/mainnet-recovery-only.test.ts`・`tests/unit/mainnet-*.test.ts`・`tests/unit/payment-reasons-pin.test.ts`・`tests/wire/guarded-transport.test.ts`）に `no-direct-fetch`・`dynamic-wiring`・`dependency-direction` を足して、48 ファイル・3,054 件のうち 3,051 件が通る。落ちる 3 件は前からの T-A5・T-A6・T-A8（この Mac に 127.0.0.2 が無い）。受けられない reject は 0 件。`npm run types` は通る。
+
+**限界と、確かめていないこと**:
+
+- 本物の RPC には 1 度も触れていない。相手は全て loopback の合成の口（試験の CA の https）。本物の node の答えの形・速さ・上限は P-T14c で初めて見る。
+- 本物の核（`createEvmFacilitator` の mainnet の形）と、この読み取りの部品をつないだ通しの試験は無い（b4・b5 の範囲）。ここで見たのは、部品の単体と、SDK の verify、核の送る口と同じ形の生の送信が transport を 1 回で通ること。
+- SDK の読み取りに答える fixture の口（simulate・Multicall3）は、この試験のために書いた検証で、本物の USDC の contract ではない。SDK の読み取りの並びが変われば（SDK の版を上げた時）、fixture も読み直しが要る。
+- 試験は実装と一緒に書いた（先に落ちることを 1 件ずつは見ていない）。試験が守りを見ていることは、上の sabotage で確かめた。
+- 期限の上限は 10 分、本文の上限は 64 MiB まで（作る時に断る）。実際に使う値は、使う側（b4・P-T13）が決める。
+- 静的な試験の import の辿りは、b2 と同じく正規表現で読む。
+- 3 つの module は export なので、同じ process の中のコードは import すれば使える。止めているのは静的な試験だけで、実行時の守りではない（b2 の中継と同じ）。
+
+**Codex のレビュー 1 回目**（gpt-6.3-astra、2026-12-20。親が回した）: **REVISE**（必須 2、推奨 2、細部 1。全て反映）。reviewer は試験を走らせていない。ほかの所見: transport の守り・再送なし・「分からない」の倒し方・chain の読み取りの形・SDK の試験・入口からの隔離・公開物に秘密が無いことは、読んだ範囲で問題なし。`src/net/guarded-fetch.ts` は変えていない。
+
+反映したこと（試験を先に書き、直す前に落ちることを確かめた。「先に落ちた」はその試験）:
+
+| 指摘 | 直したこと | 試験 |
+|---|---|---|
+| 必須 1: 形の違う RPC の答えが「有効」になる（viem は、出力の無い関数の `eth_call` の `null`・`false` を成功と読む。`eth_getCode` の `true` は「code がある」になり、SDK の 15 分の覚えに入る） | viem の client の下で、答えの形を先に確かめる（`checkedCallOf`。`eth_call`・`eth_getCode` は偶数桁の hex、`eth_blockNumber`・`eth_chainId`・`eth_getBalance` は数量、`eth_sendRawTransaction` は 32 バイトの hash）。形の違う答えは `malformed_answer` で、viem に渡らない。verify の中では「読めなかった読み取り」に数えるので `verify_unavailable`。表に無い方法は、要求を出さずに `unsupported`。核の読み取り（`readerOf`）は、もとから 1 つずつ形を確かめている（形の違う答えは、核に「食い違い」の印で渡すか `malformed_answer`。肯定の値にならない）ので変えていない | 先に落ちた: 「simulate（`eth_call`）の形の違う答え … は「verify が読めない」。有効にしない」（10 通り × 2 つの組）、「`eth_getCode` の形の違う答え … 覚えにも入らない」（9 通り × 2。次の verify が code の無い答えで断られることで、覚えに入っていないことを見る）、「viem の client に渡す前に、答えの形を確かめる…」 |
+| 必須 2: 送った後の取り消しが `not_sent` になり得る（呼ぶ側の取り消しの理由が `ECONNREFUSED` を名乗ると、守り A が「接続の失敗」と分類する） | 取り消し・期限を、送る前の分類より先に見る。下の層には自分の signal を渡し、止める理由は決まった値だけ（呼ぶ側の理由を渡さない） | 先に落ちた: 「相手が POST を受け取った後の取り消しは、取り消しの理由が ECONNREFUSED / EHOSTUNREACH を名乗っても `not_sent` にならない」（ENOTFOUND・ECONNRESET は直す前から通る）、「取り消しの理由は、下の層に渡さない…」、「取り消された後に下の層が「接続の失敗」と言っても、取り消しを先に見る…」 |
+| 推奨 3: SDK が先に答えた後で落ちる読み取りを数えられない | 1 回の verify で始めた読み取りを全て覚え、SDK が答えた（か投げた）後に、全て終わるのを待ってから印を見る。「読めなかった読み取りが 1 つでもあれば `verify_unavailable`」が、遅れて落ちる読み取りにも成り立つ。待つ時間は transport の期限で限られる | 先に落ちた: 「資産の code の読み取りだけが遅れて落ちる時…」（受けられない reject も 0 件） |
+| 推奨 4: 期限が、読み終えた後の同期の処理を覆わない | 経過の時間（単調な時計）を、復号と JSON の読み取りの後・成功を返す前に見る。期限は `AbortSignal.timeout` をやめ、自分の timer と経過の時間の両方で見る | 先に落ちた: 「期限は、答えを読み終えた後の処理も覆う…」 |
+| 細部 5: 重なった守りを 1 つずつ固定する | 設定の値で見る試験を足した: 部品の出す fetch の `redirect: "error"`、viem の client の `ccipRead: false`・再送 0 回 | 直す前から通る。1 つずつ外すと落ちることを確かめた（`redirect` だけ → 1 件、`ccipRead` だけ → 1 件。前の表の S4・C5 の「単独では 0 件」は、これで閉じた） |
+
+直しの後の、変わった約束: 送る前の失敗（`not_sent`）は、取り消しも期限も起きていない時だけ。期限を過ぎて分かった失敗は、送る前のものでも `deadline_exceeded`（届いたかもしれない側）。sabotage の表（S1〜S15、C1〜C5、B1〜B3）は 1 回目のレビューの前のもので、この直しの後には回し直していない。
+
+**1 回目のレビューの後の試験の結果**: 足した 3 ファイルで 217 件（transport 98、chain の読み取り 113、静的 6）。同じ指定の組で 48 ファイル・3,104 件のうち 3,101 件が通る（落ちる 3 件は前からの T-A5・T-A6・T-A8）。受けられない reject は 0 件。`npm run types` は通る。
+
+**Codex のレビュー 2 回目**（gpt-6.3-astra、2026-12-20。親が回した）: **REVISE**（1 回目の 5 件のうち、取り消し・期限・設定の固定の 3 件は閉じた。答えの形の検査と、読み取りを待つ所の 2 件が一部残った）。reviewer は試験を走らせていない。reviewer の所見: `0x` の答えそのものは正しい（SDK は simulate の前に資産の code を確かめる）。核は EIP-6492 の署名を先に除くので、`tryAggregate` は支えている道では診断だけ。
+
+反映したこと（試験を先に書き、直す前に落ちることを確かめた）:
+
+| 指摘 | 直したこと | 試験 |
+|---|---|---|
+| 必須: 偶数桁の hex では足りない（viem は、出力の無い関数に 32 バイトの 0 の語が返っても成功と読み、ERC-1271 の bytes4 の詰め物を見ない） | viem の client を通る `eth_call` を、selector の閉じた一覧にした（`CALL_RESULT_RULES`）。一覧に無い selector・宛先の無い `eth_call`・4 バイトに足りない data は、要求を出さずに `unsupported`。答えは selector ごとの正しい形だけ: `transferWithAuthorization`（v・r・s の署名、`bytes` の署名の 2 つ）は `0x` ちょうど、`isValidSignature(bytes32,bytes)` は bytes4 の 1 語ちょうど（詰め物は 0。値の判断は SDK のまま）、診断の `tryAggregate(bool,(address,bytes)[])` は `(bool,bytes)[]` の正しい encoding（読み直して同じ並びに戻る）で、頼んだ呼び出しと同じ数。合わない答えは `malformed_answer`、verify の中では `verify_unavailable`。SDK の verify が支えている道で出す `eth_call` はこの 4 つで全て（`node_modules/@x402/evm/dist/esm/chunk-BEMCJZKA.mjs:83-96` の ERC-1271、`chunk-DBLZWTJ6.mjs:153-260` の simulate と診断、`chunk-VS3RYAYE.mjs:32-76` の multicall）。核の読み取りの `authorizationState` は viem を通らず、前から 0 か 1 の語ちょうどだけを読む | 先に落ちた: 「simulate の答えが `0x` ちょうどでない（32 バイトの 0 の語 / 1 バイト / 32 バイトの 1 の語 / 2 語）: どちらの overload でも…」、「ERC-1271 の答えが正しい 1 語でない（詰め物が 0 でない / 全て f / 4 バイトだけ / 31 バイト / 2 語 / 空）…」、「診断の aggregate…」（空・切れた・余り・0 個・3 個・ずれた offset・null）、「決めていない selector の `eth_call`…は、要求を出さずに断る」。対照（直す前から通る）: 正しい形ではどちらの overload も有効、正しい形の「違う値」は SDK の判断で「署名が無効」、正しい形の診断は SDK の理由（使った nonce・残高） |
+| 推奨: `eth_getCode` への JSON-RPC の error は、待ち終えた後に印が立つことがある | 印を、見張りの中（待つ対象の promise の中）で立てる。SDK の判断に残すのは `eth_call` への node の error（revert）だけ | 先に落ちた: 「資産の code の読み取りが遅れて JSON-RPC の error で答える時も同じ…」（3 回くり返して同じ） |
+
+contract の wallet（ERC-1271）の道は、合成の口ではなく、試験の中の台本の transport で見た（合成の chain の口は、鍵の持ち主の支払う人だけを扱う）。
+
+**2 回目のレビューの後の試験の結果**: 足した 3 ファイルで 233 件（transport 98、chain の読み取り 129、静的 6）。同じ指定の組で 48 ファイル・3,120 件のうち 3,117 件が通る（落ちる 3 件は前からの T-A5・T-A6・T-A8）。受けられない reject は 0 件。`npm run types` は通る。
+
+**b3 の Codex の 3 回目のレビュー**（gpt-6.3-astra、2026-12-20）: **APPROVE**（必須なし。2 回目の 2 件は閉じた。SDK の 2.28.0 の verify が使う呼び出しは 4 種類で、足りている。viem に届く前に確かめない道は無い）。controller が b3 の試験と静的な守りを自分で走らせた: 6 ファイル、266 件が通る。`npm run types` は通る。
+
+### b4（P-T14c の試験の入口。今は必ず拒む。2026-12-20）
+
+Base Sepolia の実購入（P-T14c。別に承認する）を動かす**試験の入口**を `tests/live/` に作った。**今は実際には動かせない**: リポジトリの承認の記録が「未承認」なので、入口は、鍵を読む前・transport を作る前に拒む（終了 2）。拒む順は、起動の設定が先: **設定の無い、裸の起動は、起動の符号で拒む**（例: `live entry refused: invocation/facilitator_port`）。`live entry refused: approval/not_approved` は、起動の設定が全てそろっている時の拒否。本番の module（`src/`・`tools/`）は 1 つも変えていない。本物の host には触れていない（loopback だけ）。鍵は試験の中で作った。既にある試験の期待と、既にある静的な守りは変えていない。`tests/unit/payment-reasons-pin.test.ts` は合わせ直していない（`tools/evm-facilitator.ts` に触れていない）。
+
+**足したファイル**（全て新しい。変えた既存のファイルは、この記録だけ）
+
+| ファイル | 役目 |
+|---|---|
+| `tests/live/approval-record.ts` | 承認の記録（決まった 1 つの場所）。**「未承認」、行いの承認は全て false** で commit する。status、承認の日付、承認した範囲のファイルの sha256、行いごとの承認（接続・買い手の署名・Router の署名・送信・購入）、資金（記録だけ）、止めた後の再開が名指す行の hash |
+| `tests/live/approval.ts` | 記録の形の検査（欄はちょうど、getter・class の instance を受けない）と、承認の検査 |
+| `tests/live/scope.ts`・`scope.example.json` | 範囲のファイルの形。起動の時に全て確かめ、深く凍らせる。見本は `.invalid` の host と続き番号のアドレス（本物の範囲は commit しない） |
+| `tests/live/ledger.ts` | 数の記録（多くても 1 回） |
+| `tests/live/startup.ts` | 起動の順と、「1 つの行いを数の記録を通して行う」関数 |
+| `tests/live/entry-core.ts`・`compose.ts`・`entry.ts`・`env.ts`・`refusal.ts` | 入口の中身（env から設定を組む）、承認された枝の組み立て、実行ファイル、env の名前、拒否の値 |
+| `tests/live/child.ts`・`router-child.ts`・`facilitator-child.ts`・`facilitator-run.ts` | 入口が立てる 2 つの子（実際の https の URL を受ける）。子も自分で (1)〜(5) を確かめる |
+| `tests/fixtures/mainnet-live-demo/`（`shared.ts`・`entry.ts`・`router-child.ts`・`facilitator-child.ts`・`world.ts`・`ledger-child.ts`） | 手元の通しの部品（試験専用）。合成の承認の記録、試験の CA、loopback だけに届く行き先の差し替え、試験の中の https の「RPC」と「上流」 |
+| `tests/unit/mainnet-live-ledger.test.ts`（55 件）・`mainnet-live-startup.test.ts`（200 件）・`mainnet-live-boundary.test.ts`（8 件）・`tests/wire/mainnet-shape-live-entry.test.ts`（6 件） | 試験 |
+
+**起動の順（実装のとおり。`runLiveStartup`。前の段が拒めば、後の段の口は 1 つも呼ばれない）**
+
+1. 呼び出し: chain id の届け出・束の chain id・束の network のどれかが 8453 → `invocation/chain_8453`。84532 でない → `chain_not_84532`。本番の束（束が無い・`production` の id・mainnet の形が無い）→ `production_bundle`。84532 の試験の束でない → `bundle_not_84532`。実行しているファイル（`process.argv[1]`）が、`tests/` の下の決めたファイルでない → `production_entry`（`tools/`・`src/` の実行ファイルが import して動かす道を拒む。`tools/` のファイルを「許すファイル」に入れても通らない）。env に本番の起動側の branch の名前（`SUBETHA_MAINNET_PUBLIC`・`SUBETHA_MAINNET_FIRST_ROUTE`）がある → `production_env`。
+2. 承認の記録と範囲の sha256: 範囲のファイルをバイト列で 1 回読む。`approval/record_malformed` → `not_approved` → `date_missing` → `scope_sha_missing` → `connect_` / `buyer_sign_` / `router_sign_` / `send_not_approved` → **`purchase_not_approved`**（購入の承認は、ほかの 4 つと別）→ `scope_sha_mismatch`（バイト列の sha256。空白 1 つの違いでも拒む）。
+3. 範囲の形（`config/scope_<欄>`）と、範囲と設定の一致（`config/<欄>`）: chain、上流の一覧（ちょうど 1 行、origin・path・受取先 1 つが範囲と同じ。path の無い行・親の path は拒む）、束の手数料（定額が範囲と同じ、歩合 0、下限 0）と上流の額の上限、受取先、届け出たアドレス 3 つ、RPC（役ごとに事業者の名前が同じで、URL の host がその事業者の host の一覧にある。https だけ、port・認証の情報なし）、listen する先、公開の origin。
+4. 数の記録を開く（`ledger/<符号>`）。新しい購入がもう 1 件もできず、未決も無ければ `ledger/limit_reached`。
+5. 鍵を読み、鍵から求めたアドレスが範囲の届け出と同じことを確かめる（`keys/<役>_key_malformed`・`<役>_address_mismatch`・`unreadable`）。
+6. transport を作る（子の起動。`transports/failed`）。
+
+入口（`runLiveEntry`）は、これに加えて、鍵が env にある（`config/keys_in_env`。名前があるだけで拒む）・要る env が無い（`config/env_missing`）・数の記録が無く `MAINNET_LIVE_LEDGER_INIT=1` も無い（`ledger/ledger_missing`）・既にある記録に初期化の指定（`ledger/ledger_exists`）を拒む。鍵は 3 つのファイルから (5) で読む（本物の入口は、持ち主のほかが読める mode のファイルを拒む）。
+
+**子も自分で拒む**（`liveChildGate`）: (1)（実行しているファイルは、その子のファイルだけ）、(2)（子も承認の記録を import して確かめる）、(3)（network、その役の事業者の host、listen、公開の origin か、gas の署名者と受取先）、(4)（**入口が数の記録の lock を持っていること**: 持っていなければ `ledger/entry_not_holding_ledger`）、(5)（env の鍵のアドレス）。その後で transport を作る。
+
+**範囲のファイル**（`scope.ts`。「P-T14 の範囲の案」に合わせた）: `v`、`chain`（84532 だけ）、`limits`（成功の件数・試み・買い手の署名・Router の署名・送信・gas の支出 wei。正の整数、成功 ≤ 試み）、`upstream`（origin = `https://<host>` ちょうど、path、受取先 1 つ、額）、`amounts`（上流・手数料・買い手の支払い。上流の額は `upstream.amount` と同じ、和が合う）、`addresses`（買い手・Router の署名者・gas の署名者・受取先。上流の受取先と合わせて 5 つが全て別）、`rpc`（承認した事業者がちょうど 2 つ、それぞれ名前と host の一覧。`send` と `evidence` が事業者の名前を指す）、`entry.bind`（`127.0.0.1` だけ）、`publicOrigin`（https で loopback でない。listen する先とは別の欄）。**送信用と証拠用は別の事業者**: 同じ事業者を両方の役に書いた範囲、2 つの事業者が同じ host を持つ範囲、host の末尾の 2 つの label が同じ範囲は `scope_rpc_same_operator`（同じ事業者の中の別の host では通らない）。
+
+**数の記録（`ledger.ts`）の形と、守ること**
+
+- 1 行 1 件の JSON（欄を名前の順に並べた綴りちょうど）。追記だけ。行を書くたびに fsync し、戻ってから次へ進む。初期化は記録のあるディレクトリも fsync する。
+- 行の欄: `seq`（0 から 1 ずつ）、`prev`（前の行の hash）、`hash` = `sha256(prev + "\n" + 欄を名前の順に並べた JSON)`、`at`、`type`。type は `init`（範囲の sha256・承認の id・上限）、`open`（起動の id）、`reserve`（種類・試みの id・起動の id、gas は予約の wei）、`result`・`reconcile`（結果、gas は実際の wei）、`stop`（理由）、`resume`（新しい承認の id・止めた行の hash）。
+- 排他（レビュー 1 回目の後に変えた。下の「レビュー 1 回目の後」）: **記録のファイルそのもの**に、OS の非ブロッキングの排他 lock（`flock`）。2 つ目のプロセスは `ledger_locked`。lock のファイルは別に作らない。
+- **行いの前に予約、後に結果**。種類は 5 つ（購入の試み・買い手の署名・Router の署名・送信・gas）で、別々に数える。「行われなかった」と決着した予約だけ数から外す。成功の件数は購入の `succeeded` だけで、試みと別。購入の予約は「成功 + 出ている購入 < 成功の上限」も要る。gas は、決着した実際の額と、出ている予約の額の和（和が上限ちょうどまでは受ける）。
+- **未決**: 結果の無い前の起動の予約（予約の後・結果の前に落ちた）と、結果が「分からない」の予約。数に入ったまま残り、照らし合わせの行（「分からない」は書けない）が書かれるまで、**どの種類の新しい予約も拒む**。前の起動の予約に、後から結果は書けない。
+- **止めた状態は残る**: `stop` の後は全てを拒む。再開は、今までに使っていない承認の id と、止めた行の hash を名指す承認の記録で開いた時だけ。数と未決は引き継ぐ。**（この文は b4 の時点の記録。今は違う: 止まった数の記録は、新しい予約・許し・止める行は拒むが、既にある予約の結果・照らし合わせの行は受ける。再開できるのは、gas の越え（`gas_actual_over_reserved`）で止まった時だけで、ほかの理由と、実施を終える理由（印・試みの記録の欄）は、再開より先に立つ（`ledger/ledger_retired`）。直した所は「b5」の節と、手順の「止め方」。）**
+- 拒む: 記録が無い（開く側は作らない）、既にある（初期化）、壊れている（切れた最後の行・空・決まった綴りでない・中身の決まりに合わない行）、鎖が切れている、範囲の sha256・上限・承認の id が初期化の時と違う、止めてある、上限に達した、未決がある、同じ試みの id、書けなかった（その後は何もできない）。
+- **限界**: 置き場所は、信頼できる手元の disk が前提。**前の正しい写しへの巻き戻しは見つけられない**（最新の状態を指す独立の参照を持たない。試験で、見つけられないことを固定した）。ファイルごと消して初期化し直すことも見つけられない。鎖は鍵つきではない（書き換えられる相手からは守らない）。
+
+**承認された枝の組み立て**（`compose.ts`・`child.ts`。差し込んだ合成の部品でだけ通した）: 入口が、鍵をこのプロセスの env の起動側の名前に置き、`initMainnetShapeJournal` と `startMainnetShapeHostForTest`（= 本番の `runHost`。mainnet の branch の計画 `mainnetPublicPlanOf`）で、Router の子と本物の facilitator を 84532 の束で立て、立ったら鍵を env から消す。facilitator の子は b2 の factory（`startBaseSepoliaShapeFacilitatorForTest`）に、b3 の https の transport（送信の RPC）と `mainnetChainIoOf` を渡す。Router の子は `mainnetRouterProcessCapabilitiesOf` に、b3 の transport でつないだ `EvmEvidenceReader`、見届け（計画の env から）、承認した上流の一覧（`handover.upstreams`。計画が設定に書く）を足す。上流への transport は普通のもの。
+
+**試験と結果**
+
+- `npx vitest run tests/unit/mainnet-live-*.test.ts tests/wire/mainnet-shape-live-entry.test.ts`: 4 ファイル、269 件が通る。
+- 指定の組（上の 4 ファイルと、`tests/wire/mainnet-shape-*.test.ts`・`mainnet-recovery-only`・`mainnet-https-json-rpc`・`mainnet-chain-io-https`・`tests/unit/mainnet-*.test.ts`・`payment-reasons-pin`）: 38 ファイル、2,313 件が通る。`npm run types` は通る。
+- 起動の順は、鍵を読む口と transport を作る口の**記録つきの代わり**で見た: (1)〜(4) のどの拒否でも、鍵の読み取り 0 回・transport の作成 0 回。(5) の拒否では transport の作成 0 回。呼ばれた口の列も 1 件ずつ比べた。子は、鍵の env の値の読み取りを記録する代わりで同じことを見た。
+- 数の記録: 同時の起動（実プロセス 2 つと、同時に 3 つ）、落ち方（予約の前、予約と行いの間・行いと結果の間、種類ごと。実プロセスの SIGKILL を含む）、それぞれの拒否、上限のちょうどの境（種類ごと、成功の件数、gas は 1 wei）。
+- 実プロセスの通し（`mainnet-shape-live-entry.test.ts`）: **本物の入口**は、設定が全てそろい、範囲に合う「承認済み」の合成の記録のファイルを env で渡されても、`approval/not_approved` で終わる（鍵のファイルは無い・数の記録を作らない・子の pid 0 件・「RPC」と「上流」に届いた要求 0 件）。本物の 2 つの子の直接の起動も同じ。**手元の通しの入口**（合成の「承認済み」の記録と、合う範囲）は、Router の子と本物の facilitator を loopback に立てて準備ができ、買い手への 402（84532 の USDC、13000 = 上流 10000 + 手数料 3000、この口の受取先）を返す。送信の RPC と証拠の RPC（別の host・別の証明書）に、範囲の URL の path のまま届く。承認した path の外は上流に届かない。数の記録は `init`・`open` の 2 行だけで、送信は 0 件。範囲を 1 つ変えると `approval/scope_sha_mismatch`。通しの子の直接の起動は `ledger/entry_not_holding_ledger`。出力に鍵・RPC の URL の秘密の部分は無い。
+
+**sabotage**（守りを 1 つずつ外し、試験が落ちることを見て、戻した。編集は Edit だけ。外した後は全て戻し、上の件数は戻した後のもの）
+
+| 外した守り | 落ちた試験（最初の 1 件）と件数 |
+|---|---|
+| (1) `chain_8453` / `chain_not_84532` / `production_bundle` / `bundle_not_84532` / `production_entry` / `production_env` | 「chain id の届け出が 8453」ほか 4 件以上 / 「chain id が 84532 でない（1）」5 / 「本番の束」3 / 「84532 の試験の束でない名前の束」1 / 「本番の入口として: …`tools/remote-mcp.ts`」10 / 「本番の入口から: …`SUBETHA_MAINNET_PUBLIC`」5 |
+| (2) `not_approved`（実プロセスの試験も） | 「リポジトリの記録のままでは…(2) で拒む」9（実プロセスの試験を含む） |
+| (2) `date_missing` / `connect_` / `buyer_sign_` / `router_sign_` / `send_` / `purchase_not_approved` | 「承認の日付が無い」2 / 「接続の承認が無い」1 / 「買い手の署名の承認が無い」1 / 「Router の署名の承認が無い」1 / 「送信の承認が無い」1 / 「**購入の承認だけが無い**」3 |
+| (2) `scope_sha_mismatch`（実プロセスの試験も） | 「範囲の sha256 が違う（1 桁）」5（実プロセスの 1 件は、入口が進んで時間切れで落ちた。残った自分の子は止めた） |
+| (2) getter の記録を受ける | 「getter の欄…」1 |
+| (3) 設定: chain / 一覧が 1 行 / origin / path / 受取先 / 手数料 / 上流の額の上限 / recipient / addresses / `rpc_operator` / `rpc_host` / bind / `public_origin` | 「chain が違う」1 / 「上流の一覧が 2 行」1 / 「上流の origin が違う」1 / 「上流の path が違う」4 / 「上流の受取先が違う」2 / 「束の手数料が範囲と違う」2 / 「範囲の上流の額が、束の上限を越える」1 / 「受取先が違う」2 / 「届け出た買い手のアドレスが違う」4 / 「送信用の事業者の名前が違う」3 / 「送信用の URL の host が…一覧に無い」8 / 「listen する先が loopback でない」1 / 「公開の origin が違う」3 |
+| (3) 範囲: chain / 同じ host と同じ site / 同じ site だけ / 送信用と証拠用が同じ事業者 / listen / 額の和 / アドレスが全て別 | 「chain が 8453」2 / 「2 つの事業者が同じ host を持つ」2 / 「名前の違う 2 つの事業者の host が、同じ site の別の host」1 / 「**送信用と証拠用が同じ事業者**」1 / 「入口の listen が loopback でない（0.0.0.0）」2 / 「1 件の上流の額が、上流の額と違う」2 / 「買い手と Router の署名者が同じ」3 |
+| (3) 範囲: 2 つの事業者の名前が同じ（単独） | **落ちない（0 件）**。名前が同じ 2 つの事業者は、役がどちらを指しても「送信用と証拠用が同じ事業者」の検査で必ず拒まれるので、結果が同じになる（重ねた守り） |
+| (4) 起動の `limit_reached` | 「上限に達している（購入の試みが上限ちょうど…）」2 |
+| (5) 鍵のアドレスの違い | 「買い手の鍵が別の鍵」5 |
+| 順: 鍵を (2) の前に読む / (4) の前に読む / transport を (5) の前に作る | 134 件 / 21 件 / 15 件 |
+| 守られた行い: 種類ごとの承認 / 予約を行いの後に書く / 投げた行いを「行われなかった」と書く | 「行いの種類ごとの承認を…」1 / 5 件 / 「行いが投げたら、結果は「分からない」…」1 |
+| 子: 入口が lock を持つこと / 承認の検査 / 証拠の host / 送信の host / 鍵のアドレス（2 つの役）/ 差し替えが loopback を許す指定に変えられる | 2 / 6 / 1 / 1 / 2 / 2 |
+| 入口: `keys_in_env` / 無い記録を黙って作る | 2 / 3 |
+| 数の記録: 排他を共有の lock に / 行の hash を見ない / 通し番号と `prev` を見ない / 切れた最後の行を黙って捨てる / 決まった綴りを見ない / 止めた後の行を受ける | 3 / 4 / 1 / 2 / 2 / 1 |
+| 数の記録: 範囲の sha256 / 上限 / 承認の id / 初期化の上書き / 使った承認の id での再開 / 止めた行の名指しなしの再開 / 止めた後の行い | 2 / 1 / 2 / 2 / 2 / 2 / 2 |
+| 数の記録: 未決が次を止めない / 落ちた予約を未決にしない / 「分からない」を未決にしない / 前の起動の予約に結果を書ける | 18 / 14 / 7 / 5 |
+| 数の記録: 試みの上限（外す・1 つずらす）/ 成功の上限（1 つずらす・出ている購入を見ない）/ 買い手の署名 / Router の署名 / 送信 / gas（1 wei）/ 出ている gas の予約を数えない | 1・1 / 2・1 / 1 / 2 / 1 / 1 / 4 |
+| 数の記録: 同じ試みの id を受ける / fsync を省く / 書けなかった後も使える | 7 / 2 / 1 |
+
+「通し番号と `prev` を見ない」は、最初は 0 件だった（hash が前の行の hash を含むので、試験の書き換えは hash で落ちていた）。hash は合うが通し番号・`prev` の欄が違う行の試験を足して、落ちることを確かめた。静的な守り（`mainnet-live-boundary.test.ts`）は、`tools/`・`src/` を書き換える sabotage をしていない（本番の module に触れないため）。辿り方が働いていることは、試験の中の対照で見ている。
+
+**決めたこと・分かったこと**
+
+- **試験の CA を渡す道**: 本番の module に、env で選べる穴を足していない。本物の入口と子（`tests/live/` の実行ファイル）は、リポジトリの承認の記録だけを渡し、差し替えを渡さない。手元の通しは、別の実行ファイル（`tests/fixtures/mainnet-live-demo/`）が、合成の記録と差し替え（試験の CA・名前解決・行き先）を**コードで**渡す。既にある試験用の口（`createGuardedTransport` の `tls.ca`・`lookup`・`dialForTest`、`dynamicTransportHooksForTest`）だけを使った。
+- **手元の通しには行き先の差し替えが要る**（指示の「dialForTest なし」と違う点）: 承認した上流の一覧は port の無い https の origin だけを受け（`src/config.ts` の `parseHandoverUpstreams`）、b3 の transport は loopback を拒むので、loopback の https の相手には、TCP の行き先の差し替えなしでは届かない。差し替えは通しの実行ファイルにだけあり、表に無い host へは接続しない（通しの子は loopback の外へ出られない）。本物の子の transport には、差し替えの欄そのものが無い（試験で固定）。
+- `handover.upstreams` に額の欄は無く、path は前方一致（その path と、その下）。額は、範囲と束の一致（手数料・上限）と、b5 が試みごとに見る offer の検査（`offerProblemOf`）で守る。**承認した path の外についての正確な言い方**: 同じ origin の**隣の path**（`/v1/other`）は、Router の一覧が断る。範囲の path の**下の path**（`/v1/paid/child`）は、一覧では止まらない（前方一致）。URL ちょうどに絞るのは、入口の門（`gate.ts`。レビュー 1 回目の後に足した）と、b5（`upstreamUrlOf(scope)` の URL だけを送る）。
+- **Router の署名と facilitator の送信は子の中で起きる**。1 回目の版では、入口は子の 1 回ごとの行いを止められなかった（子の側の守りは、承認の検査のくり返しと「入口が数の記録を持っていること」まで）。レビュー 1 回目の後、子の署名の口と送信の口を、1 回きりの許しでくるんだ（下の「レビュー 1 回目の後」）。
+- 「同じ事業者」の判定のうち、host の末尾の 2 つの label の比較は粗い手がかり（公開の接尾辞の表を持たない）。**2 つの事業者が本当に別であること（会社・基盤・障害の起き方）は、コードでは確かめられない。範囲を承認する人が、自分で確かめる**。
+- 本番の 3 つの拒否は変えていない。
+
+**限界・確かめていないこと**
+
+- 承認された枝は、合成の chain・loopback の相手でだけ通した。本物の RPC・本物の上流・本物の鍵では動かしていない（P-T14c）。署名・送信・購入は 1 回も行っていない（b5）。
+- 数の記録の fsync は、呼ぶ順を記録つきの代わりで見ただけ。電源断の後に残ることは見ていない。巻き戻しは見つけられない（上のとおり）。
+- 実プロセスの SIGKILL の試験は「予約の後」だけ。「行いと結果の間」は、記録に残るものが同じ（予約だけ）なので、同じプロセスの中の開き直しで見た。
+- 本物の入口の、鍵のファイルの mode の検査は、1 回目の版では試験していなかった（レビュー 1 回目の後、鍵のファイルを読む関数 `readLiveKeyFile` をじかに試験した。本物の入口そのものは (2) で止まるので、入口を通しては届かない）。
+- **1 回目の版の手順の乱れ（2 つ）**: (a) 試験は実装の後に書いた（先に書いていない）。(b) 見本の範囲の host の直しを 1 回だけ `sed -i` で行った（指示は Edit だけ。結果は意図どおりで、その後は Edit と Write だけ）。Codex のレビューは、この書き手は回していない。
+
+**b5 への継ぎ目**（1 回目の版のもの。今の形は、下の「レビュー 1 回目の後」の「b5 への継ぎ目」）
+
+- `scope.ts` の `upstreamUrlOf(scope)`（送ってよいただ 1 つの URL）と `offerProblemOf(scope, "upstream" | "buyer", offer)`（試みごとの offer の検査）。
+- 実行ファイル `tests/live/entry.ts` は、立てて待つだけ（購入の流れを呼ぶ所は b5 が足す）。手元の通しの世界は `tests/fixtures/mainnet-live-demo/world.ts`（`startDemoWorld`・`prepareDemoDeployment`）。
+
+#### b4: レビュー 1 回目の後（2026-12-20）
+
+**Codex の 1 回目のレビュー**（結果の全文は controller が手元に保存）: **REVISE**。必須 4、推奨 5、細部 2。controller が設計の節に「b4 のレビューを受けて足した決まり」を足した。この節は、その全てへの直し。上の 1 回目の記録のうち、この節と食い違う所（`runLiveEntry`・`liveChildGate`・`<file>.lock`・起動の順の (2) の「範囲のファイルを読んでから」）は、この節が正しい。`src/`・`tools/` は 1 つも変えていない。既にある（b4 より前の）試験の期待と静的な守りは変えていない。変えた試験は、b4 が自分で足したものだけ。
+
+**必須 1: 承認の確かめを、env の指すファイルを開く前に**
+
+- `approval.ts` に `approveThenReadScope(record, readScope)`: 記録の検査（形・status・日付・sha256 の欄・行いごとの承認）が全て通ってから `readScope` を呼び、その後で sha256 を照らす。入口（`startup.ts`）と 2 つの子（`child.ts`）が、同じこれを使う。未承認の間、env の選ぶ path（範囲・鍵・数の記録・使った印の directory・設定）は 1 つも開かない。
+- 1 回目の版の「未承認でも範囲を 1 回読む」ことを期待していた自分の試験は、「読まない」に直した（呼ばれた口の列が空）。
+
+**必須 2: 本物の道と合成の道を分ける**
+
+- **本物の道**（本物の鍵・本物の transport・子の起動に届く関数）: `runRealLiveEntry()`、`realLiveRouterChildPlan()`、`realLiveFacilitatorChildOptions(out)`、`composeRealLiveHost(input)`。承認の記録・実行しているファイル・env・親の検査・transport の差し替えを**引数で受けない**（このプロセスのものと、リポジトリの `approval-record.ts` だけ）。`composeRealLiveHost` は、渡された鍵を env に置く前・子を作る前に、自分で承認の記録を確かめる。3 つの実行ファイルは、引数の無いこれらを呼ぶだけ。
+- **合成の道**（手元の通しと試験）: `runSyntheticLiveEntry(input)`、`syntheticLiveRouterChildPlan(input)`、`syntheticLiveFacilitatorChildOptions(input, out)`、`composeSyntheticLiveHost(input, seed)`。差し込んだ承認の記録を受けるが、形の上で本物の部品を持てない: (a) **鍵を読む口が無い**。鍵は、渡された種から決まった式で求めたものだけ（`synthetic.ts`）。入口は鍵のファイルを開かず、子は env の鍵が「種から求めた鍵」でなければ `keys/not_synthetic`。子の起動の代わり（試験）にも鍵は渡らない。(b) **transport の行き先の差し替えが必須**（無ければ `invocation/synthetic_hooks`）で、差し替えが `127.0.0.1` の外を返したら接続の前に `transports/synthetic_dial_not_loopback`（差し替えが「差し替えない」を返した時も）。
+- 両方が通る中身（`runEntry`・`gateOf`・`routerPlanOf`・`facilitatorOptionsOf`・`start`）は export していない。module の export の一覧と、本物の関数の引数の数を試験で固定した。
+- **じかの証拠**（`tests/unit/mainnet-live-real-inert.test.ts`）: 別の script として本物の 4 つの関数を import し、設定を全てそろえ（範囲・鍵のファイル・設定のファイルは実在し、範囲に合う「承認済み」の合成の記録のファイルもある）、実行しているファイルの名前を本物の実行ファイルにして呼ぶ。全て `approval/not_approved` で、`node:fs`・`node:fs/promises` の全ての口の記録に、その directory の下への呼び出しが 0、`node:child_process` の呼び出しが 0、`createGuardedTransport` の呼び出しが 0、env に鍵が置かれない。実行しているファイルが別の script なら、承認より前に `invocation/production_entry`。
+
+**必須 3: 数の記録の排他を、ファイルそのものに**
+
+- 記録を `O_RDWR | O_APPEND | O_NOFOLLOW` で 1 回開き、その descriptor に `flock`。読み直しと追記は、その 1 つの descriptor。lock の前・後・行を書くたびに、「普通のファイル・hard link が 1 つ・path が今も同じ inode を指す・symlink でない」を確かめる（`ledger_alias`・`ledger_replaced`）。開く側は `O_CREAT` を使わない（無い記録を作らない）。初期化は `O_CREAT | O_EXCL | O_NOFOLLOW`。
+- 試験（`mainnet-live-ledger-r1.test.ts`、20 件）: symlink の別名・hard link の別名（同じプロセスと、**別のプロセスが別名で開こうとする**）、開いた後の差し替え・削除・hard link の追加、無い記録を開き直しても作らない。
+
+**必須 4: 子の側の、1 回きりの、試みに結びついた許し**
+
+- **包む所**（`tests/live` の中だけ）: Router の子は、`mainnetRouterProcessCapabilitiesOf` が返す署名の能力の `signer` を `permitGatedSigner` でくるむ（`address` と `signTypedData` だけ。`TransferWithAuthorization` でない署名は拒む）。facilitator の子は、`transportOf` が返す送る側の transport を `permitGatedTransport` でくるむ（`eth_sendRawTransaction` だけを止める。読み取りはそのまま。形の読めない送信・batch は渡さない）。包みの無い能力・transport は `child.ts` の外に出ない。
+- **許しの道の決定: 数の記録そのもの + 使った印のファイル**（`permit.ts` の先頭に理由）。親は、5 つの予約（購入・買い手の署名・Router の署名・送信・gas）が fsync で残った**後**に、記録に `grant` の行（試みの id・種類・束ねた値の sha256）を書く。子は、行いの直前に毎回: (a) 記録の lock が今持たれていて、**記録の最後の起動の行の pid が自分の親の pid**であること（「誰かが lock を持っている」では足りない）、(b) 最後の起動の、結果の無い、その種類の、許しのある予約がちょうど 1 つ、(c) 今しようとしている値から同じ式で計算した sha256 が同じ、(d) 送信は tx の `gas × maxFeePerGas` が同じ試みの gas の予約の額の内、(e) 使った印のファイルを `O_EXCL` で作り、ファイルと directory を fsync、(f) 親をもう 1 回確かめる。
+- **なぜこの道か**: 子は `tools/remote-mcp.ts` が起動する（stdin は閉じ、IPC の口は無い）ので、子に届くのは env とファイルだけ。許しを記録に載せれば、「予約が残っている」と「許しが出ている」の真実の置き場所が 1 つになる。**env は許しを作る材料を持たない**（場所だけ）: env を持つだけのプロセスは、自分の親が記録の持ち主でないので拒まれ、`grant` の行も作れない（鎖の行は lock を持つ親だけが書く）。使った印はファイルなので、**子が立て直されても、使った許しは使ったまま**。親が終われば lock が解け、開き直した別の入口は起動の行の pid と起動の id が変わるので、前の許しは無効。
+- **束ねる値**: Router の署名は、上流の URL・chain・asset・受取先・払い手（Router の署名者）・額。送信は、chain・asset・払い手（買い手）・受取先・額・tx の署名者、gas の上限は同じ試みの gas の予約。
+- **門**（`gate.ts`）: 買い手に知らせる入口の port には門が listen し、後ろの入口（起動側）は知らせない別の loopback の port。門は、試みが始まっている間だけ・GET・その試みの path ちょうど・払う前の要求 1 回と払う要求 1 回だけを通す。払う要求は、払い手・受取先・額が範囲と同じこと。ほかは、Router に届く前に断る（`closed`・`url`・`duplicate`・`payer`・`payment_malformed`・`method`）。
+- **試みの進め方**（`attempt.ts`。`LiveRunning.attempts`）: `begin` = 承認の確かめ → 予約 5 つ → 許し 2 つ → 門を開く。進んでいる間の次の `begin` は `attempt/busy`（購入は 1 件ずつ）。`finish` = 門を閉じる → 結果 5 つ。予約の途中で拒まれたら、書いた予約を「行われなかった」で戻す。
+- **未決がある間は、照らし合わせだけの起動**: `runLiveStartup` は、未決の予約があれば `mode: "reconcile"` を返す（鍵を読まない・子を立てない・門を立てない）。
+- 試験（`tests/wire/mainnet-shape-live-permit.test.ts`、実プロセス 20 件・`tests/unit/mainnet-live-attempt.test.ts` 25 件・通し 7 件）: 重ねた買い手の要求、2 人目の買い手・別の注文、試みの途中の子の立て直し（署名は合わせて 1 回）、試みの途中の親の SIGKILL、親でないプロセスが記録を持っている、束ねた値のそれぞれの違い（URL・chain・asset・受取先・払い手・額）、許しの使い直し、許しなし、gas の上限の 1 wei、gas の予約なし、形の読めない送信。
+
+**必須 4 の限界**（弱めた所ではなく、本番の口の形から来る所。b5 と承認の時に見る）
+
+- Router の署名の口に届くのは署名する値だけで、**上流の URL は届かない**（`src/adapters/outbound/x402.ts:499-542` の署名の値は chain・contract・from・to・value・期限・nonce）。子が確かめるのは「許しの URL = この子の範囲の URL」と、署名の値。実際の要求の URL が範囲の URL ちょうどであることは、門が Router に届く前に確かめる。
+- 送信の gas の検査は L2 の実行の上限（`gas × maxFeePerGas`）。L1 の data の手数料は tx から分からないので、実費を結果として記録し、予約を越えていれば記録が止まる（下の推奨）。（3 回目の後に変えた: 予約と許しは、L1 の分の予約を足した全部の額。下の「レビュー 3 回目の後」。）
+- 記録と使った印の directory は、同じ利用者の権限でファイルを書き換える相手からは守らない（その相手は鍵のファイルも読める）。
+- 門と許しは別の層: 門を通らずに後ろの入口の port へ直接に届く loopback の要求は、門では止まらない（門の path・買い手・重複の検査を受けない）。その要求について、許しと試験が示すのは次のことだけ（3 回目の後に書き直した）:
+  - 示す（`tests/wire/mainnet-shape-live-permit.test.ts`。包み = `permitGatedSigner`・`permitGatedTransport` を、子のプロセスの中で動かして見る）: 進んでいる試みが無い間は、署名も送信も 1 回も起きない（`no_permit`）。進んでいる試みがある間は、**その試みの許しを使って**、署名が多くて 1 回・送信が多くて 1 回。値は、範囲の値（chain・asset・払い手・受取先・額）と規則（署名の時間・gas の上限）の内だけ。終えた後・親が替わった後・別の起動の子からは 0 回。
+  - 示さない: 許しを使ったのが、門を通った買い手の要求であること（要求と許しを 1 対 1 に結びつける値は無い。門を通らない要求が先に許しを使えば、買い手の要求の署名・送信は `already_used` で止まる）。署名・送信でない Router の働き（上流への払う前の要求・journal の行など）の数。組み立てた本物の Router の子の後ろの port を通した試験（b5 の通しで見る）。
+  - したがって、後ろの port へ届く手元のプロセスが無いこと（loopback をこの実行だけが使うこと）は、運用の前提として残る。
+
+**推奨 5 件**
+
+- **どの上限でも、新しい試みを始めない**: `ledger.exhausted()`（試み・成功・買い手の署名・Router の署名・送信・gas のどれか）。購入の予約と、起動の (4) が見る。予約済みの試みのほかの種類の予約と結果は通る。
+- **gas の実費が予約を越えた**: 実費をそのまま結果に書き、記録を止める。止めた状態は残る（止め方は、レビュー 2 回目の後に直した。下の「レビュー 2 回目の後」）。
+- **届け出た最初の入金**: 入口（`SUBETHA_MAINNET_INITIAL_FUNDED_WEI`）と facilitator の子（`EVM_FACILITATOR_MAINNET_INITIAL_FUNDED_WEI`）が、範囲の gas の上限の内であることを、鍵を読む前に確かめる（`config/initial_funding`）。
+- **Router の子は、実際に使う設定を、鍵の前に確かめる**: 設定のファイルを 1 回読み（Router は、その値そのものを使う。読み直さない）、証拠の読み取りの設定があること、上流の一覧が範囲と同じこと（ちょうど 1 行、欄は 4 つだけ、**プロファイルはこの実行のもの**、origin・path・受取先）を確かめる（`config/config_unreadable`・`upstream`・`upstream_profile`・`upstream_origin`・`upstream_path`・`upstream_pay_to`）。入口の env の一覧も同じ関数で見る。
+- **鍵のファイル**（`key-file.ts`）: `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` で 1 回開き、descriptor で「普通のファイル・256 バイト以下・持ち主のほかの権限なし」を確かめ、その descriptor から読む（`key_file_symlink`・`key_file_not_regular`・`key_file_mode`・`key_file_unreadable`）。
+- **拒否の試験の言い方**: 実プロセスの試験の先頭に、示すこと（終了の符号と 1 行、記録・directory・journal が無い、相手に届いた要求 0、pid のファイルが空）と示さないこと（「どのファイルも開いていない」「子を 1 つも作っていない」）を書いた。後者は、上の「じかの証拠」の試験が示す。
+
+**細部 2 件**: 2 つの事業者の名前が同じ範囲は、別の符号 `scope_rpc_same_operator_name`。この記録の「承認した path の外」と「事業者が別であること」の言い方を直した（上の「決めたこと・分かったこと」）。
+
+**足した・変えたファイル**（全て b4 のもの）: 新しい `tests/live/permit.ts`・`gate.ts`・`attempt.ts`・`key-file.ts`・`synthetic.ts`、`tests/fixtures/mainnet-live-demo/permit-parent.ts`・`permit-child.ts`、`tests/unit/mainnet-live-ledger-r1.test.ts`・`mainnet-live-attempt.test.ts`・`mainnet-live-real-inert.test.ts`、`tests/wire/mainnet-shape-live-permit.test.ts`。書き直した `ledger.ts`・`child.ts`・`entry-core.ts`・`compose.ts`・`facilitator-run.ts`・3 つの実行ファイル、直した `approval.ts`・`scope.ts`・`startup.ts`・`refusal.ts`・`env.ts`（`MAINNET_LIVE_PERMIT_DIR`）、通しの部品、b4 の 4 つの試験。
+
+**試験と結果**（直した後）
+
+- b4 の試験: 8 ファイル、388 件が通る（`mainnet-live-ledger` 55・`ledger-r1` 20・`attempt` 25・`startup` 240・`real-inert` 12・`boundary` 9・通し `live-entry` 7・`live-permit` 20）。
+- 指定の組（1 回目と同じ組に、新しい試験）: 42 ファイル、2,432 件が通る。`npm run types` は通る。試験の後に、自分の起動したプロセスは残っていない。
+- 通し（`mainnet-shape-live-entry.test.ts`）: 門が閉じている間は 503 で上流に届かない → 試みを始めると記録に予約 5 行と許し 2 行 → その path の要求だけが 402（13000）→ 重ねた要求は 409、別の注文・隣の path・下の path は 403 で、どれも上流に届かない → 使った印は無い → 終えると結果 5 行。試みの途中で入口を止めると、次の起動は `reconcile_only`（子の pid が増えない・相手に届かない・入口の port に誰も listen しない）。
+
+**sabotage**（守りを外して、試験が落ちることを見て、戻した。編集は Edit だけ）
+
+| 外した守り | 落ちた試験 |
+|---|---|
+| 子が、承認の前に範囲のファイルを読む | 「じかの証拠」の Router の子・facilitator の子（fs の記録に呼び出しが出る） |
+| `composeRealLiveHost` の承認の確かめ | 「じかの証拠」の 2 件と、静的な守りの 1 件 |
+| 合成の道の「種から求めた鍵だけ」 | `keys/not_synthetic` の 3 件 |
+| 合成の道の「行き先は `127.0.0.1` だけ」 | 2 件 |
+| 許し: 束ねた値の比較 | 7 件（値ごとの 6 件と、別の試みの id） |
+| 許し: gas の上限 | 1 件 |
+| 許し: 親の確かめ（lock と pid） | 3 件（lock を放した・親でないプロセスが持つ・親の SIGKILL） |
+| 許し: 使った印の `O_EXCL` | 3 件（使い直し・立て直した子・送信の 2 回目） |
+| 門: 重ねた要求 | 1 件 |
+| 鍵のファイルの mode | 4 件 |
+
+数の記録の直し（別名・差し替え・どの上限でも止める・gas の越え・`grant`）と、承認を先に確かめる順・照らし合わせだけの起動・設定の検査は、試験を先に書いて、直す前に落ちることを見た（ledger-r1 は 18 件中 17 件、起動の試験は 29 件が落ちた）。
+
+**この回の手順の乱れ**（正直に）
+
+- `tests/unit/mainnet-live-ledger-r1.test.ts` を、最初に Bash の heredoc で作った（指示は Edit と Write だけ）。その後の全てのファイルは Write と Edit。`sed -i` は使っていない。
+- **試験が先でなかった所**: `permit.ts`・`gate.ts`・`attempt.ts`・`key-file.ts` は、試験と同じまとまりで書き、実プロセスの許しの試験は `permit.ts` の後に書いた。通し（`live-entry`）の直しも実装の後。これらは、上の sabotage で、守りを外すと落ちることを後から確かめた。「じかの証拠」の試験は実装の前に書いたが、実装の前には走らせていない（同じく sabotage で確かめた）。起動の時の「ほかの種類の上限」の試験は、数の記録の直しが先に入っていたので、書いた時から通った（数の記録の側の同じ決まりの試験は、先に落ちることを見た）。
+- 件数を数えるために vitest の JSON の報告を 1 回作り、読んだ後に消した（リポジトリに残していない）。
+- Codex のレビューは、この書き手は回していない。
+
+**b5 への継ぎ目**（今の形）
+
+- 本物の道は `runRealLiveEntry()`（`tests/live/entry.ts`）。戻り値 `LiveRunning` は `mode` で分かれる。`"reconcile"`: `ledger`・`scope`・`approval`・`guarded`・`close()` だけ（照らし合わせの道具はここから `ledger.reconcile` を書く）。`"run"`: 加えて `running`（`LiveHostHandles`。`entryUrl` は門）、`buyerKey`、`gate`、`attempts`。
+- 1 件の購入: `attempts.begin({ attempt, orderId, gasCeilingWei })` → 返った `path` へ、買い手の要求を払う前 1 回・払う 1 回 → `attempts.finish(attempt, outcomes)`（5 つの結果。gas は実費）。「分からない」で終えた試みは未決になり、次の起動は照らし合わせだけ。
+- 許しが使われたかは `permitUsed(dir, kind, attempt)`（使った印）。照らし合わせで、署名・送信が「行われなかった」と言えるのは、印が無く、かつ chain と journal にも無い時だけ（印は行いの**前**に置くので、印があっても行いが起きたとは限らない）。
+- `offerProblemOf`・`upstreamUrlOf`・`routerSignBoundOf`・`sendBoundOf` は 1 回目と同じ考え方（範囲から値を求める）。
+
+#### b4: レビュー 2 回目の後（2026-12-20）
+
+**Codex の 2 回目のレビュー**: **REVISE**。必須 2（どちらも gas の実費が予約を越えた時の扱い）。1 回目の必須 1・2・4 と上限の扱いは「実装されている」との評価。reviewer は、支払いの守りの抜け道を探す敵対的な調べはできないと書いている（最悪の場合の行いの数・許し・合成の鍵の切り分けは、このレビューでは保証されていない）。reviewer の b5 への求め: 試みの始めから終わりまでを通した gas の越えの復旧の試験。
+
+**直したこと**（`tests/live/ledger.ts` と b4 の試験だけ。`src/`・`tools/` は変えていない）
+
+- **必須 1（止めることを、復旧に対して 1 つに）**: 別の `stop` の行を書くのをやめた。**予約を越えた実費の行（`result`・`reconcile`）そのものが、止める行**。行を状態に当てる 1 つの関数（`applyRow`。書いた直後と読み直しの両方が通る）が、その行から止まった状態を求める。「実費は残ったが止まっていない」という落ち方は無い（書き込みは 1 回）。再開が名指すのは、その実費の行の hash。
+- **必須 2（購入の結果を失わない）**: 止まった後でも、**予約済みの行いの決着（結果・照らし合わせ）は書ける**。新しい予約・許し・止める行は `ledger_stopped`。読み直しも同じ決まり: 止めた後に続いてよい行は、結果・照らし合わせ・再開だけ（予約・許し・起動・止める行が続く記録は `ledger_corrupt`）。開き直しは、今までどおり、新しい承認の記録（新しい id と、止めた行の hash）でだけ。`attempt.ts` の `finish` は変えていない（5 つの結果が全て残る）。手で止めた時（`stop(reason)`）も同じ決まり。
+- 子の許しは、止まった記録では使えない（`readLedgerView` が止まった記録を読めないものとして返す。前からの動き）。
+
+**試験**（先に書き、直す前に落ちることを見た: 新しい 3 件と、期待を直した既存の 3 件の、合わせて 6 件が落ちた）
+
+- 落ちた瞬間の写し: 実費の行の fsync が戻った時のファイルの写しを開き直すと `ledger_stopped`。その呼び出しの書き込みは 1 回・fsync は 1 回。再開は実費の行の hash でだけ、数（実費）は引き継ぐ。
+- 止まった後: 予約済みの試みの結果（購入の結果を含む）と照らし合わせは残る。新しい予約・許し・止める行は拒む。開き直しても止まったまま。再開すると数に全て入っている。
+- `finish` を通して: gas の実費 101（予約 100）と購入の成功で終える → 5 つの結果が残り、`finish` は投げない → 次の `begin` は `attempt/ledger_stopped`（何も書かない・門も開かない）→ 閉じて開き直すと `ledger_stopped` → 新しい承認で再開すると、成功 1・実費 101・未決 0。
+- 止めた後に続く行の決まり（予約・許し・起動・止める行を足した記録は `ledger_corrupt`）は、書いた時から通った（前の版は、もっと狭い決まりで同じ行を拒んでいた）。決まりを外す sabotage で落ちることを確かめ、戻した。
+- 自分の 1 回目の試験 1 件の期待を直した（「止めた後は結果・照らし合わせも拒む」→ 新しい行いだけを拒む）。b4 より前の試験の期待は変えていない。
+- 結果: b4 の試験 8 ファイル、392 件が通る。指定の組 42 ファイル、2,436 件が通る。`npm run types` は通る。編集は Edit だけ（heredoc・`sed -i` なし）。自分の起動したプロセスは残っていない。
+
+**b5 への注意**: 実費が予約を越えた試みの後は、照らし合わせだけの起動ではなく、**止まった記録**になる（開くには新しい承認が要る）。b5 の照らし合わせの道具は、止まった記録を、再開の承認なしには開けない前提で作る。
+
+#### b4: レビュー 3 回目の後（2026-12-20）
+
+**Codex の 3 回目のレビュー**: **REVISE**。2 回目の必須 2 件は閉じた。不変条件の調べで、I6（許しの sha256 が、署名・送信を決める値を全て覆う）と I8（gas の絶対の上限）は「成り立たない」、I5（許しの寿命と、試みへの結びつき）は「確かめられない」。全文は controller が手元に保存。controller の決定（M1〜M3・SHOULD 4 件・NIT 2 件）のとおりに直した。`src/`・`tools/` は変えていない（import だけ: `MAINNET_L1_FEE_RESERVE_MAX_WEI`・`createHttpsJsonRpcTransport`・`createGuardedTransport`）。
+
+**M1: 許しの sha256 が覆う値**（`tests/live/permit.ts`。許しの行は、sha256 `bound` と、値そのもの `terms` を持つ）
+
+| 行い | sha256 で束ねる欄（許しを出す時に決まる） | 規則で確かめる欄（署名・送信の時に決まる） |
+|---|---|---|
+| Router の署名 | 試みの id・種類・上流の URL・chain（`domain.chainId`）・asset（`domain.verifyingContract`）・払い手（`from`）・受取先（`to`）・額（`value`）・規則の値 2 つ（有効な時間の上限 600 秒・始まりのずれの許し 5 秒） | `validBefore`: 今より後で、今から 600 秒以内。`validAfter`: 今 + 5 秒以前で、`validBefore` より前。`nonce`: 32 バイトの hex の形（値は SDK の乱数。許し 1 つで署名は 1 回なので、nonce の数は許しの数を越えない） |
+| facilitator の送信 | 試みの id・種類・chain（tx の `chainId`）・tx の署名者（gas の署名者）・tx の宛先（USDC の contract）・払い手・受取先・額（calldata）・gas の量の上限・1 gas の値段（`maxFeePerGas`）の上限・L1 の分の予約・全部の上限（wei） | tx の `gas` ≤ 量の上限。`maxFeePerGas` ≤ 値段の上限。`gas × maxFeePerGas + L1 の分の予約` ≤ 全部の上限。同じ試みの gas の予約の額 = 全部の上限。ETH の `value` = 0。関数 = `transferWithAuthorization` |
+
+- 子は、許しの値のうち決まった欄を、**自分の範囲の値**とも比べる（送信: tx の値 = 許しの値 = 子の範囲の値。L1 の分の予約 = 子の持つ束の値）。
+- 束ねない欄（理由つき）: tx の nonce と優先分の値段（facilitator の核が決める。優先分は `maxFeePerGas` を越えられない）。calldata の中の買い手の署名の時間と nonce（買い手の署名の検査は Router と facilitator の核）。EIP-712 の domain の名前と版（違えば、本物の token では署名が通らない）。
+- 有効な時間の上限 600 秒は、ここで決めた値（`LIVE_MAX_AUTHORIZATION_VALIDITY_SECONDS`）。**これより長い `maxTimeoutSeconds` を示す上流には、Router の子は署名しない**（P-T14c の上流を選ぶ時に見る）。
+- 試験: 時間だけが違う署名（上限より先・過ぎている・始まりが先）は `validity_window`。規則の値だけが違う許しは `bound_mismatch`。gas の上限だけが違う許し（4 つの欄のそれぞれ）は `bound_mismatch`。gas の量・値段が上限を 1 越える tx は `gas_limit`・`gas_price`。L1 の分を足すと全部の上限を越える tx は `gas_ceiling`。予約の額が全部の上限と違えば `gas_reservation_mismatch`。
+
+**M2: gas の絶対の上限**。不変条件: **「実際の支出は、承認した上限を越えられない。gas の署名者が、上限より多くを持たないから」**。
+
+- (a) 届け出た最初の入金が範囲の gas の上限を越えれば、鍵を読む前に拒む（入口は `config/initial_funding`。子も同じ。1 回目からある検査で、試験もそのまま）。
+- (b) 入口は、鍵を読んだ後・子を起動する前に、**gas の署名者の残高を送信用の RPC から読む**（`eth_getBalance`。`entry-core.ts`）。`残高 + これまでに記録した gas の支出 > 範囲の上限` なら `transports/gas_balance_over_ceiling`。読めない残高（誤りの答え・形の違う答え・接続の失敗）は 0 として扱わず `transports/gas_balance_unreadable`。試験: プロセスの中（上限ちょうど・1 wei 越え・読めない 7 通り・起動し直した時）と、通し（合成の chain の残高を 1 wei 多くすると、入口は子を起動せずに拒む。送信用の RPC の口を止めると「読めない」で拒む）。
+- (c) 試みごとの予約は、最悪の場合の全部の額: `gas の量の上限 × 値段の上限 + 束の「L1 の分の予約の上限」`（`MAINNET_L1_FEE_RESERVE_MAX_WEI`。facilitator の核は、L1 の見積もりがこれを越えれば送らない）。`begin` は、量と値段の上限を受ける（1 つの額ではなく）。包みは、最悪の場合が全部の上限を越える tx を送らない。
+- (d) 2 本目の線: 実費が予約を越えた時は、実費を記録して記録が止まる（2 回目のまま）。
+- **限界**: 残高を見るのは起動の時だけ（起動の後に足された入金は、次の起動まで見えない）。残高は送信用の RPC の答え（その RPC が偽の値を返せば 1 本目の線は働かない。2 本目は残る）。1 本目の線は「gas の署名者の口座を、この実行だけが使う」ことに依る。
+- 直した試験の題: `mainnet-live-ledger-r1.test.ts` の「結果: 実費を記録して、残る形で止める」の題（「以後は全てを拒む」は 2 回目から正しくない）。
+
+**M3: 許しの寿命と、試みへの結びつき**
+
+- (a) **起動の印**: 数の記録を開くたびに、新しい乱数（32 バイト）ができる。起動の行には、その sha256 だけを書く。入口は、乱数を子へ足す env にだけ置く（`MAINNET_LIVE_SESSION_NONCE`。入口自身の env にその名前があれば `config/session_nonce_in_env`）。許しは **lock が持たれている・起動の行の pid = 子の親の pid・子の持つ印の sha256 = 起動の行の sha256** の 3 つがそろった時だけ通る（印を置いた後にも、もう 1 回確かめる）。試験: 2 つ目の入口（別のプロセスが記録を持つ）、前の起動の子（同じ pid の親が開き直した後。古い印）、親が落ちた時（SIGKILL）、pid は合うが印が違う時（でたらめな印・空・記録にある sha256 を印の代わりに渡す）。**この保証が成り立つのは、許しを使う時だけ**（4 回目の後に書き足した。下の「レビュー 4 回目の後」の SHOULD 2）。
+- (b) **結びつき**: 試み N を始めると、予約 5 つ・許し 2 つ・門の入場は、どれも試みの id N を持つ。許しの sha256 は試みの id を含み、使った印のファイルの名前も試みの id を持つ。試みは 1 件ずつなので、門が開いている間に出ている許しは、その試みのものだけ。**終える時、親は 2 つの許しを取り消す**（門を閉じて、渡した要求が済んだ後・結果の行の前に、同じ名前の印を `revoked` の中身で置く。`O_EXCL` なので、子の「使った」と親の「取り消した」はどちらか一方だけ）。取り消した後は、結果の行の前でも、遅れた子は使えない（`already_used`）。試験: 包みの子で「終えた後の遅れた行い」（署名・送信とも 0 回）、通しで「終えると 2 つの印が `revoked`・結果の無い予約が無い・次の試みの許しだけが出ている・前の試みの path は門が断る」。
+  - **示していないこと**: 門が通した要求と、子の署名・送信を、要求ごとに結びつける値は無い（`tools/`・`src/` を変えずには渡せない）。結びつきは「同じ時に進んでいる試みが 1 つだけ」に依る。組み立てた本物の Router・facilitator の子の中で、許しが実際に 1 回使われる所は、b4 の通しでは通っていない（署名・送信は b5）。
+- (c) **印を置いた後・行いの前に子が落ちた時**: 立て直した子にとって、その許しは使った後。行いは 0 回（署名・送信の両方で、SIGKILL で落として見た）。親の側は、印が「使った」なのに呼ぶ側が「行われなかった」と言う行いを「分からない」と書く（未決になる）。
+
+**SHOULD 4 件**
+
+- **合成の道の信頼の境**（`synthetic.ts` の注記。`entry-core.ts`・`compose.ts`・`child.ts`）: 保証するのは (a) 鍵は種から求めた合成の鍵だけ、(b) 合成の道の module が自分で作る transport は、行き先の差し替えが必須で `127.0.0.1` の外なら止まる（入口の残高の読み取りも）、(c) 合成の道が動かす・起動する実行ファイルは `tests/fixtures/` の下だけ（`invocation/synthetic_scripts`。本物の入口と子を、合成の記録で動かす道は無い）、組み立ての listen は loopback だけ。**信頼に依るのは**、`tests/fixtures/` の実行ファイルと、入口に渡す「子の起動の代わり」が何をするか（試験のコードそのもの。ここでは縛れない）。
+- **印の様子を 3 つ（と取り消し）に分ける**: `permitMarkerStateOf` は `used`・`revoked`・`unused`（ENOENT の時だけ）・`unreadable`（directory が本物でない・普通のファイルでない・読めない）。前の `permitUsed`（2 つの値）は無くした。
+- **完了の関門**（`attempt.ts` の `finish`。`gate.ts` の `settled`）: `finish` は非同期になった。門を閉じる → その試みの、後ろへ渡した要求が全て「答えを買い手へ返し終えた」ことを待つ → 許しを取り消す → 結果を書く。途中で切れた要求（`interrupted`）・時間切れ（`timeout`。既定 120 秒。残った要求は切る）の時は、**購入の結果を「分からない」**と書く。Router の署名・送信は、取り消せた（使われていない）なら呼ぶ側の結果のまま、取り消せなかったなら「分からない」（送信なら gas も）。結果を書き終えるまで、その試みは進んでいる（次の `begin` は `busy`）。**限界**: 関門が見るのは、門を通った要求だけ。後ろの入口が答えを返した後に続ける仕事（あれば）は見えない。
+- **offer の欄をどこが確かめるか**（`scope.ts` の `offerProblemOf` の注記と試験）: この関数は scheme・network・asset・受取先・額を見る（scheme と asset を足した）。`maxTimeoutSeconds`・domain・URL は Router・門・許しが見る（注記に、欄ごとの場所を書いた）。この関数を使うのは b5 の買い手の道具（b4 では、まだ誰も呼ばない）。
+
+**NIT**: 「門と許しは別の層」の行を、許しと試験が示すこと・示さないことに書き直した（上の「必須 4 の限界」）。r1 の試験の題を直した。
+
+**形が変わった所（b5 が使う継ぎ目）**
+
+- `attempts.begin({ attempt, orderId, gasLimitCeiling, maxFeePerGasCeilingWei })`（`gasCeilingWei` は無くした）。`attempts.finish(...)` は `Promise<{ barrier, recorded }>`（`recorded` = 実際に書いた結果）。
+- `ledger.grant(kind, attempt, bound, terms?)`・`ledger.sessionNonce`・起動の行の `nonceHash`（**前の形の記録は開けない**: `nonceHash` の無い起動の行は `ledger_corrupt`。本物の記録は、まだ 1 つも無い）。
+- `runSyntheticLiveEntry` は `hooks` が必須。合成の道の実行ファイルは `tests/fixtures/` の下だけ。
+- 子の env に `MAINNET_LIVE_SESSION_NONCE` が要る（無ければ `config/env_missing`）。
+
+**進め方の記録**
+
+- 試験を先に書いた。直す前に落ちることを見たもの: 数の記録（3 件）、試みと門（17 件）、入口・子・静的な守り・本物の道（24 件）、offer（4 件）。
+- **先に落ちることを見なかったもの**: 包みの試験（`mainnet-shape-live-permit.test.ts` の新しい 12 件）は、試験は先に書いたが、部品（`permit.ts`）を書くまで import が通らず、走らせたのは実装の後だった。通しの新しい断言（許しの値・取り消しの印・残高）も、実装の後に初めて走らせた。どちらも、守りを外す sabotage で落ちることを確かめて、戻した（3 回: 起動の印の検査・時間の規則・gas の量と値段 → 4 件が落ちた。2 つの sha256 の検査・L1 の分・取り消しの印 → 12 件が落ちた。入口が渡す印・残高の比べ → 4 件が落ちた）。`SABOTAGE` の綴りは残っていない。
+- 3 回目の sabotage（残高の比べを外す）で、通しの入口が終わらず、試験が時間切れになり、通しの Router の子が 1 つ残った。自分の試験が起動したものと確かめて（実行ファイルと起動の時刻）、その pid だけを止めた。
+- 自分の前の試験の期待を変えた所: 試みの引数の形、`finish` を待つ形、合成の道に本物の実行ファイルの名前を渡す試験（前は鍵の不一致で拒んだ。今は、その前の `synthetic_scripts` で拒む。通しの名前で、鍵の不一致も見ている）、静的な守り（行き先の差し替えの包みの場所が `child.ts` から `synthetic.ts` へ。`hooks` に触れる file に `entry-core.ts`・`synthetic.ts`）。b4 より前の試験の期待は変えていない。
+
+**結果**: b4 の試験 8 ファイル、446 件が通る。指定の組（b4 の試験を含む）42 ファイル、2,490 件が通る。`npm run types` は通る。編集は Edit・Write だけ（heredoc・`sed -i` なし）。自分の起動したプロセスは残っていない。
+
+**b5 が満たすこと**（3 回目のレビューの Part D。b5 の受け入れの条件）
+
+1. **買い手の署名の一生**: 予約した試み 1 つにつき、買い手の署名の委ねがちょうど 1 回であることを示す（取りやめ・例外・起動し直しを含む）。
+2. **試みの完了の関門**: 試みが、いつ確かに終わったと言えるかを決める。次の購入を受ける前に、残っている非同期の仕事・時間切れ・取りやめを試験する。
+3. **署名の同一性の全体**: 有効な時間と、署名の同一性（nonce など）を、注文・offer・tx の証拠と一緒に記録して確かめる。署名の前に行う検査と、照らし合わせの時に行う検査を、分けて決める。
+4. **全部を含めた gas の勘定**: 保守的な予約の決まりを定め、関わる手数料の成分を含め、「越えられない上限」と「越えた時に止める」を区別する。
+5. **証拠に基づく結果の分け方**: 数の記録の種類ごとに、成功・失敗・分からない・行われなかった、の決め方の表を定める。証拠が無い・読めないことと、「無いと確かめた」ことを区別する。
+6. **落ちる所の網羅**: 印を置いてから行いまでの間、`finish()` の書きかけ、gas から購入までの間、照らし合わせの途中での中断を試す。それぞれの後で、戻った数と、次に許される行いを確かめる。
+7. **止まった記録からの再開**: 実費が予約を越えた後に、未決の購入が残ったまま、新しい承認で再開できることを示す。前の数が全て残り、普通の起動は拒まれたままであること。
+8. **合成の通しの証拠**: 組み立てた本物の子を通して、払う購入を 1 件やり遂げる。2 つの決済（買い手 → Router、Router → 上流）・API の受け渡し・買い手の領収・保存して開き直した結果・確定を、それぞれ独立に確かめる。
+9. **オーナーに見せる上限の報告**: 6 つの上限のそれぞれについて、予約・消費・未決・残りを分けて報告する。元の承認の id と、再開した承認があればその id を含める。
+
+**オーナーへのリスクの一覧（P-T14c の承認の時に示す）**（3 回目のレビューの Part C。守りの棚卸しであって、全ての抜け道を除いたという証明ではない）
+
+- **実際の gas が予約を越える。** 保守的で、守らせられる、全部を含めた費用の上限を前提にする。（3 回目の後: 予約は L1 の分の予約の上限を足した額で、gas の署名者の残高を起動の時に確かめる。それでも L1 の実費が束の上限を越えることは、形の上では除けない。その時は、実費を記録して止まる。）
+- **手元の保存先の完全さが失われる。** 数の記録・使った印の directory・journal が、信頼できる持ち主のもとにあることを前提にする。同じ利用者の権限での書き換えは、守りの外。
+- **過去の状態が戻される・勘定の続きが失われる。** 実行の間じゅう、正しい数の記録が 1 つだけであることを前提にする。正しい古い写しは、今の状態と見分けられない。
+- **許しの状態の耐久が失われる。** 「無ければ作る」と fsync が、プロセスや機械の故障の後も、求めるとおりに働くことを前提にする。
+- **買い手の普通の順序の外で要求が起きる。** loopback の環境を、この実行だけが使うことを前提にする。後ろの Router の port は、門の検査の外にある。許しの層は、それとは独立に要る。
+- **プロセスの持ち主・行いの帰属があいまいになる。** 許しを出した入口・条件を満たす要求・子の行いが、実行の間じゅう正しく結びついていることを前提にする。（3 回目の後: 起動の印と、終える時の取り消しを足した。要求ごとの結びつきは無い。）
+- **結果の分け方を誤る。** b5 が、十分な肯定的な証拠なしに、予約を「行われなかった」として放さないことを前提にする。分からない結果は、枠を持ったままにする。
+- **買い手の署名が予約を越える。** 1 回きりの買い手の署名は、b5 で実装した（`tests/live/buyer.ts` の `oneShotBuyerSigner`: 署名の前に、使った印を残す）。残る前提は 2 つ: **印が残ること**（使った印は手元の disk にある。消す・古い写しに戻すと、同じ試みでもう 1 度署名できる）と、**鍵をこの道具だけが持つこと**（同じ買い手の鍵を、ほかの process・ほかの道具が使えば、印は何も止めない）。
+- **RPC の証拠・入金の届け出が正しくない。** 独立した信頼できる証拠と、確かめた入金を前提にする。設定の届け出だけでは、実際の残高は分からない。（3 回目の後: 入口は残高を送信用の RPC から読む。その RPC の答えを信頼することは、前提として残る。）
+- **束の上限のほうが広い。** `src/deployment-constants.ts` の束は、購入 200 件と 0.002 ETH を許す。この実行の案は、試み 6 件と 0.0005 ETH。束は、狭い承認を独立には守れない。
+- **道具の外で行いが起きる。** この実行だけの口座と、その署名の能力をこの実行だけが使うことを前提にする。手元の数の記録は、関係のない動きを数えられない。
+
+**b5 で足した、受け入れた限界（オーナーに示す。Codex の b5 の 3 回目のレビューの「Accepted limits to disclose to the owner」の 6 件）**
+
+- **（b5 の追加）証拠に頼る立ち直りには、時間の上限が無い。** 未決の予約は、証拠が読めるようになるまで（署名の期限が確定した block で過ぎるまで、など）、決着しない。道具は、時間で打ち切って決着させない。
+- **（b5 の追加）決着しない gas は、数えたまま残る。** 「払ったが credential が出なかった」（`paid_without_credential`）を含む。予約した額を、使ったものとして数え続ける。実費は、人が別に確かめる。
+- **（b5 の追加）手元の保留の印の完全さは、disk が信頼できる形で残ることに頼る。** 運用者の保留の印（`records/operator-hold.json`）・実施を終える印（`records/retirement.json`）を消す・古い写しに戻すことは、次の起動からは見分けられない。印が書けなかった時は、その起動は何も進めずに終わるが、次の起動は、その保留を知らない（手順書が、進むことを禁じる）。
+- **（b5 の追加）準備の口の確かめは、最後の確かめから送信までの間の facilitator の死を、除けない。** 道具は、始める直前と、始めた直後に読むが、その後は読まない。
+- **（b5 の追加）失敗した（revert した）送信からの立ち直りは、今は単体の試験の証拠だけ。** 通しの試験の chain では、失敗する送信を、確かな形で作れない（下の「b5: レビュー 3 回目の後」に理由）。
+- **（b5 の追加）確定は、設定した証拠用の RPC に頼る。運用者による、独立した確かめが要る**（手順の 4 と、上の `unused_after_expiry` の確かめ）。
+- **（b5 の追加・レビュー 4 回目）gas の越えの再開の承認は、それまで見つかっていなかった「実施を終える理由」を起動が見つける前に、使われることがある。** 再開した起動は、何よりも先に全ての試みを数え上げ、そこで理由が見つかれば、止める行を書いて終える。その時、承認は既に使われている（再開の行が書かれた後）。確かめるだけの起動は、記録と数の記録の突き合わせ・成功した購入の確かめ直しは行うが、未決・失敗の購入について、競合する証拠を全て集め直すわけではない。
+- **（b5 の追加・レビュー 4 回目）実施を終える理由を残す 2 つの書き込み（試みの記録の欄・印）が、両方とも失敗し、しかも、その理由の証拠が一時のものだった時は、後の起動から、その理由を作り直せない。** その起動は、何も決着させずに、終了の符号 1 で終わる（出力の `NOT RECORDED:` と `ended` の行だけが残る）。運用者が、その出力を保留として記録し、再開の承認を出さないことに頼る（手順）。**（レビュー 5 回目の但し書き）** 記録の directory 全体が書けない故障は、知らせる側にも及びうる: 上限の表のファイルは保存されず、知らせは、標準出力の行だけになる（凍った後の診断の書き込みの失敗は、知らせを止めない。ただし、凍る前の書き込みの失敗は、`live driver failed` と終了の符号 1 だけで終わる: 手順は、これも保留として扱う）。逆に、読みの側は厳しくした: 記録の directory の `.json` のファイルが 1 つでも、一時でも、読めない・JSON として読めない間は、「実施を終える理由がある」として扱い、再開を受けない（読めるようになれば、中身で決める）。
+- **（b5 の追加・レビュー 5 回目）準備できていることを見た記録（ready-seen）と、上限の表のファイル（`limits.json`・`limits.md`）が書けないことは、起動を終える理由にしていない。** そのため、起動し直した後に、準備の履歴（1 度でも準備できていたか）や、保存した上限の表が、無い・古いことがある。上限の表は、どの起動も数の記録から作り直して出力する（出力が正）。
+- **（b5 の追加・レビュー 5 回目）本物の実施でしか確かめられないこと**: 実際の 2 つの足（買い手 → Router、Router → 上流）の決済、実際の gas の費用、API の届け、買い手の受け取り、保存して開き直した結果、独立に確かめた chain の確定。合成の試験（この節）は、道具の決まりを確かめるだけで、これらを確かめない。
+
+#### b4: レビュー 4 回目の後（2026-12-20）
+
+**Codex の 4 回目のレビュー**: 3 回目の M1・M2 は閉じた。M3 は一部が閉じた。新しい必須 1 件と SHOULD 2 件。3 件とも直した。
+
+**必須: 送信が「分からない」時に、gas の予約を放していた**（`attempt.ts` の `finish`）
+
+- 前の形: 呼ぶ側が「送信は分からない・gas は行われなかった」と言うと、gas を「行われなかった」と書いて予約を放した。決着した gas の行は、後から照らし合わせられないので、誤りが残った。
+- 今の決まり（書く送信の結果ごと）:
+  - 送信を「行われなかった」と書く時（= 許しを取り消せて、呼ぶ側もそう言う時）だけ、gas を「行われなかった」と書ける。
+  - 送信を「分からない」と書く時（呼ぶ側が言った時も、関門や印からそう決めた時も）、gas は「分からない」（予約の全部の額が数に残り、未決として照らし合わせを待つ）。例外は 1 つだけ: 関門が済んでいて、呼ぶ側が送信を「分からない」と言い、gas の実費（成功か失敗と、wei）を示した時は、その実費を書く。関門が済んでいなければ、実費を示されても使わない。
+  - 送信を成功・失敗と書く時に、呼ぶ側が gas を「行われなかった」と言えば、「分からない」と書く。
+- 上の「レビュー 3 回目の後」の完了の関門の行の「取り消せたなら呼ぶ側の結果のまま」は、送信と Router の署名についてのことで、gas はこの決まりに従う。
+- 試験（`mainnet-live-attempt.test.ts` に 5 件。直す前に 5 件とも落ちることを見た）: 呼ぶ側が送信「分からない」+ gas「行われなかった」（印が使われていた時・取り消せた時）、関門が `interrupted`、関門が `timeout`（呼ぶ側の言い分 3 通り）、記録を開き直す、送信と gas を別々に照らし合わせる。それぞれの段で数（送信の数・gas の wei・未決の数）を確かめた。
+
+**SHOULD 1: 後ろの入口の答えが途中で切れた時**（`gate.ts`）
+
+- 後ろの答え（header は届いた後）に `error`・`aborted`・`end` の前の `close` が起きたら、買い手との接続を閉じ、その要求を「返し終えていない」とする。関門は `interrupted` を返す。
+- 試験 2 件（後ろの代わりが、header と本文の一部を返して切る。普通に切る形と reset の形）。普通に切る形は、直す前に落ちた（買い手が待ち続け、時間切れになった）。reset の形は、直す前から通っていた（外へ出す要求の側の error で閉じていた）。
+
+**SHOULD 2: 許しの寿命の保証の範囲**（`permit.ts` の注記と、この記録）
+
+- 起動の印・lock・親の pid の保証が成り立つのは、**許しを使う時**（印を置く前と、置いた直後の 2 回の検査）。
+- 最後の持ち主の検査と、その後に委ねる行い（署名・送信）は、別々の操作。検査の後に親が終わる・記録が開き直されることは防げない。
+- **使った印があることは、行いが済んだことを示さない**（始まったかも分からない）。親は、証拠が無ければ「分からない」として扱う。
+
+**進め方と結果**: 試験を先に書き、落ちることを見てから直した（上のとおり。reset の形の 1 件だけは、先に通っていた）。b4 の試験 8 ファイル、453 件が通る。指定の組（b4 の試験を含む）42 ファイル、2,497 件が通る。`npm run types` は通る。編集は Edit・Write だけ。`tools/`・`src/` は変えていない。b4 より前の試験の期待は変えていない。自分の起動したプロセスは残っていない。
+
+**b4 の Codex の 5 回目のレビュー**（gpt-6.3-astra、2026-12-20）: **APPROVE**（必須なし、推奨なし。1〜4 回目は REVISE）。10 個の不変の条件は、成り立つが 3 つ（I1・I6・I9）、前提つきで成り立つが 7 つ。**レビューの限界**: reviewer は、守りをすり抜ける方法を網羅して探すことは引き受けず、条件ごとの確かめを行った。独立の確かめが及ばなかった範囲は、P-T14c の承認の時に、リスクの一覧と一緒にオーナーに示す。reviewer は試験を自分では走らせていない。controller が b4 の試験と静的な守りを自分で走らせた: 12 ファイル、492 件が通る。`npm run types` は通る。
+
+### b5（買い手の道具と、購入ごとの照らし合わせ。2026-12-20）
+
+**できたこと**: 購入の流れの全体が、手元の通し（b4 の入口・本物の Router の子・84532 の束で動く本物の facilitator の核・b3 の https の transport と chain io・許し・門・数の記録）で動く。相手は全て loopback の合成（合成の chain・その前の https の口・支払いを合成の chain に載せる https の上流）。本物の相手には届いていない。リポジトリの承認の記録は「未承認」のままで、本物の入口は拒む。`src/` は変えていない。`tools/` は、b3 の部品 `tools/evm-facilitator-mainnet-chain-io.ts` の 1 ファイルだけを直した（下の「見つけたこと 1」。controller の判断）。
+
+**ファイル**
+
+| ファイル | 中身 |
+|---|---|
+| `tests/live/buyer.ts`（新） | 買い手の道具。公式の client（`x402Client.fromConfig`・`wrapFetchWithPayment`・`ExactEvmScheme`）を変えずに使う。試みごとに 1 回だけ署名する署名器（買い手の印 `buyer_sign.<試み>.used` を `O_EXCL`・fsync で置いてから署名。印があれば署名しない）。署名の前の検査 |
+| `tests/live/reconcile.ts`（新） | 証拠から結果を決める（I/O なし）。証拠の 3 つの状態・結果を決める表・8 つの輪・止める理由・gas の予約・上限の表・記録に残す形 |
+| `tests/live/driver.ts`（新） | 試みの進め方（1 件ずつ）。証拠を集める・`begin`／`finish`・照らし合わせ・止める条件・購入の記録・上限の表の保存 |
+| `tests/live/driver-run.ts`（新） | 入口が立った後の進め方（本物の入口が呼ぶ）。入口が返したものだけを受ける |
+| `tools/evm-facilitator-mainnet-chain-io.ts`（b3 の部品の直し） | `estimateTransferGas` を作った（下の「見つけたこと 1」）。b3 の試験 `tests/wire/mainnet-chain-io-https.test.ts` に試験を足した |
+| `tests/fixtures/mainnet-live-demo/driver.ts`・`settling-upstream.ts`・`rpc-tap.ts`（新） | 通しの入口（道具つき）・支払いを合成の chain に載せる上流・https の口と chain の間の中継（答えを書き換えられる） |
+| `tests/unit/mainnet-live-reconcile.test.ts`（新。71 件）・`tests/wire/mainnet-shape-live-purchase.test.ts`（新。27 件） | 試験 |
+
+**b4 のファイルに入れた変更**（全部）
+
+- `tests/live/entry-core.ts`: 入口の戻り値に `io`（証拠を読む口: 役割ごとの JSON-RPC・上流への GET・記録の場所・facilitator の `/ready`・束の gas の上限）を足した。動いている起動・照らし合わせだけの起動の両方。鍵・門・子は持たない。
+- `tests/live/entry.ts`: 起動が通った後に `runLivePurchases`（`driver-run.ts`）を呼ぶ。拒む時の動きは同じ。
+- `tests/live/child.ts`: 変えていない（b3 の部品 `mainnetChainIoOf` をそのまま渡す。途中で置いた見積もりの包み `tests/live/gas-estimate.ts` は、部品の側を直した後に消した）。
+- `tests/live/env.ts`: `MAINNET_LIVE_PURCHASES`（この起動で行う購入の数。既定 0）。`tests/live/scope.ts`: `buyerResourceUrlOf`。
+- `tests/fixtures/mainnet-live-demo/shared.ts`・`router-child.ts`・`world.ts`: 見届けの間隔を試験から短くする env（通しの子だけが読む。production の既定は変えていない）、`startDemoWorld({ settling })`、`prepareDemoDeployment` の `witnessIntervalMs`、`command` の待ち時間の引数。無指定は b4 のまま。
+- **b4 の試験の期待を変えた所は 1 つ**: `tests/unit/mainnet-live-startup.test.ts` の、照らし合わせだけの起動の戻り値の key の一覧に `io` を足した（上の変更のため）。`tests/unit/mainnet-live-real-inert.test.ts` は、試験を 2 件足しただけ（既にある期待は変えていない）。
+
+**見つけたこと**（P-T13 と P-T14c に関わる）
+
+1. **b3 の chain io だけでは、本物の核は 1 件も送れなかった。b3 の部品の側で直した。** 核の mainnet の形の settle は、送る前に `io.reader.estimateTransferGas` を呼び、読めなければ `gas_estimate_unreadable` で断る（`tools/evm-facilitator.ts` の `mainnetGateAndClosedSeam`）。b3 の `tools/evm-facilitator-mainnet-chain-io.ts` は、これを「核は使わない」として `unsupported` にしていた。最初の通しで、Router が 409 `source_rejected`、facilitator が `gas_refused … gas_estimate_unreadable` を出して分かった。
+   - 直し（b3 の部品の中）: `estimateTransferGas` は、部品の `call`（1 回の JSON-RPC。再送なし）で `eth_estimateGas` を 1 回だけ出す。欄は `from`（gas の署名者）・`to`（資産）・`data`（送る取引と同じ `transferWithAuthorization` の calldata）だけ。正しい形の正の数（uint64 の内）だけを受ける。0・大きすぎる値・形の違う答えは `malformed_answer`、node の error は `rpc_error`、transport の失敗は `rpc_unavailable`、r・s・v に分けられない署名は要求を出さずに `unsupported`。新しい符号は足していない。冒頭の注記（「核は使わない」）を直した。
+   - `waitForReceipt` は `unsupported` のまま。核を読んで確かめた: mainnet の形の settle は `settleInLine` の中で `mainnetGateAndClosedSeam` に分かれ、送った後の receipt は入口の送る口（`io.mainnetSend.receipt`）、起動の時の照合（`recoverAtStart`・`resolveUnresolved`）は `reader.receipt`・`reader.authorizationState` で読む。`reader.waitForReceipt` を呼ぶのは、testnet の形の settle（分かれた後の行）だけ。
+   - 試験（`tests/wire/mainnet-chain-io-https.test.ts`。先に書き、30 件が落ちることを見てから直した）: 「gas の見積もり（`estimateTransferGas`…）」の 24 件（params を丸ごと比べる・正の数を受ける・形の違う答え 11 通り・JSON-RPC の error・envelope と transport の失敗 5 通り・分けられない署名 3 通り・核の厳しい読み口）、2 つの枠のそれぞれで「https の口に 1 回だけ出す」「期限は、ほかの読み取りと同じ」「口が落ちる間」の一覧に追加。b3 の試験の期待を変えた所は 1 つ: 「作らない読み取り」の試験から、gas の見積もりが `unsupported` であるという期待を外した（空の署名は、今も要求を出さずに `unsupported`）。
+   - **本物の核が、この部品のまま送信まで届く**ことの試験は、`tests/wire/mainnet-shape-live-purchase.test.ts` の「b3 の chain の読み取りの部品…をそのまま渡した本物の核が、送信まで届く」に置いた（4 件）。核・起動側・Router・https の transport が全部そろうのは、この通しだけなので。見積もりの要求が送信用の口に 1 回（gas の署名者から token へ）で、核が送ること。見積もりが読めない 3 通り（node の error・0・形の違う答え）では、要求は 1 回で、核は送らないこと。合成の chain は `eth_estimateGas` を持たないので、通しでは中継が答える。
+   - 壊した結果: 見積もりの値の検査（0・上限・形）を外すと、上の 24 件のうち 12 件が落ちた。戻して通る。
+   - b3 の境界の試験（`tests/unit/mainnet-real-connection-boundary.test.ts`）と、行の固定（`tests/unit/payment-reasons-pin.test.ts`）は、変えずに通る（`tools/evm-facilitator.ts` は触っていないので、行は動いていない）。
+2. 合成の chain は `eth_estimateGas` を持たず、receipt の実効の値段（5e6）が、https の口の既定の base fee（5e6）＋ priority（1e6）と合わない（核は、合わない receipt を結びつけず、Router は 409 `source_settle_unknown`）。通しの世界だけ、中継が `eth_estimateGas` に答え、口の base fee を 4e6 にした。合成の側の都合で、本物には関わらない。
+3. 数の記録の「止める理由」は `[a-z][a-z0-9_]*` だけを受ける。食い違いの理由を `reconciliation_mismatch:<輪>` にしていた間、止める行が書けず、止まらなかった（通しの試験で分かった）。`reconciliation_mismatch_<輪>` に直し、形で拒まれた時は決まった理由（`driver_stop`）で止め、止める行が書けなかった時は、その起動の間、次を始めないようにした。
+
+**証拠から結果を決める表**（`reconcile.ts` の `decideActions`・`decidePurchase`）
+
+証拠は 3 つの状態を持つ: ある・**読めて、無いと確かめた**・読めない。読めない証拠からは、予約を放す結果も、成功も、食い違いも決めない（「分からない」のまま）。
+
+| 種類 | 行われなかった | 成功 | 失敗（数は減らさない） | 分からない |
+|---|---|---|---|---|
+| 買い手の署名 | 買い手の印が「取り消し」 | 印が「使った」＋（chain で使用済み・facilitator の送信の行・払う要求の答え のどれか） | 印が「使った」で、確定した block の時刻が署名の終わりを過ぎ、chain で未使用と読めた | 印が無い・読めない／使った証拠が無く、期限もまだ |
+| Router の署名 | 許しの印が「取り消し」 | 印が「使った」＋ Router の記録に発行の署名の行 | — | 印が無い・読めない／行が無い・記録が読めない |
+| 送信 | 許しの印が「取り消し」 | 印が「使った」＋ facilitator の記録に送信の行 ＋ 成功の receipt | 失敗の receipt／facilitator の「送る前にやめた」行 | 印が無い・読めない／行が無い／receipt が無い・読めない |
+| gas | 送信が「行われなかった」 | receipt の費用 = facilitator の記録の費用 = 残高の差で、nonce が 1 つ進んだ（実費を書く） | 「送る前にやめた」で、残高も nonce も動いていない | 3 つのどれかが読めない・合わない |
+| 購入 | — | 8 つの輪が全て合う | 払っていないと言える／払ったが credential が出なかった・使う前に落ちた（この 2 つは止める） | それ以外（読めない・待ち・食い違い） |
+
+`finish` に渡す「行われなかった」は、印が今「無い」時だけで、`finish` が門を閉じてから印を取り消せた時だけ残る（取り消せなければ「分からない」）。
+
+**署名の前の検査と、照らし合わせの検査**（分けてある）
+
+- 署名の前（`buyer.ts`）: 402 の offer を範囲と比べる（版・offer が 1 つ・scheme・network・asset・受取先・額・URL）。違えば署名器を呼ばない。署名器も、署名する値そのものを比べる（型・chain・contract・払い手・受取先・額・有効な時間）。違えば印も置かない。
+- 照らし合わせ（`reconcile.ts`）: 署名の身元（署名者・nonce・有効な時間）を印に残し、chain の取引・facilitator の記録・Router の記録と比べる。
+
+**照らし合わせの輪と、壊した結果**
+
+輪ごとに「その輪の食い違いを無視する」ように壊し、`mainnet-live-reconcile.test.ts`（71 件）を流した。その輪だけを壊す試験が落ち、ほかは通った。戻して 71 件が通る。
+
+| 輪 | 比べるもの | 壊した時に落ちた試験 |
+|---|---|---|
+| `buyer_payment` | 買い手の支払いの取引（hash・払い手・受取先・額・署名者と nonce・有効な時間・成功）、facilitator の送信の行、買い手の領収 | 7 件 |
+| `router_evidence` | Router の証拠の行（hash・block・結びつけた署名） | 3 件 |
+| `issuance` | 発行（上流用の署名の署名者・受取先・額・時間・nonce、header の sha256） | 6 件 |
+| `upstream_settlement` | 上流の答え（200・本文・領収）と、chain の決済の取引 | 6 件 |
+| `witness` | 見届けの行（`finalized`・同じ取引） | 2 件 |
+| `gas` | 残高の差 = receipt の費用 = facilitator の記録、nonce が 1 つ進む | 4 件 |
+| `no_duplicate` | 送信の行・発行の行・同じ署名の注文が 1 つずつ | 3 件 |
+| `accounts` | 買い手・Router の署名者・受取先から、取引が出ていない | 2 件 |
+
+**守りを外した結果**（外す → 試験が落ちる → 戻す）
+
+| 外した守り | 落ちた試験 |
+|---|---|
+| 2 回目の署名を拒む（起動の中の旗・印の `O_EXCL`） | unit「2 回目は拒む」「印が先にある」 |
+| 署名する額の検査 | unit「額が違う」 |
+| offer の URL の検査 | unit「URL が違えば…」 |
+| 見積もりが束の値段の上限を越えたら始めない | unit「見積もりが束の上限を越える…」 |
+| facilitator の保留で止める | unit「facilitator の保留・配備の停止・起動の恒久の拒否」 |
+| 記録のアドレスを短くする | wire (a) |
+| 未決があれば次を始めない | wire (b)・(c) 分からない注文・(f) 取り消し（拒む理由が `awaiting:<試み>` に変わった: 2 つ目の守りが残っていた） |
+| 照らし合わせで止める行を書く | wire (c) 食い違い・退役・credential なし、(f) 上流が答えない・時間切れ |
+| gas の署名者の nonce・思いがけない取引の検査 | wire (c) の 2 件 |
+| 照らし合わせだけの起動で、使われていない印を取り消す | wire (d) の 2 件（未決が 2 でなく 5） |
+| 進んでいる購入がある間は次を拒む旗 | wire (f)「始める前の検査の間…」。この試験は、外した時に (f) のほかの試験が落ちなかったので足した（試みが始まった後は、門と数の記録が別に拒む） |
+| 時間切れで要求を切る | wire (f) 時間切れ（最初は外しても通った: transport の締め切りが先に切っていた。「12 秒より短い」を足して落ちるようにした） |
+
+**受け入れの 9 点**
+
+| # | 条件 | 結果 | 根拠 |
+|---|---|---|---|
+| 1 | 買い手の署名は、予約した試みごとに 1 回だけ（取り消し・例外・起動し直しでも） | 満たす | 買い手の印（置いてから署名）。unit の署名器の試験。wire (d) 印の直後に落ちる（次の起動は署名器を持たない）・(f) 署名の直後に取り消す |
+| 2 | 試みの完了の関門 | 満たす | wire (f) の 4 件（上流が答えない・始める前・時間切れ・取り消し） |
+| 3 | 署名の身元（有効な時間・nonce）を記録して確かめる。署名の前の検査と照らし合わせを分ける | 満たす | 上の節。wire (a) の 8. と、輪 `buyer_payment`・`issuance` |
+| 4 | gas の全部の勘定。越えられない線と、越えたら止まる線 | 満たす（下の注記） | `gasCeilingsOf`: 実行の分は「束の gas の上限 × 見積もりの 2 倍」で、送信の許しが越える取引を送らない（越えられない）。L1 の分は束の予約の上限を足して予約し、実費が越えたら数の記録が止まる。wire (a)（予約の値）・(e) |
+| 5 | 証拠で決める表。読めない・無いと確かめた、の区別 | 満たす | 上の表。unit の表の試験。wire (c) 分からない注文（未決のまま・止めない） |
+| 6 | 落ちる所 | 満たす | wire (d) 4 件: 印と行いの間・`finish` の途中（行 2 つ）・gas の行と購入の行の間・照らし合わせの途中。回復後の数と、次に許されることを見る |
+| 7 | gas の越えで止まった記録を、未決の購入つきで、新しい承認で再開 | 満たす（下の注記） | wire (e): 同じ承認の起動は `ledger/ledger_stopped`。新しい承認（止めた行の hash）で照らし合わせ、数は残る |
+| 8 | 合成の通しの証拠を、それぞれ独立に確かめる | 満たす | wire (a): 2 つの決済（合成の chain と上流の側の記録）・本文の sha256・買い手の領収・見届けの `finalized`・gas（chain の残高）・保存した記録・開き直しての確かめ直し |
+| 9 | 上限の表（最初の承認と再開の承認） | 満たす | `limits.json`・`limits.md`。wire (a)・(e)（`originalApprovalId` と `resumesStop`） |
+
+注記（4・7）: 本物の核は、自分の予約（数の記録の予約より小さい）を越える費用の receipt を結びつけない。その場合は「払ったが credential が出ない」になる（wire (c) で見た）。そのため (e) の「数の記録の予約を越える実費」は、通しの入口の試験の口で、`finish` に渡す実費に足して作った。越えた後の動き（止まる・再開・数が残る）は本物の部品で見たが、越える実費そのものは、核を通って出たものではない。
+
+**測った時間**（通しの成功する購入。合成の chain、見届けの間隔 300 ms。3 回）
+
+| 区切り | 始めてからの時間 |
+|---|---|
+| 予約（`begin`）まで | 99〜225 ms |
+| 払う要求の答え（買い手の決済と発行） | 539〜996 ms |
+| 上流の本文 | 553〜1010 ms |
+| `finish` | 607〜1062 ms |
+| 照らし合わせ済み（見届けの `finalized` の後） | 775〜1374 ms |
+
+Base Sepolia では、見届け（確定）に十数分かかる見込み。本物の進め方は、最長 40 分待つ（`LIVE_SETTLE_WAIT_MS`）。
+
+**限界と、確かめていないこと**
+
+- 本物の相手（Base Sepolia・本物の上流）には 1 回も届いていない。`driver-run.ts`（本物の入口の進め方）は、承認が無いので、本物の入口からは動いていない。通しの入口から呼んで動くことは見た（wire「本物の入口が呼ぶ進め方…」: 1 件買う・表を出す・数を頼まない起動は買わない）。
+- 配備の全体の停止は、試験が Router の journal に停止の行を足して見た（本物の Router が停止の行を書く条件は起こしていない）。
+- 買い手の要求と、子の行い（署名・送信）を、要求ごとに結びつける仕組みは無い（b4 のまま）。試みは 1 件ずつで、試みの id で結びつける。
+- 記録に残したアドレスは短い形なので、記録どうしの比べは短い形で行う（chain・journal から読んだ値は、完全な形で範囲と比べる）。
+- 上流に届かなかった・200 でなかった場合は、食い違いとして止める（道具は、上流に 1 回しか示さない。credential の取り直しは作っていない）。
+- 上限に達した後は、ふつうの起動が拒まれる（b4）。最後の成功が「見届け待ち」で残った時、その確かめ直しは、ふつうの起動ではできない。（レビュー 1 回目の後: 確かめるだけの起動を足した。下の「b5: レビュー 1 回目の後」）
+- 起動側の「起動し直さない」の知らせは、このプロセスの stderr の行から読む。（レビュー 1 回目の後: 読むのをやめた。下の同じ節）
+- 読めない証拠の区別は unit で見た。wire では「無い」（上流の取引が chain に無い）の側だけ。
+- 門での offer の食い違いは wire でも見た（「門での offer の食い違い…」2 件）: 上流の額が違えば、Router の 402 の額が範囲と違い、買い手の道具が署名の前に拒む（`offer_amount`）。上流の受取先が違えば、Router が offer を出す前に断る。どちらも、買い手の印は「取り消し」、数の記録の買い手の署名は「行われなかった」、購入は失敗で決着する。
+
+**進め方と結果**: unit の試験は先に書いて落ちることを見た（ただし、最初の落ち方は「module が無い」だった）。wire の試験の多くは、道具を書いた後に書いた（順が逆）。その代わりに、上の表のとおり守りを外して落ちることを見た。b3 の部品の直しの後: b3 の試験 3 ファイルと b4・b5 の試験 10 ファイルを合わせた 13 ファイル 815 件、広い組 44 ファイル 2626 件が通る。`npm run types` も通る。終わった後に、残ったプロセスは無い。
+
+**P-T14c の運用の手順**（オーナーの承認の後だけ）
+
+（レビュー 1 回目の節 H の 6 点を足した版。足した所は「H」と書く。）
+
+始める前に記録すること（H。1 つでも欠けていれば、始めない）:
+
+- **5 つの行いの承認**を、それぞれ記録する: 買い手の署名・Router の署名・送信・gas の支出・購入（回数と額の上限つき）。承認した人・日付・範囲の sha256。
+- **資金の出どころと日付**: どの faucet・どの口座から、いつ、いくら入れたか。**faucet の上限**（1 回の額・1 日の額・アドレスごとの回数）を、そのままの数で書く。
+- **承認した上流の運営者と、RPC の運営者 2 つ**（送信用・証拠用。別の運営者であること）。host の名前と、確かめた日付。
+- 下の 2.（承認の記録の id・日付・sha256 の書き換え）**だけでは、入口は動かない**: 範囲のファイル・鍵・資金・RPC・数の記録の置き場所の全てが、起動の検査を通ること、そして上の記録がそろっていることが要る。書き換えは、オーナーの承認の後に、オーナーの指示で行う。
+
+用意するもの:
+
+1. 範囲のファイル（`tests/live/scope.example.json` の形。リポジトリの外に置く）。その sha256。
+2. オーナーの承認: `tests/live/approval-record.ts` を、承認の id・日付・範囲の sha256 で書き換える（承認ごとに新しい id）。
+3. 新しい鍵 3 つ（買い手・Router の署名者・gas の署名者）。鍵のファイルは 0600、リポジトリの外。
+4. 資金: 買い手に USDC（買う回数ぶん）、Router の署名者に USDC（上流への額 × 回数）、gas の署名者に ETH（範囲に書いた額ちょうど）。
+5. RPC の URL 2 つ（送信用と証拠用。別の運営者）。env は `tests/live/env.ts` の名前。数の記録・印・journal の置き場所は、空の directory。
+
+順番:
+
+1. `MAINNET_LIVE_LEDGER_INIT=1 MAINNET_LIVE_PURCHASES=0 node --import tsx tests/live/entry.ts`。起動の検査だけ。`{"event":"listening"…}`・`{"event":"idle","hold":null}` と上限の表（消費は全て 0）が出たら、SIGINT で止める。拒まれたら、その符号を直すまで先へ進まない。
+2. `MAINNET_LIVE_LEDGER_INIT` を外し、`MAINNET_LIVE_PURCHASES=1` で同じ命令。1 件だけ買う。
+3. 出た行を見る: 最初に `{"event":"startup","hold":null}`（数の記録の全ての試みが、記録のファイルと合った）。`{"event":"purchase", "status":"reconciled", "purchase":"succeeded"}` で、`links` の 8 つが全て `ok`、`ledgerRefused` は空。上限の表は、試み・署名 2 種・送信・成功が 1 ずつ、gas は実費。
+4. **次の 1 件の前に、道具と別の手段で確かめる**（H）。記録（数の記録の隣の `records/<試み>.json`）を見て:
+   - **2 つの取引の身元**（買い手の支払い・上流の決済）を、block explorer（道具が使った RPC と別の運営者）で見る: hash・額・払い手・受取先・block の hash。記録のアドレスは「短い形 + sha256」なので、範囲のファイルの完全なアドレスの sha256（小文字にして取る）と比べる。
+   - **正しい鎖での確定**: 2 つの取引の block が、explorer でも finalized で、block の hash が記録の `blockHash` と同じ。高さだけで判断しない。
+   - **gas の勘定が全部そろっている**: gas の署名者の残高の差 = 記録の実費 = facilitator の journal の `settled` の行の額。その行の取引の hash・block・nonce が、receipt と同じ（記録の `gas` の輪が `ok`）。L1 の分（`l1Fee`）が receipt にある。
+   - **開き直した記録**: 入口を SIGINT で止めた後、下の「確かめるだけの起動」を行い、`ok` が `true` であること。
+5. 4 つとも合っていれば、次の 1 件を同じ命令で行う（1 回の起動で 1 件ずつ）。
+
+起動し直しで守ること（H）:
+
+- **数の記録・印（permit）・Router の journal・facilitator の journal と控え・最初の残高と nonce の記録（`records/baseline.json`）・購入の記録（`records/`）は、どの起動し直しでも、そのまま残す。** 場所も中身も変えない。写しを取るのはよい（読むだけ）。
+- **誤りから戻すために、作り直さない**: `MAINNET_LIVE_LEDGER_INIT=1` は、最初の 1 回だけ。拒まれた・止まった・読めない時に、数の記録や directory を消して作り直してはいけない（多くても 1 回の保証が無くなる）。記録が無い・壊れている試みがあると、道具は数の記録を止める（`purchase_record_missing`・`purchase_record_malformed`・`purchase_record_inconsistent`・`purchase_reverify_failed`）。
+
+発行の後の、facilitator だけの起動し直し（H。計画に入れて 1 回行う）:
+
+- いつ: 1 件目の購入が `reconciled` になった後（発行と上流の決済が済んでいる）。入口は動かしたまま、facilitator の子だけを止める。起動側が起動し直す。
+- **止める相手の決め方**（レビュー 2 回目の細部。前の版の「stderr の `listening on port` の行の後の pid」は誤り: その行に pid は無い）: 入口に渡した PID のファイル（env `MAINNET_LIVE_PIDS`。この手順では必ず置く。子が立つたびに、`<役> <pid>` の 1 行が足される: `tests/live/child.ts` の `notePid`）を読む。**役が `facilitator` の最後の行**の pid を取る。止める前に、**役を確かめる**: その pid のプロセスが今もあり、命令の行（`ps -o command= -p <pid>`）が facilitator の子の入口であり、親（`ps -o ppid= -p <pid>`）が、同じファイルの `router` の行の pid（facilitator を起動する側）であること。どれかが合わなければ、止めない（運用者の保留）。pid を、名前の検索（`pkill`・`pgrep` の結果）で決めない。
+- **前に取る証拠**: 上限の表、`records/<試み>.json` の sha256、facilitator の journal の行の数と最後の行の種類、gas の署名者の残高と nonce、Router の journal の `handover_issued` の行の数。
+- **後に取る証拠**: 入口の stderr に `listening on port` の行がもう 1 つ出たこと。前に取った 5 つが、どれも変わっていないこと（送信の行・発行の行・上流の決済が増えていない）。その後の「確かめるだけの起動」（入口を止めてから）が `ok`。
+- 起動し直しが拒まれた（stderr に `not restarting`）時は、道具は次を始めない。**運用者の保留**（下の「恒久の拒否の後の保留」）。
+
+確かめるだけの起動（H。**読むだけの、最後の見届けの確かめ**。成功の上限に達した後も使える）:
+
+- `MAINNET_LIVE_VERIFY_ONLY=1 node --import tsx tests/live/entry.ts`（`MAINNET_LIVE_LEDGER_INIT` は付けない。付けると `config/verify_with_init` で拒む）。ほかの入口が動いていない時に行う。
+- 鍵を読まない。子を立てない。署名・送信・新しい試みをしない。**数の記録・印・記録のファイル・journal に、何も書かない**（レビュー 2 回目の後: 数の記録は、読むだけの口で開く。開いたことの行 `open` も足されない。数の記録のファイルは 1 byte も変わらない）。証拠用の RPC を読むだけ。
+- **確かめは、止めた記録を再開しない・照らし合わせに入らない**: 未決の予約があっても、数の記録が止めてあっても、この起動は読むだけで終わる。止めた行を名指す新しい承認を置いてあっても、再開の行（`resume`）を書かない。結果の行・止める行・印の取り消し・記録の書き換えも無い。
+- 出る行: `{"event":"verify_only","ok":…,"clean":…,"stopped":…,"retired":…,"unresolved":…,"operatorHold":…,"notRecorded":null,"results":[…],"counts":…}` と上限の表（`notRecorded` は、書く起動のための欄。確かめるだけの起動では、いつも `null`）。`results` は試みごとに、数の記録の結果（未決は `unresolved`）・記録のファイルの形と数の記録との突き合わせ・成功した購入の確かめ直しが通ったか・見届けの出どころ（`router_witness_row` = Router の journal の見届けの行、`driver_finalized_inclusion` = 見届けの行は無いが、2 つの取引が確定した block の hash で正しい鎖にあることを道具が読んだ）・合わなかった点。
+- **出た行そのものを読む**: 終了の符号が 0 でも、それだけで「良い」としない。運用者は、(1) 行の `event` が `verify_only` であること（`startup`・`reconcile_only`・`listening` が出ていれば、確かめるだけの起動になっていない: env を見直す）、(2) `clean` が `true`、(3) `results` に、期待する試みが全てあり、どれも `ok` が `true` であること、を見る。`ok` は、試みごとの確かめが全て通ったこと。`clean` は、それに加えて、止めていない（`stopped` が `null`）・未決が無い（`unresolved` が 0）・運用者の保留が無い（`operatorHold` が `null`）こと。
+- `clean` が `false` の時は、運用者の保留（下）。この起動は、止める行も書かない。
+
+止め方:
+
+- **運用者の保留**（H）: 次のどれかがあれば、次を始めず、オーナーに知らせて待つ。**証拠が無い・読めない**（`evidence_unreadable`・記録のファイルが無い）。**止める行が書けなかった**（`stop_not_recorded:…`）。**説明のつかない残高の変化**（4 つのアドレスのどれかの残高・nonce が、記録した送信で説明できない: `unexpected_transaction`・`gas_signer_nonce_mismatch`・`facilitator_retired`、または explorer で見た残高が記録と合わない）。
+- **返金は、別の承認が要る**（H）: 道具は返金しない。返金の方針（上流に払っていない場合だけ手作業で返す）に当たるかの判断と、返金の送金は、その 1 件ごとに、オーナーの別の承認の後だけ。
+- `status` が `reconciled` でない・`refused`・`stop` が出た・`ledgerRefused` が空でない: 次を始めない。SIGINT で止める。
+- 未決が残っている時は、`MAINNET_LIVE_PURCHASES=0` で起動する。照らし合わせだけの起動になり（鍵を読まない・子を立てない）、証拠で決着できるものを決着させ、表を出して終わる。決着しないもの（分類 (a): 証拠が足りれば決着する）は、時間を置いて同じ命令をくり返す（署名の期限が確定した block で過ぎるまで、決着しないものがある）。これは読み直しで、支払いのやり直しではない。
+- **数の記録が止まった**（表の `stop:` の行。行の終わりに、立ち直りの分類がある）。分類は、閉じた表（`tests/live/reconcile.ts` の `STOP_RECOVERY`）で決まる:
+  - `[resume_by_one_approval]`（`gas_actual_over_reserved` だけ）: 同じ承認では起動できない。原因（実費がなぜ予約を越えたか）を調べ、オーナーが、止めた行の hash（`resumesStop`）と新しい id を書いた承認を出した時だけ、**1 回**再開できる。
+  - `[retires_exercise]`（ほかの全ての理由）: **この数の記録での実施は、終わり**。止めた行を名指す新しい承認を出しても、入口は `ledger/ledger_retired` で拒む（何も書かない）。表に `retired:` の行が出る。未決の予約は、数えたまま残る。**新しい承認を出し直して進めようとしない。** 数の記録を作り直さない。続けるかどうかは、新しい実施（新しい範囲・新しい鍵・新しい数の記録・新しい承認）として、オーナーが決める。
+- **戻せない証拠の欠け・続く食い違い・決着しない gas**（レビュー 2 回目の後）:
+  - 購入の記録のファイルが無い・壊れている（`purchase_record_missing`・`purchase_record_malformed`）: 分類 (c)。買い手が受けた答えと上流の本文の控えは、そのファイルにしか無いので、数の記録・journal・chain からは作り直せない。道具は作り直さない。実施を終える。
+  - 続く食い違い（`reconciliation_mismatch_…`。例: 証拠用の RPC の receipt が、何度読んでも journal と合わない）: 分類 (c)。くり返し起動しても、承認を出し直しても、進まない。
+  - 決着しない gas（払ったが credential が出なかった、など。gas の予約が「分からない」のまま）: 予約した額を、使ったものとして数え続ける（上限の表の `unresolved`）。実施を終えた後も、そのまま残す。実費は、chain と facilitator の journal から、人が別に確かめて記録する。
+  - 失敗した（revert した）送信: 分類 (a)。facilitator の journal の失敗の費用の行（`reverted`）と receipt が合えば、gas は実費で決着し、購入は、署名の期限が確定した block で過ぎた後に「失敗」で決着する。
+- **恒久の拒否の後の保留**（レビュー 2 回目の後）: 準備できていた facilitator が、準備できていない所を道具が見ると、`records/operator-hold.json`（id と理由）が残り、道具は次を始めない（`operator_hold:facilitator_not_ready`）。**準備が後で戻っても・入口を起動し直しても、保留は残る。** 運用者は、(1) 保留を記録する（いつ・id・入口の stderr の `not restarting` の理由）、(2) 原因を調べ、オーナーに知らせる、(3) オーナーが続けてよいと決めた時だけ、`records/operator-hold-clear.json` に `{"v":1,"clears":"<その保留の id>"}` を置く。id が違う・形が違うファイルでは解けない。保留の印そのものは消さない・書き換えない。
+- **レビュー 5 回目の後に足した 2 つの決まり**（Codex の 5 回目のレビューの 6 節）:
+  - **思いがけない終了の符号 1・途中で切れた出力・あるはずの最後の行（`idle`・`reconcile_only`・`verify_only`・`ended`）が無いことは、どれも運用者の保留。** 再開の承認の前に、調べる（何が書けなかったか・記録の directory と数の記録が読めるか・止まった時の出力）。原因が分かるまで、再開の承認を出さない・起動し直して進めない。
+  - **保存先の確かめ（storage integrity）には、試みの記録が読めること・欠けていないことを含める。** 試みの記録（`records/<試み>.json`）には、実施を終える理由（`retirementPending`）が残っていることがある。再開の承認の前に、数の記録にある全ての試みについて、記録のファイルがあり、読めて、JSON として読めることを確かめる。道具は、読めない・JSON として読めない `.json` のファイルが 1 つでもあれば、再開を受けない（`ledger/ledger_retired`）が、**無くなったファイル**は、入口では見分けられない（起動の数え上げが `purchase_record_missing` で止めるのは、再開の行を書いた後）。
+- **レビュー 4 回目の後に足した 2 つの決まり**（Codex の 4 回目のレビューの 6 節）:
+  - **実施を終える印が書けなかった時は、どの場合も、再開を禁じる運用者の保留。gas の越えで止まっている間に起きた時も同じ。** 道具は、書けなかったことを、既にある止めた行より先に出す: 上限の表の先頭の `NOT RECORDED: stop_not_recorded:<理由> …`、`{"event":"purchase",…,"notRecorded":"stop_not_recorded:…"}`、`{"event":"ended","reason":"stop_not_recorded:…"}`、終了の符号 1。これが 1 つでも出たら、**その数の記録について、gas の越えの再開の承認を出さない・起動し直して進めない**（表の `stop:` の行が `gas_actual_over_reserved` だけに見えても）。運用者は、出力をそのまま保存し、保留として記録し、オーナーに知らせる。道具は、印を書く前に、その試みの記録（`records/<試み>.json` の `retirementPending`）にも理由を残す: これが残っていれば、入口は再開を受けない（`ledger/ledger_retired`）。両方とも書けなかった場合は、何も残っていない（リスクの一覧）ので、運用者の記録だけが頼り。運用者の保留の印が書けなかった時（`operator_hold_not_recorded:…`）も、同じ出し方で、同じ扱い。
+  - **確かめるだけの起動の「全て ok」は、競合する証拠が無いことの証明ではない。** 確かめるだけの起動が見るのは、成功した購入の確かめ直し（全ての輪）と、成功でない・未決の購入の、記録のファイルの形と数の記録との突き合わせ、実施を終える理由が残っているか（印・試みの記録の欄）まで。未決・失敗の購入について、実施を終える理由になる証拠（食い違い・説明のつかない取引など）を、全て集め直して調べ直すことはしない。gas の越えの再開を承認する前には、確かめるだけの起動に加えて、止まった時の起動の出力（`NOT RECORDED:`・`ended`・`stop:` の行）と、手順の 4 の独立した確かめ（explorer での残高・nonce・取引）を見る。それでも、再開した起動が、それまで見つかっていなかった理由を見つけて止まることはある（承認は使われた後。リスクの一覧）。
+- **レビュー 3 回目の後に足した 4 つの決まり**（Codex の 3 回目のレビューの 7 節）:
+  - **保留の印が書けなかった後・印が失われた疑いがある時は、進めない。** 道具が `operator_hold_not_recorded:…` を返した（`{"event":"ended","reason":"operator_hold_not_recorded:…"}` が出て、入口が終了の符号 1 で終わる）時は、その保留は disk に残っていない。**入口を起動し直して続けてはいけない**（次の起動は、その保留を知らない）。同じく、`records/operator-hold.json`・`records/operator-hold-clear.json`・`records/retirement.json`・`records/ready-seen.json` が消えた・古い写しに戻った疑いがある時も、進めない。運用者は、保留として記録し（いつ・理由・入口の出力）、オーナーに知らせて待つ。続けるかどうかは、オーナーが、原因（なぜ書けなかったか・なぜ失われたか）を確かめた後に決める。
+  - **gas の越えの再開を承認する前に、競合する「実施を終える理由」が無いことを確かめる。** `[resume_by_one_approval]` で止まった時、オーナーが再開の承認を出す前に、運用者は、確かめるだけの起動（読むだけ。止まった数の記録でも読める）を行い、(1) `retired` が `false`、(2) 上限の表に `retired:` の行が無い、(3) `records/retirement.json` が無い、(4) `results` の全ての試みが `ok`（記録のファイルと数の記録の突き合わせ・成功した購入の確かめ直し）であることを見る。止まった時の起動が動いている間に、実施を終える理由が見つかれば、道具は `records/retirement.json` に残す（数の記録は、止まった後に 2 つ目の止める行を受けないため）。印がある時（読めない印も同じ）は、止めた行を名指す新しい承認でも、入口は `ledger/ledger_retired` で拒む。**印を消して進めない。** 再開した後の起動は、何よりも先に、数の記録の全ての試みを数え上げる: そこで実施を終える理由が見つかれば、止める行を書いて終える（再開の承認は、もう使えない）。
+  - **「止まっていない未決の照らし合わせ」と「終えた数の記録」を分ける。** くり返してよいのは、数の記録が止まっておらず（表に `stop:` の行が無い）、未決が残っている時の、`MAINNET_LIVE_PURCHASES=0` の起動だけ（分類 (a)）。**終えた数の記録（表に `retired:` の行・`{"event":"reconcile_only","skipped":"startup_rejected",…}`・確かめるだけの起動の `retired` が `true`）は、くり返しの照らし合わせの手順に入れない**: 止めた起動は、照らし合わせを呼ばず、結果の行も記録の書き換えも起こさない。その後の起動は、入口が数の記録を開かない（`ledger/ledger_stopped`。止めた行を名指す新しい承認でも `ledger/ledger_retired`）。起動し直しをくり返しても、何も進まない。実施を終える。
+  - **運用者の確かめ「使われずに期限が切れた支払い（`unused_after_expiry`）」**: 失敗した（revert した）送信の購入が「失敗」で決着した時（記録の `witness` の輪が `ok`・符号 `unused_after_expiry`、または、見届けの行が無く `status` が `failed`）、運用者は、道具と別の手段で、(1) その取引が explorer（道具の RPC と別の運営者）でも失敗していること、(2) USDC の `authorizationState(買い手, nonce)` が、確定した block で `false`（未使用）であること、(3) その block の時刻が、署名の `validBefore` 以上であること、(4) 買い手の USDC の残高が減っていないこと、(5) Router の journal に、その注文の発行の行（`handover_authorization`・`handover_issued`）が無く、見届けの行が `source_reconciled`・`unused_after_expiry` であること、を見る。5 つとも合って初めて、「払われていない失敗」として扱う。1 つでも合わなければ、運用者の保留。
+- **してはいけないこと（どの場合も）**: 数の記録の作り直し（`MAINNET_LIVE_LEDGER_INIT=1` の 2 回目・ファイルの削除や編集）。証拠を読まずに行う支払いのやり直し（同じ注文をもう 1 度買う・止まった試みの後に次を始める）。承認の無い返金。
+- 払ったが credential が出なかった・使う前に落ちた: 返金の方針（上流に払っていない場合だけ手作業で返す）に従い、オーナーに知らせる。
+
+#### b5: レビュー 1 回目の後
+
+Codex の 1 回目のレビュー（`gpt-6.3-astra`、read-only）は **REVISE**（必須 6・推奨 7・細部 2）。全文は `.claude_workflow/local/mainnet-public/p-t14b-b5-review-1-result.md`。下は、指摘ごとの直しと、それを見る試験。本番のファイルで変えたのは `tools/evm-facilitator-mainnet-chain-io.ts` だけ。
+
+**満たせなかった点（1 つ。推奨 4）**: 「起動側か journal の、構造のある知らせを使い、起動し直しの後も組み立て直せるようにする」は、**本番の変更なしでは満たせない**。facilitator の起動の恒久の拒否は、起動側が文で知らせるだけで（`tools/remote-mcp.ts:1117–1121` が `deps.note` を呼ぶ。その行き先は、module の中だけの `note` = stderr、`tools/remote-mcp.ts:46`）、起動側の口（`MainnetFacilitatorSupervisor`、`tools/remote-mcp.ts:1053–1068`）にも、起動の結果（`tools/remote-mcp.ts:1444` の辺り。port だけ）にも、拒否を読む欄が無い。journal にも行は書かれない。**した事**: stderr を読むのをやめた（`facilitator_startup_refused` という止める理由は、無くした）。代わりに、facilitator の準備の口が 200 を返さない間は、次の購入を始めない（`facilitator_not_ready`）。これは保存する値ではなく、起動のたび・購入のたびに読み直す値なので、入口を起動し直しても同じ結果になる（試験あり）。**残る差**: 数の記録に止める行は残らない。「恒久に拒まれた」と「まだ準備中」を、道具は区別しない（どちらも始めない）。構造のある知らせを足すなら、上の 3 か所の本番の変更が要る（この段ではしていない）。
+
+**必須**
+
+| # | 直し | 見る試験 |
+|---|---|---|
+| M1 見積もりの calldata | 部品の中で組み立てるのをやめ、核の `transferCalldataOf`（`tools/evm-facilitator.ts`）をそのまま呼ぶ。署名の最後の byte は、核と同じく、そのまま v になる。核が組み立てない形（`undefined`・例外）は、前と同じ `unsupported` | `tests/wire/mainnet-chain-io-https.test.ts` の「署名の最後の byte が 00・01・1b・1c: …」4 件（決まった値の署名。期待する calldata は、核の関数から取る）。「`eth_estimateGas` をちょうど 1 回…」の期待も、核の関数から取る形に変えた。直す前は 00 と 01 が落ちた |
+| M2 止める行の順 | 止める理由がある時は、**その試みの結果の行より先に**止める行を書く: 動いている起動は `finish`（結果の行を書く）の前、照らし合わせは 4 つの行いの行の前。止める行が書けなければ、結果の行を 1 つも書かず、購入を決着させない（未決のまま。次の起動は照らし合わせだけ）。照らし合わせの段に `stop_recorded`・`rows_recorded` を足した | wire「M2 止める行を書いた後・結果の行を書く前 に落ちる」「M2 結果の行を書いた後・記録を書く前 に落ちる」（どちらも、次の起動は `ledger/ledger_stopped` で拒まれ、行も送信も増えない）、「M2 照らし合わせだけの起動で、止める行を書いた後・結果の行を書く前に落ちる」（止める行だけがあり、次の起動は拒まれる。新しい承認で再開すると、購入は失敗で決着し、また止まる）、(c) の食い違いの試験に「止める行は、どの結果の行よりも先」を足した |
+| M3 記録の数え上げ | 試みは、**数の記録から**数える（記録のファイルの一覧からではない。`records()` は無くした）。どの起動でも最初に（`driver.startup`）、そして購入を始める前の検査のたびに、数の記録の全ての試みを記録のファイルと合わせる。無い → `purchase_record_missing`、壊れている・形が違う → `purchase_record_malformed`、数の記録と合わない（状態・承認・範囲）→ `purchase_record_inconsistent`、成功した購入の確かめ直しが通らない → `purchase_reverify_failed`。どれも数の記録を止める。結果の行の後・記録の前に落ちた形（数の記録は成功、記録は古い）は、証拠から書き直す（止めない） | wire「M3 成功した購入の記録が …」6 件（無い・JSON でない・欄が足りない・状態が合わない・別の承認・証拠の書き換え）、「M3 結果の行は書いたが、記録のファイルが古いまま…」、進め方の試験の 3 回目の起動（書き換えた記録 → `startup` の行が `stopped:purchase_reverify_failed`、購入を頼んでいても買わない） |
+| M4 身元 | 買い手が受けた支払いの id を、Router の注文の id と比べる（`issuance` の輪の `payment_id`）。買い手の領収の `success` と `network` を見る（`buyer_payment` の輪）。アドレスの比較は、**完全なアドレスの sha256** で行う（短い形は、見せるためだけ）。記録のアドレスは `{ short, sha256 }`。1 つの支払いの id に、署名を結びつけた行が 2 つ以上あれば食い違い（`no_duplicate` の `bindings`）。記録の `presentedNote` に「`presentedSha256` は発行からの写しで、示したことの独立の証明ではない。独立の証明は、chain の上流の決済」と書く | unit `mainnet-live-reconcile.test.ts` の「issuance だけが壊れる: 買い手の受け取った支払いの id が…」「buyer_payment だけが壊れる: 買い手の領収が success でない」「…network が違う」「…払い手が、短い形は同じで中が違うアドレス」（issuance・upstream_settlement にも同じ形の件）「no_duplicate だけが壊れる: …署名を結びつけた行が 2 つ」、`mainnet-live-driver-evidence.test.ts` の journal の読み手の件、wire「M4 記録: …」 |
+| M5 確定 | 道具は、最初に確定した block（番号・hash・時刻）を読み、署名が使われたかの読み取り（`authorizationState`）を、**その block の hash に固定**する（`{ blockHash, requireCanonical: true }`）。期限切れ・未使用の判断は、同じ hash の時刻と状態からだけ行う。取引ごとに、取引の block の hash が、確定した高さの正しい鎖の hash と同じことを読み（`finalizedBy`）、**2 つの取引の両方**がそうである時だけ、購入を成功にする: 上流の決済は `upstream_not_finalized`、買い手の支払いは `source_not_finalized` で待つ。見届けの行が無い時（照らし合わせだけの起動）も、高さでは決めず、2 つの取引の `finalizedBy` を求める | unit「買い手の署名: 印はあるが、使われた証拠が無い → …」（古い未使用の答えと、新しい確定した block の組は「失敗」にしない）、「見届けの行がまだ無い: …」（高さだけでは成功にしない）、wire (d) の 1 件目（読み取りの引数が、どれも block の hash の形）、wire「M4 記録: …」（2 つの取引の `finalizedBy`） |
+| M6 記録の値 | 外から来た値は、記録・出力に残す前に、欄ごとの決まった形だけを通す（`reconcile.ts` の `fieldOf`: 取引の hash・アドレス・CAIP-2 の network・10 進の額・sha256・支払いの id・決まった語）。形の違う値は、決まった符号（`invalid_hash` など。領収は `receipt_…_invalid`）にして、**値は残さない**。保存の前に、もう 1 度、アドレスを `{ short, sha256 }` にする | unit「欄に長い文字列が入っていても、証拠には残らない」2 件・「領収の `transaction` に長い文字列…」・「答えの欄ごとに長い文字列が入っていても、結果には残らない」・`fieldOf` の件、wire「M6 上流の領収が、どの欄にも長い秘密らしい文字列を返す…」（記録の directory・数の記録・結果・stdout・stderr に、その文字列が無い） |
+
+**推奨**
+
+| # | 直し | 見る試験 |
+|---|---|---|
+| 1 journal | 全ての行が、改行で終わる 1 つの JSON の object であること。最後の行が切れている・改行が無い・空の行・object でない行・行いの名前（`event`・`type`）が無い行・通し番号の無い停止の行・どの停止かを名指さない「解いた」行があれば、**読めない**（「無い」にしない）。1 行目だけは、journal の頭の行でもよい | unit `mainnet-live-driver-evidence.test.ts` の Router と facilitator の journal の件（「最後の行に改行が無い」2 種を含む） |
+| 2 gas | gas の輪に、facilitator の決済の行の**取引の hash・block・送信の行の nonce** が、receipt と同じであることを足した（`journal_tx`・`journal_block`・`journal_nonce`）。receipt に `l1Fee` が無ければ、その取引は「読めない」（0 にしない） | unit「gas だけが壊れる: facilitator の決済の行の取引が、送った取引と違う」ほか、wire「gas: receipt に `l1Fee` が無い時は「読めない」…」 |
+| 3 確かめ直し | `reverify` は、全ての輪（gas・口座を含む。gas は保存した残高と nonce を、読み直した receipt と facilitator の記録に照らす）、承認の身元（範囲の sha256、承認の id が数の記録の承認の 1 つ）、数の記録の購入の結果、保存した証拠と読み直した証拠の一致を見る。進め方（`driver-run.ts`）は、どの起動でも最初に、成功した購入を確かめ直す。冒頭の注記を、実装と同じにした | wire (a) の確かめ直し、「M3 …保存した証拠が書き換えられている」「…別の承認の記録」、進め方の試験（`startup` の行） |
+| 4 恒久の拒否 | **満たせなかった**（上）。stderr を読むのはやめた | wire「facilitator の起動の恒久の拒否: 次の購入を始めない（`facilitator_not_ready`）。入口を起動し直しても同じ…」 |
+| 5 成功の残り | 残り = 上限 − 消費 − 予約 − 未決 | unit「6 つの上限を、予約・消費・未決・残りに分ける…」 |
+| 6 書き込み | 全部書けたことを確かめる（途中までなら続きを書く。進まなければ失敗）。記録は、別名に書く → fsync → rename → **directory の fsync**。買い手の印も、全部書いてから fsync、directory の fsync | unit「`writeFully`: …」「`writeFileAtomic`: …（この順）」 |
+| 7 redirect | 買い手の 2 つの要求（払う前・払う時）は、どちらも `redirect: "error"`。準備の口の読み取りも同じ | unit「払っていない要求への redirect は追わない…」「払う要求への redirect は追わない: 署名した header は、行き先には届かない…」 |
+
+**細部**: 数の記録が結果の行を拒んだ時は、拒まれた種類を結果と記録に出し（`ledgerRefused`）、購入の行を書かない（wire「数の記録が、照らし合わせの行を拒んだ…」）。`driver-run.ts` の注記は、実装と同じにした。
+
+**レビューの節 C・E の注記への直し**: 中身が壊れた買い手の印は「使った・身元なし」ではなく「読めない」にした（空の印 = 作った直後に落ちた、だけが「使った・身元なし」）。最初の残高と nonce の記録（`records/baseline.json`）は、数の記録に試みが 1 つも無い時だけ作る（試みがあるのに無ければ「読めない」で、次を始めない。変わった後の口座から作り直さない）。
+
+**確かめるだけの起動**（節 H の「読むだけの最後の見届けの確かめ」）: `MAINNET_LIVE_VERIFY_ONLY=1`。入口（`entry-core.ts`）と起動の順（`startup.ts`）に、`mode: "verify"` を足した。承認・範囲・設定・数の記録の検査は同じ。未決があれば、照らし合わせだけの起動が先。成功の上限に達していても開く。鍵を読まない・transport も子も作らない。道具は、何も書かない（上限の表の保存もしない）。**数の記録に足されるのは、入口が開く時の行（`open`）1 つだけ**で、数は変わらない（b4 の数の記録は、開くたびにこの行を書き、排他の lock を持つ。読むだけで開く形は作っていない）。試験: unit「**確かめるだけの起動**（頼まれた時だけ）…」「確かめるだけの起動を頼んでも、未決の予約があれば…」、wire「**確かめるだけの起動**（成功の上限に達した後）…」（3 件の成功の後。ふつうの起動は `ledger/limit_reached`。鍵のファイルを消しておいても通る。数の記録の `open` 以外の行・印と記録のファイルの中身と書き換えの時刻・pid の一覧・2 つの journal・送信の数・送信用の口の要求の数・上流の接続の数が、前と同じ）、「確かめるだけの起動は、数の記録を新しく作る頼みと一緒には受けない…」。
+
+**期待を変えた試験**（b5 の自分の試験。b5 より前の試験の期待は変えていない）
+
+| 試験 | 前 | 後 | 理由 |
+|---|---|---|---|
+| unit「6 つの上限を…」、wire の成功の行（未決がある時）3 か所 | 成功の残りは、未決を引かない（例: 2・3） | 未決と予約を引く（例: 0・2） | 推奨 5 |
+| wire「facilitator の起動の恒久の拒否…」、unit の止める理由の件 | 数の記録を `facilitator_startup_refused` で止める | 止める行は書かず、`facilitator_not_ready` で始めない（起動し直しても同じ） | 推奨 4（stderr を読まない） |
+| unit「見届けの行がまだ無い…」 | 確定した高さが取引の高さ以上なら「見届け待ち」の成功 | 2 つの取引が、block の hash で確定している時だけ | M5 |
+| unit・wire の記録の形 | アドレスは短い形の文字列 | `{ short, sha256 }` | M4 |
+| wire「配備の全体の停止…」 | 試験が足す停止の行の通し番号が、頭の行のせいで `null` になっていた（前の読み手は通していた） | 正しい通し番号を書く。`null` の行は「読めない」になる | 推奨 1（試験の誤り） |
+| wire「購入の数 1…」 | 出る行は `listening`・`purchase`・`idle` | 最初に `startup` | 推奨 3 |
+| b3 の試験 `tests/wire/mainnet-chain-io-https.test.ts`「`eth_estimateGas` をちょうど 1 回…」 | 期待する calldata を、試験の中で組み立てる | 核の `transferCalldataOf` から取る（値は同じ） | M1（レビューの指示） |
+
+**b4 のファイルに足した所**（b4 の試験の期待は変えていない）: `tests/live/startup.ts`（`verifyOnly` と `mode: "verify"`）、`tests/live/entry-core.ts`（確かめるだけの起動。`config/verify_with_init`）、`tests/live/env.ts`（`MAINNET_LIVE_VERIFY_ONLY`）、`tests/unit/mainnet-live-startup.test.ts`（2 件を足した）、通しの入口 `tests/fixtures/mainnet-live-demo/entry.ts`（`verify` の枝）。b5 の fixture: `settling-upstream.ts` に、領収の欄に決まった文字列を返す口（`lie: "echo"`）、`driver.ts` に、数の記録が行を拒む口（`refuseLedgerKind`）と `startup` の頼み。
+
+**守りを外して落ちることを見た表**（外す → 試験が落ちる → 戻す。全て戻してある）
+
+| 外した守り | 落ちた試験 |
+|---|---|
+| M1: 見積もりの署名の最後の byte を 1b に揃える | chain-io「署名の最後の byte が 00・01・1c」3 件と「`eth_estimateGas` をちょうど 1 回…」 |
+| M2: 動いている起動の、`finish` の前の止める行 | wire (c)「照らし合わせの食い違い…」、「M2 止める行を書いた後・結果の行を書く前」「M2 結果の行を書いた後・記録を書く前」 |
+| M2: 照らし合わせの、行いの行の前の止める行 | wire「M2 照らし合わせだけの起動で…」 |
+| M3: 数の記録からの数え上げ（`accountAll` を空にする） | wire「M3 …」7 件と、進め方の試験 |
+| M3・推奨 3: 保存した証拠と読み直した証拠の比較 | wire「M3 …保存した証拠が書き換えられている」 |
+| M4: 支払いの id の比較 | unit「issuance だけが壊れる: 買い手の受け取った支払いの id が…」 |
+| M4: 領収の `success`・`network` | unit「buyer_payment だけが壊れる: …success でない」「…network が違う」 |
+| M4: sha256 での比較（短い形の比較に戻す） | unit「…短い形は同じで中が違うアドレス」4 件 |
+| M4: 結びつけた行の数 | unit「no_duplicate だけが壊れる: …行が 2 つ」 |
+| M5: 上流の決済の `upstream_not_finalized` | unit「見届けの行がまだ無い…」 |
+| M5: 買い手の支払いの `source_not_finalized` | unit「見届けの行がまだ無い…」 |
+| M5: 期限の判断の、同じ block の hash | unit「買い手の署名: 印はあるが、使われた証拠が無い → …」 |
+| M5: 読み取りを `latest` にする | wire (d)「買い手の印を置いた直後…」 |
+| M6: `fieldOf.hash` を素通しにする | unit「hash: 正しい形は通す…」「欄に長い文字列が…」2 件、「領収の `transaction` に長い文字列…」「答えの欄ごとに長い文字列が…」 |
+| 推奨 1: 改行で終わる検査（行を切り詰めて読む形に戻す） | unit「最後の行に改行が無い…」3 件、「空の行が途中にある…」 |
+| 推奨 2: 決済の行の取引の hash | unit「gas だけが壊れる: facilitator の決済の行の取引が…」 |
+| 推奨 2: `l1Fee` が無ければ 0 | wire「gas: receipt に `l1Fee` が無い時は…」 |
+| 推奨 5: 残りの式 | unit「6 つの上限を…」 |
+| 推奨 6: 続きを書く・directory の fsync | unit「`writeFully`: …」「`writeFileAtomic`: …」 |
+| 推奨 7: 払う前の要求・払う要求の `redirect: "error"` | unit「払っていない要求への redirect は追わない…」「払う要求への redirect は追わない…」 |
+| 細部: 拒まれた種類を出す | wire「数の記録が、照らし合わせの行を拒んだ…」 |
+| 中身が壊れた印を「読めない」にする | unit「空の印…。中身が壊れた印は「読めない」…」 |
+| 確かめるだけの起動: 起動の順の枝 | unit「**確かめるだけの起動**（頼まれた時だけ）…」 |
+| 確かめるだけの起動: 道具が書かないこと（2 か所の守り） | wire「**確かめるだけの起動**（成功の上限に達した後）…」 |
+| 門での offer の食い違い（前の回に抜けていた 2 件）: 買い手の道具の、額の検査 | wire「額が違う: 買い手は署名しない…」 |
+| 同: 使っていない買い手の印の取り消し | wire「受取先が違う: 買い手は署名しない…」 |
+
+最初の外し方で落ちなかったもの（1 つ）: 推奨 1 の「改行で終わる検査」だけを外しても、行を切り詰めて読む所が残り、落ちなかった。完全な行で改行だけが無い件を試験に足し、読み方ごと戻す形で外して、落ちることを見た。
+
+**進め方（正直な記録）**
+
+- M1 は、試験を先に書き、00 と 01 の 2 件が落ちることを見てから直した。`reconcile.ts` の試験も先に書いた（95 件のうち 46 件が落ちた）。`mainnet-live-driver-evidence.test.ts` は先に書いたが、最初の落ち方は「module・関数が無い」だった。
+- **順が逆になった所**: 確かめるだけの起動（`startup.ts`・`entry-core.ts`）と、`driver.ts` の書き直しの多く（止める行の順・数の記録からの数え上げ・確かめ直し）は、wire の試験より先に書いた。その代わりに、上の表のとおり、守りを外して落ちることを見た。
+- wire の試験を通す間に見つけて直した所: Router の journal の頭の行（行いの名前が無い）を、1 行目だけ受ける。動いている起動の早い止める理由を、`finish` の後と同じ見方で決める（そうしないと「払ったが credential が出なかった」が、別の理由で止まる）。3 件続けて買う試験は、合成の chain の頭の時刻が今より先に進む（取引 1 つで 21 block）ので、購入の間に、頭が今より後ろに戻るのを待つ（合成の chain の都合）。
+- 作業の途中で、作業用の directory（リポジトリの外）に、heredoc で編集用の script を 1 つ作った。**動かしていない**（編集は全て Edit・Write で行った）。読むだけの `sed -n`・`grep` は使った。
+- 本物の相手には届いていない（loopback だけ）。git の状態は変えていない。
+
+**結果**（全ての守りを戻した後）: b3 の試験と b4・b5 の試験を合わせた 14 ファイル 896 件が通る（前は 13 ファイル 815 件。足したのは `mainnet-live-driver-evidence.test.ts` と、それぞれのファイルの件）。広い組 45 ファイル 2707 件が通る（前は 44 ファイル 2626 件）。`npm run types` も通る。`tests/wire/mainnet-shape-live-purchase.test.ts` は 43 件（前は 27 件）で、約 4 分半かかる（3 件続けて買う試験が、合成の chain の時刻を待つため）。終わった後に、残ったプロセスは無い。
+
+**限界**
+
+- 推奨 4（上）。
+- 確かめるだけの起動は、数の記録に `open` の行を 1 つ足す（数は変わらない）。**レビュー 2 回目の後に無くした**（下: 数の記録は 1 byte も変わらない）。
+- 支払いの id は、Router が今作る形（UUID）だけを通す。形が変われば、`invalid_payment_id` で食い違いになる（止まる側）。
+- `presentedSha256` は、発行からの写し（記録に明記）。上流に示したことの独立の証明は、chain の上流の決済だけ。
+- 「確定」は、証拠用の RPC 1 つの答え（確定した block の番号と hash、その高さの block の読み直し）による。別の運営者での確かめは、運用の手順（上の 4.）で人が行う。
+- 止める行が書けない故障（disk）の時、この起動は次を始めず（`stop_not_recorded`）、購入を決着させないが、止める行そのものは残らない。次の起動は、未決が残るので照らし合わせだけの起動になり、同じ理由をもう 1 度見つける。
+- 通しの試験は、合成の chain と loopback の相手。本物の receipt の `l1Fee`・本物の確定の遅れ（約 15 分）では動かしていない。
+
+#### b5: レビュー 2 回目の後
+
+Codex の 2 回目のレビュー（`gpt-6.3-astra`、read-only）は **REVISE**（必須 3・推奨 5・細部 2）。1 回目の本番の変更（`tools/evm-facilitator-mainnet-chain-io.ts`）は受け入れられ、M1・M4・M5・M6 は閉じた。全文は `.claude_workflow/local/mainnet-public/p-t14b-b5-review-2-result.md`。**この回は、本番のファイル（`tools/`・`src/`）を 1 つも変えていない。** b5 より前の試験の期待は変えていない（b4 の試験で変えた期待は、下の表に全て書く）。
+
+**決めたこと（この回で、書き手が選んだ所）**
+
+- **必須 1**: 確かめるだけの起動は、数の記録を**読むだけの口**（`inspectCountLedger`）で開く。`open` の行も書かない。**数の記録のファイルは 1 byte も変わらない**（「`open` の行だけは足す」形にはしなかった）。
+- **必須 3**: 「運用者の裁定の承認」（分類 (b)）は作らず、狭い方を選んだ: **(b) は (c) と同じ**。ただし、b4 が決めていて b5 より前の試験が見ている 1 つ（gas の実費が予約を越えて止まった記録を、止めた行を名指す新しい承認 1 つで再開する）は残し、**3 つ目の分類 `resume_by_one_approval`** として、閉じた表に明示した（`gas_actual_over_reserved` だけ）。これは、書き手の判断（controller の 3 分類に 1 つ足した形）。
+- **記録のファイルが無い**: 分類 (c)。作り直せない（買い手が受けた答え・上流の本文の控え・始める前の残高は、そのファイルにしか無い）。作り直す code は書いていない。
+- **失敗した（revert した）送信で、credential が出ていない**: 食い違いではなく、分類 (a)（輪の符号 `source_reverted`）。
+
+**立ち直りの分類（閉じた表。code は `tests/live/reconcile.ts` の `STOP_RECOVERY`・`recoveryClassOfStop`・`attemptRecoveryOf`）**
+
+| 分類 | 当たるもの | 道具のすること |
+|---|---|---|
+| (a) `recoverable_from_evidence` 証拠が足りれば決着する | 止めていない未決の試み: receipt がまだ無い・証拠が読めない・見届けや確定を待っている・失敗した送信（`reverted` の費用の行と receipt が合えば、gas は実費で決着。購入は、署名の期限が確定した block で過ぎた後に失敗で決着） | 照らし合わせだけの起動が、証拠が出た時に決着させる。承認は要らない。時間の上限は無い（証拠が出るまで未決のまま、数えたまま） |
+| `resume_by_one_approval` | `gas_actual_over_reserved` だけ | 止めた行の hash を名指す新しい承認 1 つで、1 回再開できる（b4 の決まり）。同じ承認・ほかの承認は `ledger/ledger_stopped` |
+| (b) = (c) `retires_exercise` 実施を終える | ほかの全ての止めた理由: `reconciliation_mismatch_<輪>`（8 つ）・`paid_without_credential`・`paid_without_delivery`・`purchase_record_missing`・`purchase_record_malformed`・`purchase_record_inconsistent`・`purchase_reverify_failed`・`facilitator_retired`・`deployment_halted`・`unexpected_transaction`・`gas_signer_nonce_mismatch`・`driver_stop`。**表に無い理由も、こちら**（知らない理由で再開させない） | 止めた行を名指す新しい承認でも、入口は `ledger/ledger_retired` で拒む（再開の行も起動の行も書かない）。上限の表に `stop: … [retires_exercise]` と `retired: no resume is possible with this ledger …` を出す（`limits.json` の `retired: true`）。未決の予約は、数えたまま残る。確かめるだけの起動は、読める |
+
+購入の記録に、試みごとの分類を書く（`recovery`）。**新しい承認をくり返し出して進める道は、どこにも無い**（手順の文も直した）。
+
+**必須**
+
+| # | 直し | 見る試験 |
+|---|---|---|
+| 1 確かめるだけの起動 | 起動の順（`startup.ts`）は、数の記録を開く**前**に確かめるだけかどうかを決め、読むだけの口で開く（口が無ければ `ledger/inspection_unavailable`: 書く口で開き直さない）。照らし合わせの枝より先に `mode: "verify"` を返す。読むだけの口（`ledger.ts` の `inspectCountLedger`）は、`O_RDONLY` と共有の lock で開き、書く口と同じ検査（鎖・上限・承認）をして、書く口を全て `ledger_read_only` で拒む。止めてある記録は、今の承認か、止めた行を名指す新しい承認で読める（再開はしない）。道具は、止めた理由・終えたか・未決の数・運用者の保留・試みごとの結果を 1 行で出す（`driver.inspect`・`verifyCompleted`） | unit `mainnet-live-ledger.test.ts`「読むだけの口（`inspectCountLedger`）」4 件、`mainnet-live-startup.test.ts`「確かめるだけの起動を頼むと、未決の予約があっても…1 byte も変わらない」「…止めてある記録も読む。止めた行を名指す新しい承認でも、再開の行を書かない」「…読むだけの口が無ければ拒む」、`mainnet-live-real-inert.test.ts`「確かめるだけの起動を env で頼んでも、本物の入口は `approval/not_approved` で拒み…」。wire「**確かめるだけの起動**（成功の上限に達した後）…」（数の記録のファイルの中身が同じ）、「必須 1 未決の予約がある時の、確かめるだけの起動…」、「M2 照らし合わせだけの起動で…」の後半（止めた記録。今の承認でも、止めた行を名指す新しい承認でも、数の記録・印・記録のファイル・pid の一覧が同じ。`stopped`・`retired: true`・`unresolved: 5`） |
+| 2 始める前に拒まれた試み | 数の記録の証拠で決める（`neverAdmittedOf`）: その試みの予約が全て「行われなかった」で、許しの行が 1 つも無い。記録の状態は `refused_before_admission`（終わりの状態）。数え上げは止めない。予約を戻した後・記録を書き直す前に落ちた形（記録は `preparing`）は、数の記録の証拠から書き直す。予約が戻してあっても、記録が合わない（例: `begun`）なら止める | wire「必須 2 gas の予約が数の記録に拒まれた試み…」（Codex の順: 4 つの予約 → gas の予約が上限で拒まれる → 4 つを戻す。同じ起動・起動し直し・古い記録の書き直し・次の購入が成功）、「必須 2 予約が戻してあっても、記録が合わない…なら、止める」。unit「予約が全て「行われなかった」で、許しの行が無い試みだけが…」「状態と、数の記録の購入の結果…」 |
+| 3 立ち直りの道 | 上の表。失敗した送信の費用は、facilitator の journal の `reverted` の行から取る（`facilitatorEvidenceOf`・`gasAgreementOf`: 成功の receipt は `settled` の行、失敗の receipt は `reverted` の行。両方ある・種類が合わないは食い違い）。入口は、数の記録を開く時に、再開してよい理由かを渡す（`openCountLedger` の `resumable`） | unit `mainnet-live-reconcile.test.ts`「立ち直りの分類（閉じた表）」5 件・「Router の署名・送信: …」（失敗した取引の gas）、`mainnet-live-driver-evidence.test.ts`「失敗した取引の費用の行…」、`mainnet-live-ledger.test.ts`「再開してよい止めた理由（`resumable`）」2 件。wire「M2 照らし合わせだけの起動で…」（`paid_without_delivery` で止めた記録は、新しい承認でも `ledger/ledger_retired`）、(e)（gas の越えは再開でき、`recovery: "resumed"`・`retired: false`）、「should-fix 5 …」の終わり（記録の `recovery: "retires_exercise"`） |
+
+**推奨**
+
+| # | 直し | 見る試験 |
+|---|---|---|
+| 1 承認の結びつけ | 試みごとに、**購入の予約の行を書いた時に効いていた承認**を、数の記録の行の順から求める（`ledgerHistoryOf` の `approvalOf`）。記録の承認の id は、それと同じであること（数の記録のどれかの承認、ではない） | unit「試みごとの承認は、購入の予約の行を書いた時に効いていた承認…」「範囲・数の記録に居ること・**その試みの承認**…」。wire (e)（再開の後も、記録の承認は元の承認）、「M3 …別の承認の記録」、「**確かめるだけの起動**…」の終わり |
+| 2 記録の検査 | 形の検査を 1 つにした（`purchaseRecordProblemOf`: 知らない欄・注文の sha256・状態・承認と範囲・時刻・始める前の控え・買い手の答え・上流の答え・終えた時の控え・決めた結果（5 種類）・輪・最後の証拠の中の欄ごとの形・状態と中身の組み合わせ）。数の記録との突き合わせも 1 つ（`ledgerConsistencyOf`: 範囲・承認・状態と数の記録の結果・成功の記録の決めた結果）。記録を読む所は全てこれを通る（始める前の数え上げ・照らし合わせ・確かめ直し・確かめるだけの起動）。成功でない試みの記録も見る | unit「記録のファイルの形の検査…」（通る形 8・形の違い 24・組み合わせ 10）。wire「M3 …」8 件、「**確かめるだけの起動**…」（注文の sha256 を壊した記録は `record_malformed`） |
+| 3 準備の口 | 読む所を動かした: **始める直前**（手数料と残高の読み取りの後、`begin` の直前）と、**始めた直後**（買い手の要求の前）。直前に準備できていなければ、予約を 1 つも書かない。直後に準備できていなければ、買い手の要求を出さず、買い手の印と 2 つの許しを取り消して終える（署名も送信も行われておらず、この後も行われない: 結果の行は「行われなかった」と購入の失敗）。**運用者の保留**: 準備できていた facilitator（この起動で見たか、`records/ready-seen.json` がある）が準備できていない所を見たら、`records/operator-hold.json`（新しい id・理由）を残す。印がある間は、準備が戻っても・入口を起動し直しても、次を始めない。解くのは `records/operator-hold-clear.json`（その id の名指し）だけ | wire「facilitator の起動の恒久の拒否: 運用者の保留の印を残し…」（起動し直し 2 回・準備が戻った後も保留・別の id と壊れたファイルでは解けない・id の名指しで解ける）、「should-fix 3 始める直前に…」「should-fix 3 始めた直後…」 |
+| 4 journal の形 | Router の journal: 空は「読めない」。行いの名前は、核が受ける名前だけ（配備の停止と解除・受取先の登録・返金・注文の行・保管の期限）。知らない名前の行があれば「読めない」。配備の行は `@deployment` の行だけ、ほかの行はその id を名乗らない。facilitator の journal: 空は「読めない」。行の種類は、核が書く 8 種類だけ。`gas_cap_raise` は核の再生と同じ決まり（保留の行は、見た残高と符号つきの範囲の 2 欄があり、足す額 0・入れた額と損失の欄が無い。そうでない行は、範囲の欄が無く、0 でない額がある。保留の後に上限の行は無い）。合わなければ「読めない」（「無い」にしない） | unit「ファイルが無い・空: どちらも「読めない」…」「知らない行いの名前の行があれば「読めない」…」「配備の行は `@deployment` の行だけ…」「空の journal は「読めない」（保留が無いとは言わない）」「知らない種類の行があれば「読めない」…」「保留の行（`gas_cap_raise`）の形…」 |
+| 5 止める行が書けない時 | 動いている起動で、止める理由があるのに止める行が書けなかった時は、`finish` に結果を書かせない（`attempt.ts` の `withholdResults`: 門を閉じる・完了の関門・許しの取り消しは行い、結果の行は 1 つも書かない。試みは進んでいるまま）。5 つの予約は全て未決のまま。この起動は次を始めず、次の起動は照らし合わせだけで、止める行を先に書く | unit `mainnet-live-attempt.test.ts`「結果を書かずに終える（`withholdResults`）…」。wire「should-fix 5 止める理由があるのに、止める行が書けない…」 |
+
+**細部**: `driver-run.ts` の先頭の注記を実装と同じにした。手順の「止める相手の決め方」を直した（PID のファイルの `facilitator` の行。止める前に役を確かめる）。**前の版の誤り 2 つ**: 手順は「stderr の `listening on port` の行の後の pid」と書いていたが、その行に pid は無い。1 回目の後の `driver.ts` の注記は「保留は、その後の運用者の訂正の行で解ける」と書いていたが、核は保留の後の上限の行を受けない（**保留は解けない**。`tools/evm-facilitator.ts` の再生）。どちらも直した。
+
+**手順に足したもの**（上の「P-T14c の実行の手順」。Codex の 5 点）: 止める facilitator の pid の決め方。確かめるだけの起動が、止めた記録を再開せず、照らし合わせに入らないこと。戻せない証拠の欠け・続く食い違い・決着しない gas の扱い。出た行（`event`・`clean`・`results`）そのものを読むこと。恒久の拒否の後の運用者の保留（準備が戻っても・起動し直しても残る）。数の記録の作り直し・証拠を読まないやり直し・承認の無い返金の禁止は、残してある。
+
+**完全な保証に足りないもの（準備の口）**: 準備を確かめてから facilitator が送信の頼みを受けるまでの間に、facilitator が落ちることは、道具だけでは防げない（読む所を 2 つにして、間を短くしただけ）。その時は、送信の頼みが届かない → 買い手は credential を受けない → 照らし合わせは「送信の許しは使われていない」を証拠から決める（多くても 1 回は、許しの印で守られる）。「恒久に拒まれた」ことを道具が確かに知るには、起動側の協力（構造のある知らせ）が要る。本番の変更になるので、この段ではしていない（下の持ち越し）。
+
+**P-T13 に持ち越すこと**: 恒久の拒否の構造のある知らせ・本番の RPC の `requireCanonical`・確定の独立した確かめの 3 つ。中身は、この節（「P-T14b の記録」）の最後の「P-T13 に持ち越すこと（まとめ）」の 3〜5 に移した。
+
+**期待を変えた試験**
+
+| 試験 | 前 | 後 | 理由 |
+|---|---|---|---|
+| **b4** unit `mainnet-live-startup.test.ts`「**確かめるだけの起動**（頼まれた時だけ）…」 | 呼ぶ順は `readScope`・`configOf`・`openLedger`。`open` の行が足される | `readScope`・`configOf`・`inspectLedger`。書く口は `ledger_read_only`。ファイルの中身が同じ | 必須 1 |
+| **b4** unit 同「確かめるだけの起動を頼んでも、未決の予約があれば…」（1 回目の後に b5 が足した件） | 照らし合わせが先（`mode: "reconcile"`） | 確かめるだけ（`mode: "verify"`）。未決は見える。ファイルの中身が同じ | 必須 1（controller の指示） |
+| b5 wire「**確かめるだけの起動**（成功の上限に達した後）…」 | 数の記録に `open` の行が 1 つ足される | 行は 1 つも足されない（ファイルの中身が同じ） | 必須 1 |
+| b5 wire「M2 照らし合わせだけの起動で…」 | 新しい承認で再開し、購入は失敗で決着して、また止まる | 新しい承認でも `ledger/ledger_retired`。何も書かない | 必須 3 |
+| b5 wire (e) | `limits.json` の止めた行は `{ reason, hash }` | `{ reason, hash, recovery }` と `retired` | 必須 3 |
+| b5 wire「facilitator の起動の恒久の拒否…」 | `facilitator_not_ready` で始めない（準備が戻れば進む） | 運用者の保留の印。準備が戻っても、解くファイルまで進まない | 推奨 3 |
+| b5 wire「M3 …数の記録（成功）と合わない状態」 | 状態を `failed` に書き換える → `purchase_record_inconsistent` | その形は、形の検査が先に見つける（`purchase_record_malformed`: 件を 1 つ足した）。合わない状態の件は `begun` に変えた | 推奨 2 |
+| b5 wire の停止の行の助け | 配備の行の id が `deployment` | `@deployment`（核の id。違う id は「読めない」になる） | 推奨 4（試験の誤り） |
+| b5 unit `mainnet-live-driver-evidence.test.ts`「ファイルが無い・空…」 | 空の Router の journal は「停止は無い」 | 「読めない」 | 推奨 4 |
+| b5 unit `mainnet-live-reconcile.test.ts`「Router の署名・送信: …」（失敗した取引） | 失敗した取引の費用を、`settled` の行と合わせる（`reverted: true` の印） | `reverted` の費用の行と合わせる | 必須 3 |
+
+**b4 のファイルで変えた所（全て）**
+
+- `tests/live/ledger.ts`: 拒む符号 `ledger_read_only`・`ledger_retired`。`LedgerOptions.resumable`。`GAS_OVER_RESERVED_STOP`。止めた理由を覚える（止める行・gas の越えの結果の行。再開で消す）。数える所を `readersOf` にくくり出した（書く口と読む口が同じ数え方を使う）。`inspectCountLedger`。再開の前の `ledger_retired`。**前からある動きは変えていない**（`resumable` を渡さなければ、前と同じ）。
+- `tests/live/startup.ts`: `inspectLedger`。確かめるだけかどうかを、数の記録を開く前に決める。`ledger/inspection_unavailable`。
+- `tests/live/entry-core.ts`: `inspectLedger` の中身（使った印の directory に触れない）。`openCountLedger` に `resumable` を渡す。
+- `tests/live/attempt.ts`: `finish` の 3 つ目の引数 `{ withholdResults }` と、戻り値の `withheld`。渡さなければ、前と同じ。
+- b4 の試験: `mainnet-live-startup.test.ts`（上の 2 件の期待を変え、2 件を足した）、`mainnet-live-ledger.test.ts`（6 件を足した。前からの件は変えていない）、`mainnet-live-attempt.test.ts`（1 件を足した）、`mainnet-live-real-inert.test.ts`（確かめるだけの起動の件を足した。入口の公開する名前の検査は、前と同じ）。
+- b5 の fixture `tests/fixtures/mainnet-live-demo/driver.ts`: `overReserveGas`（gas の予約を上限より大きく頼む）・`refuseStop`（止める行を書けなくする）・`notReadyAtStage`（その段から、準備の口を誰も聞いていない loopback の port に向ける）。`inflateGasWei` の包みは、`finish` の 3 つ目の引数をそのまま渡す。
+
+**守りを外して落ちることを見た表**（外す → 試験が落ちる → 戻す。全て戻してある）
+
+| 外した守り | 落ちた試験 |
+|---|---|
+| 読むだけの口の、書く口の拒否（符号を変える） | unit「何も書かない（起動の行も足さない）…書く口は全て `ledger_read_only`」 |
+| 起動の順: 確かめるだけの枝を、照らし合わせの枝の後ろへ | unit「確かめるだけの起動を頼むと、未決の予約があっても…」 |
+| 起動の順: 確かめるだけの起動も、書く口で開く | unit「**確かめるだけの起動**（頼まれた時だけ）…」「…未決の予約があっても…」「…止めてある記録も読む…」 |
+| 起動の順: 読むだけの口が無い時の拒否 | unit「確かめるだけの起動は、読むだけの口が無ければ拒む…」 |
+| 入口: 読むだけの口の代わりに、書く口で開く | wire「必須 1 未決の予約がある時の、確かめるだけの起動…」 |
+| 数の記録: `ledger_retired` | unit「再開できない理由で止めた記録は…」ほか 1 件 |
+| 入口: `resumable` を渡さない | wire「M2 照らし合わせだけの起動で…」 |
+| 分類の表: 知らない理由を「再開できる」にする | unit「止めた理由の分類: …」 |
+| `finish` の `withholdResults` | unit「結果を書かずに終える（`withholdResults`）…」 |
+| 道具: 止める行が書けない時に `withholdResults` を渡さない | wire「should-fix 5 …」 |
+| 失敗した取引の費用を `reverted` の行から取る | unit「Router の署名・送信: …」 |
+| 失敗した送信の `source_reverted` の枝 | unit「(a) 証拠で立ち直る: 失敗した取引（credential なし）は、食い違いにしない…」 |
+| Router の journal: 空は「読めない」 | unit「ファイルが無い・空…」 |
+| Router の journal: 行いの名前の検査 | unit「知らない行いの名前の行があれば「読めない」…」（最初の外し方では落ちなかった: 下） |
+| facilitator の journal: 空は「読めない」 | unit「空の journal は「読めない」…」 |
+| facilitator の journal: 行の種類の検査 | unit「知らない種類の行があれば「読めない」…」 |
+| `gas_cap_raise`: 保留の後の行 | unit「保留の行（`gas_cap_raise`）の形…」 |
+| `gas_cap_raise`: 符号つきの範囲の欄 | 同上 |
+| 承認の結びつけ（「どれかの承認」に戻す） | unit「範囲・数の記録に居ること・**その試みの承認**…」 |
+| 始める前に拒まれた試み: 許しの行が無いこと | unit「予約が全て「行われなかった」で、許しの行が無い試みだけが…」「状態と、数の記録の購入の結果…」 |
+| 形の検査: 注文の sha256 | unit「形の違い: 注文の sha256 の形」「…が無い」 |
+| 形の検査: 成功の記録の組み合わせ | unit「状態と中身の組み合わせ…」 |
+| 道具: 記録を読む所の形の検査 | wire「M3 …形が違う（欄が足りない）」 |
+| 道具: 数え上げの突き合わせ | wire「M3 …別の承認の記録」「M3 …合わない状態（始めた後）」 |
+| 道具: 確かめ直しの突き合わせ | wire「**確かめるだけの起動**（成功の上限に達した後）…」 |
+| 道具: 始める時に拒まれた記録を `refused_before_admission` にする | wire「必須 2 gas の予約が数の記録に拒まれた試み…」 |
+| 道具: 古い記録（`preparing`）の書き直し | 同上（起動し直しの後） |
+| 道具: 運用者の保留を見る所 | wire「facilitator の起動の恒久の拒否…」（準備が戻った後の保留） |
+| 道具: 保留を解くファイルの id の名指し | 同上（別の id で解けてしまう） |
+| 道具: 始める直前の準備の口 | wire「should-fix 3 始める直前に…」 |
+| 道具: 始めた直後の準備の口 | wire「should-fix 3 始めた直後…」 |
+
+最初の外し方で落ちなかったもの（1 つ）: Router の journal の行いの名前の検査。試験の知らない名前の行が、どれも `@deployment` を名乗っていたので、配備の行の id の検査が先に「読めない」にしていた。ふつうの支払いの id の行でも見る件を足して、落ちることを見た。
+
+**進め方（正直な記録）**
+
+- 先に試験を書き、落ちることを見てから直したもの: 必須 1 の unit（8 件が落ちた）、照らし合わせと journal の読み手の unit（13 件が落ちた）、数の記録の `resumable`（2 件が落ちた）。
+- **順が逆になった所**: (1) `reconcile.ts` の失敗した取引の直しを、試験より先に書き始めた。Edit で元に戻し、試験を書いて落ちることを見てから、もう 1 度書いた。(2) `attempt.ts` の `withholdResults` は、試験を書いた直後に、落ちる所を見ずに実装した。(3) `purchaseRecordProblemOf`・`ledgerConsistencyOf`・`neverAdmittedOf` は、unit の試験より先に書いた。(4) wire の新しい試験（必須 1 の未決と止めた記録・必須 2・推奨 3・推奨 5）は、道具の残りの実装より先に書いたが、実装の前には走らせていない（最初に走らせた時に通った）。(5) `mainnet-live-real-inert.test.ts` の確かめるだけの起動の件は、最初から通る（承認の検査が先にあるため。守りではなく、形を留める件）。(2)〜(4) は、上の表のとおり、守りを外して落ちることを見た。
+- `gas_cap_raise` の最初の試験は、「後の訂正の行が保留を解く」と考えて書いた。核を読み直して誤りと分かり（保留は解けない・範囲の欄は符号つき）、試験と読み手を直した。「解除の行は、ある停止を名指すこと」という決まりも 1 度足したが、前からの b5 の試験（どの停止かを名指さない解除は、行の形で見る）と合わず、取り下げた。
+- 本物の相手には届いていない（loopback だけ）。git の状態は変えていない。編集は Edit・Write だけ。
+
+**結果**（全ての守りを戻した後）: b3 の試験と b4・b5 の試験を合わせた 14 ファイル 955 件が通る（1 回目の後は 896 件）。広い組 45 ファイル 2766 件が通る（1 回目の後は 2707 件）。`npm run types` も通る。`tests/wire/mainnet-shape-live-purchase.test.ts` は 50 件（1 回目の後は 43 件）で、この組の全体は約 5 分半かかる。終わった後に、残ったプロセスは無い（`pgrep` で確かめた）。`tools/`・`src/` の差分は、1 回目の後と同じ（`tools/evm-facilitator-mainnet-chain-io.ts` だけ）。
+
+**限界**
+
+- 分類 (a) には、時間の上限が無い（証拠が出るまで、未決のまま数える）。いつ諦めるかは、運用者の保留としてオーナーが決める。
+- 払ったが credential が出なかった試み（`paid_without_credential`）は、実施を終える。その gas の予約は「分からない」のまま残り、予約した額を使ったものとして数え続ける（実費は、人が別に確かめる）。
+- 分類 (b)（裁定の承認で 1 件を決着させて続ける）は、作っていない。続けるには、新しい実施が要る。
+- 運用者の保留は、道具が「準備できていた → 準備できていない」を見た時だけ残る。最初から 1 度も準備できない facilitator は、保留にならず、`facilitator_not_ready` で始めないだけ（起動の検査で分かる）。保留の印と「準備できていた」印は、`records/` のファイルで、数の記録の鎖には入っていない（消されると、保留は消える。手順で「消さない」と決めている）。
+- 確かめるだけの起動は、共有の lock を取る。ほかの入口が数の記録を持っている間は、拒まれる（`ledger/ledger_locked`）。
+- 準備の口の 2 回の読み取りの間・後に facilitator が落ちることは、防げない（上の「完全な保証に足りないもの」）。
+- 失敗した送信（revert）の道は、unit の試験だけ（合成の chain で、核に revert する送信をさせる通しの試験は無い）。
+
+#### b5: レビュー 3 回目の後（2026-12-20）
+
+**Codex の 3 回目のレビュー**（`.claude_workflow/local/mainnet-public/p-t14b-b5-review-3-result.md`）: REVISE。確かめるだけの起動と、始める前の戻しは閉じた。必須 3 件・should-fix 2 件・細部 1 件。全て直した。分類 (b) = (c) は、受け入れられた。本番のコード（`tools/`・`src/`）は、この回では変えていない。
+
+**直したこと**
+
+- **M1 筋の通った失敗した購入で、実施を終えない。** 本番の Router は、使われずに期限の切れた署名に、見届けの行 `source_reconciled`・`unused_after_expiry` を書く（`src/core/handover.ts` の見届けの進め方が、`src/core/mainnet-evidence.ts` の `expiryReconciledPayloadOf` の中身で `source_reconciled` の行を書く。中身は `outcome` と `finalizedAnchor { number, hash }` の 2 欄だけで、取り込みの欄は無い）。前は、`finalized` でない見届けを全て食い違いにしていた。今は、**筋の通った失敗した購入**（取引が失敗・facilitator の送信の行 1 つと失敗の費用の行が receipt と合う・credential が出ていない・署名は範囲のとおり・送ったのは gas の署名者）の時だけ、その見届けを受ける（`reconcile.ts` の見届けの輪）: 行に確定の anchor があり、道具が自分でも、確定した block で「未使用・期限切れ」と読めた時に `ok`（符号 `unused_after_expiry`）。道具の読みがまだ期限の前なら待つ（`unused_after_expiry_unconfirmed`）。読めなければ「読めない」。**食い違う証拠は、今までどおり実施を終える**: 道具の読みでは使われている（`unused_but_used`）・anchor が無い／形が違う（`unused_anchor`）・credential が出ている・Router の署名の許しが使われている・取引が成功している・失敗の費用の行が無い・送った者が違う・別の結果（`canceled`）。Router の journal の読み手（`routerEvidenceOf`）は、見届けの行の `finalizedAnchor` も読む。記録の形の検査は、見届けの欄の `anchor`（2 欄）を受ける。
+  - **試験の行の出どころ**: 手で考えた形ではない。本番の試験の助け（`tests/unit/mainnet-signing-helpers.ts`）で作った行を、**本番の再生（`IntentStore.replayMarked`）に通して**から、読み手に渡す。同じ試験の中で、欄を 1 つ足した行・anchor の無い行は、本番の再生が拒むことも見る（= その形が、本番の形そのもの）。
+  - **通しの試験で、失敗する送信を作れるか: 作れない。** 合成の chain（`tests/fixtures/mainnet-shape-chain-server.ts`）が送信を失敗させるのは、署名が正しくない・nonce が使用済み・取り込みの時刻が `validAfter`〜`validBefore` の外、の 3 つだけ。前の 2 つは、送信の前（facilitator の検証と見積もり）で拒まれるので、送信にならない（使用済みは、そもそも「未使用で期限切れ」にならない）。3 つ目は、chain の先頭の時刻を、壁の時計より「署名の残りの期限」以上進める必要があるが、facilitator は先頭の時刻が ±60 秒の外なら送らず、Router の証拠の読み手は ±30 秒、facilitator は期限まで 28 秒を切った署名を送らない。残る幅は約 2 秒で、試験として再現できない。証拠用の RPC の答えを書き換えて「失敗した receipt」に見せる方法は、chain の状態（3 つの独立した読み取り）と食い違う偽の receipt で、本物の失敗ではない（それは「続く食い違い」の試験として、既にある）。**この道は、単体の試験の証拠だけ**（受け入れた限界の 5 番目）。
+- **M2 数え上げが拒んだ後は、照らし合わせない。** (1) 本物の進め方（`driver-run.ts`）は、起動の数え上げが止めた（実施を終えた・止める行が書けなかった・数の記録が読めない）時、`settleAll` を呼ばない（`{"event":"reconcile_only","skipped":"startup_rejected","outcomes":[],…}`）。(2) 道具の `settleAll` 自身も、同じ時は何もしない（通しの入口は、そのまま呼ぶ）。(3) 1 件の照らし合わせ（`settleOnce`）は、**何かをする前に**、記録を数の記録と突き合わせる（`ledgerConsistencyOf`: 範囲・その試みの承認・状態）。合わなければ、印を取り消さず、証拠も集めず、結果の行も書かず、記録も書き換えず、止めるだけ。
+- **M3 止める行が書けなかった起動は、その後、結果を 1 つも書かない。** `stopFailed` が 1 度立ったら、その起動の間は下りない。`finish` は結果の行を書かず（門を閉じる・許しを取り消すことは行う）、その後のどの照らし合わせも、最初に戻る（印も証拠も結果も記録も触らない）。止める理由が、次に集めた証拠から消えていても同じ。予約は全て、次の起動に残る。
+- **should-fix 実施を終える理由の優先。** 数の記録は、止まった後に 2 つ目の止める行を受けない（`ledger_stopped`）。そこで、再開できる止めた行（gas の越え）が効いている間に、実施を終える理由が見つかった時は、**実施を終える印**（`records/retirement.json`: 理由・その時の止めた行の hash・時刻。新しいファイル `tests/live/retirement.ts`）に残す。印がある間: 道具の止めた理由は、印の理由（先に立つ）。上限の表は、再開していない止めた行を全て `[retires_exercise]` にし、印の行を足し、`retired:` を出す。入口は、止めた行を名指す新しい承認でも開かない（`ledger/ledger_retired`: `entry-core.ts` の `resumable` が、印を読む）。**読めない印・形の違う印も、終える側**。印が書けなかった時は、止める行が書けなかった時と同じ扱い（`stopFailed`）。再開した後の起動は、何よりも先に全ての試みを数え上げるので、そこで見つかった実施を終える理由は、普通の止める行になる（前からの守り）。
+- **should-fix 運用者の保留。**
+  - **印が書けない時は、続けられない。** 保留の印を書いた後、disk に、その保留の id の印があることを確かめる。無ければ `holdFailed`: 道具は `operator_hold_not_recorded:<理由>` を返し（保留が書けた時の `operator_hold:<理由>` と別の結果）、その起動の間、購入も、数え上げも、照らし合わせも、結果の行も進めない（M3 と同じ凍結）。本物の進め方は、`{"event":"ended","reason":"operator_hold_not_recorded:…"}` を出し、入口を閉じて、終了の符号 1 で終わる。
+  - **古い「解く」ファイルは、新しく見た保留を解かない。** 保留ごとに新しい id。道具は、その起動が見た保留（id と理由）を覚え、**disk より、それが勝つ**: disk の印が別の id（古い保留・古い写し）で、それを解くファイルがあっても、保留のまま。解けるのは、disk の印がその id で、解くファイルがその id を名指す時だけ。
+  - **残る限界**（下と、リスクの一覧）: 印を消す・印の無い（または古い）写しに disk を戻すことは、次の起動からは見分けられない。印が書けなかった後の起動し直しも同じ（disk に何も無い）。手元の保存先を信頼する前提で、手順書が、その後に進むことを禁じる。
+- **細部**: `driver.ts` の確かめ直しの説明（「承認の id が数の記録の承認の 1 つ」）を、実装のとおり（その試みの購入の予約を書いた時に効いていた承認）に直した。
+- **手順**: P-T14c の「止め方」に、Codex の 7 節の 4 つ（保留の印が書けなかった後・印が失われた疑いの後は進めない／gas の越えの再開の前に、競合する実施を終える理由を確かめる／止まっていない未決の照らし合わせと、終えた数の記録を分ける／`unused_after_expiry` の運用者の確かめ）を足した。「オーナーへのリスクの一覧」に、受け入れた限界の 6 件を「b5 の追加」として足した。
+
+**変えたファイル**
+
+- b5 のファイル: `tests/live/reconcile.ts`・`tests/live/driver.ts`・`tests/live/driver-run.ts`・`tests/live/retirement.ts`（新しい）・`tests/fixtures/mainnet-live-demo/driver.ts`（試験の口 `settleOnly`・`runnerNotReady` を足した。`refuseStop` を、本物の進め方にも効く場所へ移した）・試験 3 つ・この task 書。
+- **b4 のファイル: `tests/live/entry-core.ts` の 2 行**（import と、`openCountLedger` に渡す `resumable` に「実施を終える印が無いこと」を足した）。b4 の interface・b4 の試験は変えていない。
+- 本番（`tools/`・`src/`）: 変えていない（`git diff --stat -- tools src` は、前に受け入れられた 1 ファイル 33 行の追加・5 行の削除のまま）。
+
+**試験**（足したもの。前からある試験の期待は、b3・b4・b5 のどれも変えていない）
+
+- `tests/unit/mainnet-live-reconcile.test.ts`（+10 件。1 件に追記）: M1 の受ける場合（`ok`・待つ・読めない）、食い違う 9 つの場合、上限の表の実施を終える印。
+- `tests/unit/mainnet-live-driver-evidence.test.ts`（+12 件）: 本番の再生に通した `unused_after_expiry` の行の読み方、記録の形の検査の anchor、実施を終える印の読み書き（読めない 8 つの形・directory）。
+- `tests/wire/mainnet-shape-live-purchase.test.ts`（+10 件、(j) の組）: M2（通しの入口・本物の進め方・1 件だけの照らし合わせ）、M2・M3（止める行が書けない数え上げ）、M3（止める理由が証拠から消える）、M3・保留（始めた直後に保留の印が書けない）、実施を終える印（gas の越えの後・再開の承認の拒否・確かめるだけの起動・読めない印）、保留の印が書けない（通しの入口・本物の進め方）、古い「解く」ファイル。
+
+**試験を先に書いたか**: 単体の試験（M1・上限の表）と、通しの試験の最初の 6 件は、直す前に書いて走らせ、7 件（単体）と 5 件（通し）が、狙った理由で落ちることを見た。次は、先に書けなかった・先に落とせなかった:
+
+- 通しの「保留の印が書けた時: 古い『解く』ファイル」は、最初の形では、直す前から通った（古い印が解けた直後に、道具が新しい保留を書き直すため）。disk の印が古いまま変わらないこと（= 覚えている保留が勝った）を見る行を足し、壊す試験（下の W13）で落ちることを見た。
+- 本物の進め方の 2 件（`skipped`・`ended`）、止める行が書けない数え上げ、始めた直後の保留、記録の形の検査の anchor、実施を終える印の単体の試験は、守りを書いた後に足した。どれも、壊す試験で落ちることを見た。
+- 途中で 2 つ、形を変えた: 起動の時に「再開できる止めた行でも数え上げる」分岐を 1 度書いたが、入口が止まった数の記録を開かない（`ledger_stopped`）ので届かないと分かり、消した。保留の印が書けない結果を返す場所を、1 か所（`holdInner` と `noteReadiness`）にまとめた。
+- 本物の進め方の「終える」は、最初 `process.exitCode = 1` にしたが、試験の口の誤り（準備できていない形が、本物の進め方に効いていなかった）を直す途中で、`process.exit(1)` に変えた（閉じた後に残る待ちで、プロセスが生き続けないように）。
+
+**壊す試験**（守りを 1 つずつ外し、名指しの試験が落ちることを見て、戻した。単体は 1 つか少数ずつ、通しは、落ちる試験が重ならない組にして 4 回）
+
+| 外した守り | 落ちた試験 |
+|---|---|
+| S1 見届け `unused_after_expiry` を受ける分岐 | 単体「M1 筋の通った…」と、符号を見る 3 件 |
+| S2 「筋の通った失敗」の条件（`coherentRevert`） | 単体「食い違う証拠…」の 5 件（credential・許し・成功・費用の行・送った者） |
+| S3 anchor の検査 | 単体「食い違う証拠…」の anchor の 2 件 |
+| S4 「使われている」の検査 | 単体「食い違う証拠…: 道具の読んだ確定した block では、署名は使われている」 |
+| S5 期限の前は待つ | 単体「M1 筋の通った…」（`unused_after_expiry_unconfirmed`） |
+| S6 読めない時は「読めない」 | 単体「M1 筋の通った…」（`unreadable`） |
+| S7 上限の表の実施を終える印 | 単体「上限の表は、実施を終えたことを書く…」 |
+| S8 journal の読み手の `finalizedAnchor` | 単体「本番の形の見届けの行…」 |
+| S9 読めない場所の印を「終える側」に | 単体「印の場所が読めない（directory）…」 |
+| S10 記録の形の検査: anchor の形 | 単体「保存した証拠の見届けの欄…」 |
+| S11 記録の形の検査: `anchor` の欄を受ける | 単体「保存した証拠の見届けの欄…」 |
+| S12 印の欄の組の検査 | 単体「読めない印…: 知らない欄」 |
+| S13 切れた印を「終える側」に | 単体「読めない印…」の 2 件（切れた JSON・空） |
+| W1 `settleOnce` の先の突き合わせ | 通し「M2 数え上げを通らずに…」 |
+| W2 `settleAll` の「終えた」の守り | 通し「M2 未決の試みの記録が…」 |
+| W3 `driver-run.ts` の「終えた」の時に呼ばない | 通し「M2 本物の入口が呼ぶ進め方…」 |
+| W4 `driver-run.ts` の「止める行が書けなかった」の時に呼ばない | 通し「M2・M3 数え上げが止めようとして…」（本物の進め方の行） |
+| W5 `settleAll` の凍結の守り | 通し「M2・M3 数え上げが止めようとして…」（通しの入口の行） |
+| W6 `settleOnce` の凍結の守り | 通し「M3 止める行が書けなかった後に…」「M3・should-fix 始めた直後に…」 |
+| W7 `finish` の凍結（結果を書かない） | 通し「M3・should-fix 始めた直後に…」 |
+| W8 実施を終える印を書く | 通し「should-fix gas の越えで止まった後に…」 |
+| W9 印の理由が先に立つ | 同上（止めた理由） |
+| W10 入口が、印を読んで再開を拒む | 同上（`ledger_retired`） |
+| W11 上限の表に印を渡す | 同上（`limits.json` の `retired`） |
+| W12 保留の印が disk に無ければ凍結 | 通し「should-fix 運用者の保留の印が書けない…」「…本物の入口が呼ぶ進め方…」「M3・should-fix 始めた直後に…」 |
+| W13 覚えている保留が disk に勝つ | 通し「should-fix 保留の印が書けた時…」 |
+| W14 `holdInner` の「保留が書けなかった」 | 通し「should-fix 運用者の保留の印が書けない…」「M3・should-fix 始めた直後に…」 |
+| W15 `driver-run.ts` の `ended` | 通し「should-fix 本物の入口が呼ぶ進め方…: 運用者の保留の印が書けなければ…」 |
+
+**結果**（全ての守りを戻した後）: b3 の試験と b4・b5 の試験を合わせた 14 ファイル 987 件が通る（2 回目の後は 955 件）。広い組 45 ファイル 2798 件が通る（2 回目の後は 2766 件）。`npm run types` も通る。前からある試験の期待は変えていない。試験の後に、残ったプロセスは無い（pgrep が空）。本物の相手には届いていない（loopback だけ）。git の状態は変えていない。編集は Edit・Write だけ。変えたファイルに、手元の path・利用者の名前・秘密は無い。
+
+**限界**（2 回目の後の限界に足すもの。オーナーに示す 6 件は、「オーナーへのリスクの一覧」の「b5 の追加」）
+
+- 失敗した送信からの立ち直り（見届け `unused_after_expiry` を含む）は、単体の試験だけ。行の形は本番の再生で確かめたが、本番の Router が実際にその行を書く所から道具が読む所までを、1 つの通しで動かしてはいない。
+- 実施を終える印・保留の印は、手元の disk に頼る（消す・古い写しに戻すことは、次の起動から見分けられない）。印が書けなかった起動は何も進めないが、次の起動は、それを知らない。手順書が禁じる。
+- 止まった数の記録（gas の越えを含む）は、同じ承認では開かない。競合する実施を終える理由を、再開の承認の前に道具が探すのは、止まった時の起動の残りの間（その試みの照らし合わせ）と、確かめるだけの起動（読むだけ。印は書かない）まで。再開の後に見つかれば、その時点で止める行を書いて終える（再開の承認は、使われた後）。
+- 起動の数え上げは、最初に合わない試みで止まる（後ろの試みは見ない）。照らし合わせ自身が 1 件ずつ突き合わせるので、合わない記録に結果は書かれないが、止める理由は、最初の 1 つだけが残る。
+
+#### b5: レビュー 4 回目の後（2026-12-20）
+
+Codex の 4 回目のレビュー（REVISE: 必ず直す 3 件・直すべき 1 件・小さな指摘 1 件。全て、失敗の道）への対応。本番のコード（`tools/`・`src/`）は変えていない。
+
+**直したこと**
+
+- **M1（revert。買い手の答えの記録が無い）**: 「筋の通った revert」は、保存した買い手の答えに頼らない（`reconcile.ts` の `noCredential`）。答えの記録が**無い**時は、Router に発行の証拠が無いこと + Router の署名の許しが「取り消した」か「使われていない」ことで言う（revert した費用が合うこと・確定した読みが「使われていない + 期限切れ」であることは、前からの条件のまま）。許しが「使われた」「読めない」時、答えの記録が「読めない」時は、筋が通らない側（前からの厳しい道）。
+- **M2（gas の越えで止まっている間に、実施を終える印が書けない）**:
+  - 書けなかったことが、既にある止めた行より**先に立つ**: `hold`（`holdInner` は `stopFailed`・`holdFailed` を最初に見る）、上限の表（先頭の `NOT RECORDED: …`、`retired: true`、`limits.json` の `notRecorded`）、結果の欄 `notRecorded`、`inspect().notRecorded`。
+  - 進め方は、その起動を**終える**: `{"event":"ended","reason":"stop_not_recorded:…"}` を出して、終了の符号 1。
+  - **2 つ目の独立した残し方**: 印を書く**前**に、理由を見つけた試みの記録（`records/<試み>.json`）に `retirementPending`（理由と、止めた行の hash）を書く。入口（`entry-core.ts` の `resumable`）と道具は、印か、この欄のどちらかがあれば、終える側（`retirementSignalOf`。形の違う欄も、終える側）。どちらも、その試みの結果の行より前に書く: 書けなければ、結果の行は 1 つも書かず、予約は未決のまま残る。
+  - **この形を選んだ理由**: (1) 別のファイル・別の書き込みなので、印のファイルだけの故障（名前のぶつかり・その rename の失敗）から独立している。(2) その試みの記録は、どの起動も必ず読む（数え上げ・確かめるだけの起動）ので、新しい読む場所が増えない。(3) 数の記録の形（b4）を変えない: 止まった数の記録は 2 つ目の止める行を受けないので、数の記録の中には残せない。(4) 「印を先に、結果を後に」は、前からそうなっている（止める行・印が書けなければ、結果の行を書かない）ので、足したのは、印の前のもう 1 つの書き込みだけ。
+  - **残ること**: 同じ directory の 2 つの書き込みが両方とも失敗し（directory ごと書けない等）、しかも証拠が一時のものだった時は、何も残らない。後の起動は、その理由を作り直せず、gas の越えの再開の承認が通れば、予約は証拠どおりに片付く。その起動自身は、何も決着させずに終了の符号 1 で終わるので、出力（`NOT RECORDED:`・`ended`）と、運用者の保留（手順）だけが頼り。リスクの一覧に足した。
+- **M3 (a)（書き込みが投げたら、失敗）**: 止める行・実施を終える印・運用者の保留の印のどれも、書き込みが投げたら（directory の fsync の失敗を含む）、後で disk から読めても、書けたことにしない（`stopLedger` と `noteReadiness` の `wrote`）。
+- **M3 (b)（書けなかった時は、どこでも終える）**: 進め方（`driver-run.ts` の `endIfNotRecorded`）は、数え上げ・始める前・始めた後（始めた直後に準備できていない所を見た時）・待機に入る前の確かめ・照らし合わせだけの起動（数え上げで拒んだ時・照らし合わせの後）のどこで書けなくても、`ended` を出して、終了の符号 1 で終える。動く起動では、購入の後の「次へ進めない」と、待機に入る前の 1 か所の確かめで、全ての場合を受ける（購入の直後に同じ確かめを置いても、見える違いが無かったので、置いていない）。
+- **直すべき（凍った起動の決まり）**: `settleOnce` は、記録の有無を見る前に戻る（凍った起動は、記録の無い試みのために止める行を書こうとしない）。照らし合わせを行わなかった購入の記録には、`settled` の時刻を書かず、`settlementSkipped`（理由）を書く（小さな指摘も、これで直る）。凍った起動が書いてよいものは、`driver.ts` の `frozen` の所に書いた: 門を閉じる・完了の関門・進んでいた試みの許しと買い手の印の取り消し・その試みの記録の診断の欄・上限の表。ほかは書かない（試験は、凍った後の `hold`・`settle`（記録のある試み・無い試み）・次の購入で、数の記録・記録の directory・印が 1 byte も変わらないことを見る）。`settle()`・`settleAll()` は、購入・数え上げと同じに 1 つずつ（進んでいる購入の途中は `busy`）。
+
+**変えたファイル**
+
+- b5 のファイル: `tests/live/reconcile.ts`・`tests/live/retirement.ts`・`tests/live/driver.ts`・`tests/live/driver-run.ts`、fixture の `tests/fixtures/mainnet-live-demo/driver.ts`（knob `runnerNotReadyAfterReads`・`failDirFsyncFor`、帯の外の `settle`）、試験 3 つ、この task 書。
+- **b4 のファイル**: `tests/live/entry-core.ts`（`resumable` が、印だけでなく `retirementSignalOf` を見る。import 1 行と式 1 つ）。
+- **b5 の期待の変更（記録）**:
+  - (j) の「M3・should-fix 始めた直後に準備できていない所を見て、保留の印が書けない」: 前は、保留の印が書けなくても照らし合わせの後の形（`settled` の時刻）を許していた。今は、結果に `notRecorded`、記録に `settlementSkipped`、`settled` の時刻・決めた結果・輪・証拠は無い、凍った後は何も変わらない、を見る。
+  - (j) の「M2・M3 数え上げが止めようとして、止める行が書けない」（本物の進め方）: 最後の行が `ended`、終了の符号 1、を足した。
+  - `verify_only` の行と `inspect()` に `notRecorded`、`limits.json` に `notRecorded` が増えた（前からの期待は、欄を名指しで見ているので、変えていない）。
+- b5 より前の期待は、変えていない。
+
+**足した試験**
+
+- 単体（`mainnet-live-reconcile.test.ts`）: M1 の、答えの記録が無い筋の通った失敗 1 件と、食い違う 7 つの場合（許しが使われた・読めない、答えの記録が読めない、発行の証拠がある、確定した block で使われている、ほか）。上限の表の `notRecorded`（先頭の行・終えた扱い・保留の印の時は終えた扱いにしない）。
+- 単体（`mainnet-live-driver-evidence.test.ts`）: 印の書き込みが directory の fsync で投げること、`retirementSignalOf`（印が先・記録の欄・形の違う欄・読めないファイル・directory が無い）、記録の診断の欄の形。
+- wire（`mainnet-shape-live-purchase.test.ts` の (k)）: M2 の 2 つの場合（別名に書けない・directory の fsync が失敗）で、gas の越え + 一時の食い違い + 印が書けない → 書けなかったことが先に立つ・記録の `retirementPending`・後の照らし合わせは何も書かない・gas の再開の承認は `ledger/ledger_retired`・確かめるだけの起動は「終えた」。M3 (a) の保留の印。本物の進め方の 4 つ（止める行が書けない購入・始めた直後の保留の印・待機に入る前の確かめ・照らし合わせだけの起動）。照らし合わせの `busy`。
+
+**試験を先に書いたか**: M1 の単体、(k) の 8 件、変えた (j) の 1 件は、直す前に失敗を見た（wire は 8 件が意図した理由で失敗）。上限の表・印・`retirementSignalOf`・診断の欄の単体は、直す前に書いたが、直す前には走らせていない。照らし合わせだけの起動の試験（(k) の 1 件と、(j) に足した 2 行）は、直した後に書いた。これらは、下の「わざと壊す」で、守りを外すと失敗することを見た。
+
+**わざと壊して、失敗を見た守り（全て戻した）**
+
+| # | 外した守り | 失敗した試験 |
+|---|---|---|
+| R1 | 答えの記録が無い時の、Router の署名の許しの条件 | 単体 M1「許しが使われている」「許しが読めない」 |
+| R2 | 答えの記録が無い時の道そのもの | 単体 M1「記録が無い筋の通った失敗」 |
+| R3 | 上限の表の `NOT RECORDED:` の行 | 単体「上限の表は、実施を終えたことを書く」 |
+| R4 | 止める行が書けなかった時の、表の「終えた」 | 同上 |
+| R5 | `retirementSignalOf` の、形の違う欄を終える側にする所 | 単体「実施を終える理由の読み方」 |
+| R6 | 記録の `settlementSkipped` の形の検査 | 単体「記録の診断の欄」 |
+| R7 | 試みの記録に `retirementPending` を書く所 | (k) M2 の 2 件 |
+| R8 | 入口が、記録の欄を見る所（`entry-core.ts`） | (k) M2（`ledger/ledger_retired`）と (j) の印の試験 |
+| R9 | 道具が、記録の欄を見る所（`retirement()`） | (k) M2「別名に書けない」（確かめるだけの起動） |
+| R10 | 実施を終える印の「投げたら失敗」 | (k) M2「directory の fsync が失敗」 |
+| R11 | 保留の印の「投げたら失敗」 | (k) M3 (a) |
+| R12 | `holdInner` の順（書けなかったことを先に） | (k) M2 の 2 件（`hold`） |
+| R13 | 結果の `notRecorded`（`noted`） | (k) M2 の 2 件、(j)「始めた直後」 |
+| R14 | `settled` を書かず `settlementSkipped` を書く所 | (j)「始めた直後」、(k) M2 |
+| R15 | 凍った起動が、記録の有無より先に戻る所 | (j)「始めた直後」（記録の無い試みの照らし合わせ） |
+| R16 | `settle` の 1 つずつ | (k)「照らし合わせは `busy` で拒む」 |
+| R17 | 待機に入る前の `endIfNotRecorded` | (k)「待機に入る前の確かめ」 |
+| R18 | 照らし合わせの後の `endIfNotRecorded` | (k)「照らし合わせだけの起動」 |
+| R19 | 数え上げで拒んだ後の `endIfNotRecorded` | (j)「数え上げが止めようとして」 |
+
+**結果（全ての守りを戻した後）**: `npm run types` は通る。b3 + b4/b5 の 14 ファイル = 1006 件が通る。広い組（45 ファイル）= 2817 件が通る。残った process は無い。`tools/`・`src/` の差分は、前に受け入れた 1 ファイル（+33/−5）のまま。
+
+**受け入れた限界（足した分）**
+
+- gas の越えの再開の承認は、それまで見つかっていなかった実施を終える理由を起動が見つける前に、使われることがある（リスクの一覧の 7 つ目）。
+- 2 つの残し方が両方とも書けず、証拠が一時のものだった時は、何も残らない（上の「残ること」。リスクの一覧）。
+- 準備できていることを見た記録（ready-seen）と、上限の表のファイルが書けないことは、起動を終える理由にしていない（どちらも、安全の決まりを支える記録ではない）。
+- `stopLedger` の先頭の「この起動で既に書けなかったら、書けたことにしない」は、凍った起動が止める所へ来ないので、今の道からは届かない（念のための守り。単独の試験は無い）。
+
+#### b5: レビュー 5 回目の後（2026-12-20）
+
+Codex の 5 回目のレビュー（REVISE: 必ず直す 2 件・直すべき 1 件・小さな指摘 1 件・手順 2 行）への対応。小さく直した（作りは変えていない）。本番のコード（`tools/`・`src/`）は変えていない。
+
+**直したこと**
+
+- **M1（読めない記録は、終える側）**: `retirementSignalOf`（`tests/live/retirement.ts`）は、記録の directory の `.json` のファイルが読めない・JSON として読めない時、`UNREADABLE_RETIREMENT` を返す（前は、飛ばしていた）。入口（`entry-core.ts` の `resumable`）は同じ関数を使うので、再開を受けない（`ledger/ledger_retired`。数の記録は 1 byte も変わらない: 再開の行が無く、承認は使われない）。**道具の側の使い方も見た**（`driver.ts` の `retirement()`）: 開いた後の道具は、読めない記録を飛ばす読み方（`"skip"`）のまま。読めない試みの記録は、道具自身の数え上げが、数の記録に**残る**止める行（`purchase_record_malformed`・`purchase_record_missing`: 実施を終える）で止めるため（道具まで「終える側」にすると、その止める行が書かれず、手元の読みの失敗だけが理由になった: 前からの 2 つの wire の試験が、これで失敗した）。止まった数の記録は、入口の再開を通らずには開かないので、道具が飛ばしても、再開にはつながらない。確かめるだけの起動の `retired` は、読めない記録があるだけでは `true` にならない（その試みの確かめが `ok: false` になる）。
+- **M2（診断の書き込みは、知らせる道を止めない）**: 凍った起動（`stopFailed`・`holdFailed`）では、試みの記録の保存（`save`）は、書けなくても投げない。上限の表の保存は、前から投げない。進んでいた試みの片付け（`finish`: 門・関門・許しの取り消し）は行われ、進め方は、元の理由で `ended` を出して、終了の符号 1 で終わる。入口を閉じる所が投げても、終了の符号 1 で終わる。
+- **直すべき（出力を渡し切ってから終える）**: `endIfNotRecorded` は、`process.exit(1)` の前に、標準出力の書き込みの完了を待つ。
+- **小さな指摘**: 止める行・印が書けなかった時、上限の表は `retired: resumption is prohibited (the retirement could not be recorded, so a later start may not refuse it)…` と書く（「できない」とは書かない）。
+- task 書: 手順に 2 行、リスクの一覧に 2 項（2 つの書き込みの残りの但し書きを含めて 3 か所）。
+
+**変えたファイル**: `tests/live/retirement.ts`・`tests/live/driver.ts`・`tests/live/driver-run.ts`・`tests/live/reconcile.ts`、fixture の `tests/fixtures/mainnet-live-demo/driver.ts`（knob `recordsReadOnlyAt`。本物の進め方でも `inflateGasWei` が効く）、試験 3 つ、この task 書。b4 のファイルは、この回は変えていない。b5 より前の期待は変えていない。**b5 の期待の変更**: 単体の `retirementSignalOf` の試験で、JSON として読めないファイル（`a-0.json`）が「無い」から「終える側」に変わった。
+
+**足した試験（どれも、直す前に失敗を見た）**
+
+- 単体: `retirementSignalOf` の、JSON として読めないファイル・権限で読めないファイル（一時。戻せば中身で決まる）・`.json` の名前の directory。上限の表の「禁じる」の文。
+- wire（(k) の M2「別名に書けない」に足した）: 理由を残した試みの記録を一時読めなくして、gas の再開の承認で起動 → `ledger/ledger_retired`、数の記録は byte 単位で同じ（直す前は、再開して終了の符号 0）。
+- wire（本物の進め方、記録の directory 全体を書けなくする = directory の権限を落とす）: (1) 始めた直後に準備を失う → 購入の行に `notRecorded`、最後の行が `ended`（元の理由）で改行まで届く、終了の符号 1、許しは全て取り消し済み、送信 0、結果の行なし、予約 5 つ。(2) gas の越えの後に食い違い（2 つの残し方が、どちらも書けない）→ 同じく `ended`・終了の符号 1・`retired: resumption is prohibited`、gas の越えの行はあり、購入は未決、印も記録の欄も無い。直す前は、どちらも購入の行すら出ずに終わった。(2) は、最初の失敗を見た後に fixture の時点（片付けの直後 → 照らし合わせの始め）を直したので、下の T2 で、守りを外すと失敗することを見直した。
+
+**わざと壊して、失敗を見た守り（全て戻した）**
+
+| # | 外した守り | 失敗した試験 |
+|---|---|---|
+| T1 | 読めない記録を、終える側にする所 | 単体「実施を終える理由の読み方」、wire (k) M2「別名に書けない」（`ledger/ledger_retired`） |
+| T2 | 凍った起動の `save` が投げない所 | wire「M2（5 回目）」の 2 件 |
+| T3 | 上限の表の「禁じる」の文 | 単体「上限の表は、実施を終えたことを書く」 |
+| T5 | 道具の読み方を、入口と同じ「終える側」にする（`"skip"` を外す） | wire (b)「facilitator の起動の恒久の拒否」、(j)「M3 成功した購入の記録が壊れている」（どちらも、数の記録に残る理由の代わりに `retirement_marker_unreadable` が出た） |
+| T4 | 終える前に、出力の完了を待つ所 | **失敗しなかった**（この環境では、pipe への書き込みが、待たなくても届く）。pipe で受ける試験（本物の進め方の全ての試験）は、最後の行が改行まで届くことを見ているが、この守りが無い時の欠けを、ここでは再現できない |
+
+**結果（全ての守りを戻した後）**: `npm run types` は通る。b3 + b4/b5 の 14 ファイル = 1008 件が通る。広い組（45 ファイル）= 2819 件が通る。残った process は無い。`tools/`・`src/` の差分は、前に受け入れた 1 ファイル（+33/−5）のまま。
+
+**限界（足した分）**
+
+- 出力の完了を待つ守り（T4）は、試験で失敗を再現できていない。入口を閉じる所が投げた時の守りも、単独の試験は無い。
+- 凍る**前**の書き込みの失敗（例: 片付けの直後の、試みの記録の保存）は、前と同じに `live driver failed` と終了の符号 1 で終わる（`ended` は出ない）。手順は、思いがけない終了の符号 1 を保留として扱う。
+- 無くなった試みの記録は、入口では見分けられない（手順の、保存先の確かめに含めた）。
+
+**b5 の Codex のレビュー**（gpt-6.3-astra、2026-12-20）: 6 回目で **APPROVE**（必須なし、推奨なし。1〜5 回目は REVISE）。9 つの受け入れの条件は、全て「満たす」（合成の chain の上での確かめとして）。本番の変更は `tools/evm-facilitator-mainnet-chain-io.ts` の gas の量の見積もりだけで、2 回目のレビューで承認。reviewer は試験を自分では走らせていない（型の検査と `git diff --check` は走らせた）。reviewer が「実購入でしか分からない」とした点: 実際の 2 段の決済、実際の gas の費用、API が届くこと、買い手の領収、保存して開き直した結果、独立に確かめた確定。P-T14c は、別のオーナーの承認と、実行の関門のまま。
+
+**P-T14b の全体の試験**（controller が自分で走らせた、2026-12-20、b5 の後）: リポジトリ全体で 288 ファイル（281 が通る、6 は skip、1 が失敗）、9,141 件（9,073 が通る、57 は skip、3 が失敗）。失敗の 3 件は `tests/wire/guarded-transport.test.ts` の T-A5・T-A6・T-A8 で、この Mac に 127.0.0.2 が無いための既知の失敗（Linux で走る受け入れの試験。P-T14b の前から同じ）。`npm run types` は通る。
+
+**試験を自動で走らせるものは無い**: このリポジトリには、追跡している CI の workflow（`.github/workflows`）が無い。上の試験は、どれも手元で走らせた結果で、push や PR では何も走らない。
+
+**最後の全体のレビューの後の手直し**（2026-12-20。APPROVE WITH CHANGES、必須なし）: (1) 権限に頼る試験を直した。読めない記録は、権限でなく、その名前の所に directory を置いて作る（root でも同じに失敗する）。記録の directory 全体を書けなくする 2 件（本物の進め方には、書き方を差し替える口が無いので、権限に頼る）は、権限が効くかを先に確かめ、効かない環境（Linux の root など）では、理由を名前に出して飛ばす（通ったことにしない）。(2) 試験用の 3 つの port は、3 つの socket を同時に開いたまま選ぶ（`tests/fixtures/mainnet-live-demo/free-ports.ts`）。(3) この task 書の古い文に、今は違うことと直した所を書き足した（b3 の `estimateTransferGas`、b4 の止めた数の記録、b4 の入口の拒む順、リスクの一覧の買い手の署名）。
+
+### P-T13 に持ち越すこと（まとめ）
+
+P-T14b の各段に散っていた持ち越しを、ここに 1 つにまとめる（元の場所には、ここへの案内だけを残した）。どれも、本番の拒否を外す前に決める・確かめる。
+
+1. **本番の組み立てから、Sepolia の枠と relay の口を外すか**（b2）: 本番用の build・組み立てが、84532 の試験の束（Sepolia の枠）と、試験のために外に出した relay の口を含まない形にするかを決める。今は、本番の入口がそれらを選ばないことを、拒否と静的な試験で守っているだけ。
+2. **時間の予算**（b1）: 証拠の窓と予算（`confirmations`・`budgetMs`・`searchReserveMs`・`logWindowBlocks`。`src/config-mainnet.ts`）と、`RECONCILE_LOOKBACK_SECONDS` は、block の間隔（0.2 秒）に依る。P-T13 の公開の条件の 4 と 5 のとおり、実測で出し直す。
+3. **恒久の拒否の、構造のある知らせ**（b5）: facilitator の起動側（`tools/remote-mcp.ts`）が「起動し直さない」と決めたことを、stderr の文でなく、読める形（起動側の口の欄か、journal の行）で出す。それがあれば、道具は「準備中」と「恒久の拒否」を分け、保留を自分の見た順に頼らずに決められる。
+4. **本番の RPC が `requireCanonical` を守ることの確かめ**（b5）: 84532 の 3 つの入口では、P-T14a で測ってある（`{ blockHash, requireCanonical: true }` の読み取りを受け、正規でない block を断る: P-T14a の表の「hash に固定した読み取り」）。8453 で使う入口では、P-T13 の実測で確かめる。
+5. **確定の、独立した確かめ**（b5）: 道具の「確定」は、証拠用の RPC 1 つの `finalized` と、その高さの block の読み直しだけ。別の運営者での確かめは、今は人の手順。2 つ目の出どころで確かめる形にするかを決める。
+6. **外に出した relay の口は、静的な試験だけが守っている**（b2）: 本番の module から出している relay の口を、本番の入口が使わないことは、参照を調べる静的な試験で固定しているだけ（実行時の守りは無い）。1 と合わせて決める。
+
 ## P-T0 の結果（2026-12-16）
 
 コードは変えていない。6 点とも成り立ち、設計には戻さない。(3) と (5) は前提つき。
@@ -512,6 +1828,8 @@ P-T12 で測った待ち時間（実プロセス、合成の chain。中央値�
 3. そうでなければ時刻の順の規則は残し、証拠の予算（`budgetMs`・`searchReserveMs`）と、それに依る時間の関係を出し直す。
 4. 確認の深さ（`confirmations` 20）は残す。変えるのはオーナーの別の承認があった時だけ。
 5. 確定の後の探索の範囲（`logWindowBlocks`）は、確定の anchor と、見込まれる見届けの遅れに合わせて決める。
+
+**1 と 2 は済んだ（2026-12-20）**: 1 の実測は P-T14a（「P-T14a の結果」の「時刻の順の規則」）、2 の規則の置き換えは P-T14b の b1（「P-T14b の記録」の b1）で行った。3 は当たらない（同じ時刻の続く block は正当だった）。4 と 5 は残る。本番の拒否は外していない。
 
 P-T12 で決めたこと:
 

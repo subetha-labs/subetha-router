@@ -2,7 +2,8 @@
  * 本物の mainnet の形の facilitator の子（**試験専用の入口**。タスク P-T12）。起動側（`startMainnetShapeHostForTest`）が、本番と同じ組み立ての env
  * （`EVM_FACILITATOR_MAINNET_*`）で起動する。中身は本物の facilitator の試験の入口 `startMainnetFacilitatorForTest`（`tools/evm-facilitator-mainnet.ts`。
  * 起動の確かめ・手数料の形・journal の印と控え・lock・送る順・receipt の結び付け・費用・drain は全て本物）。試験だけが差し替えるもの:
- * - 束: Base mainnet の試験の束（`baseMainnetShapeConstantsOf`。核は 8453 だけを受けるので 84532 の束では動かない）。
+ * - 束: Base mainnet の試験の束（`baseMainnetShapeConstantsOf`。本番の道の核は 8453 だけを受ける）。`MAINNET_SHAPE_TEST_BUNDLE=84532` と明示した時だけ、
+ *   84532 の試験の束を、試験だけの factory（`mainnet-shape-84532-factory.ts`。P-T14b の b2）で動かす。
  *   `MAINNET_SHAPE_TEST_PRODUCTION_BUNDLE=1` なら本番の束を渡す（env を読む前に本番の拒否で止まることの試験）。
  * - 送る側の transport: env の送信の RPC の URL は使わず、試験が立てた合成の chain の送信の口（`http://127.0.0.1:<port>` ちょうど）だけ。
  * - settle の読み取りと SDK の verify（`chainIoOf`）: 合成の chain への JSON-RPC の小さな読み手と、手元の EIP-712 の署名の確かめ
@@ -32,7 +33,8 @@ import {
 } from "../../tools/evm-facilitator.js";
 import { startMainnetFacilitatorForTest, type MainnetChainReads } from "../../tools/evm-facilitator-mainnet.js";
 import { TOPIC_AUTHORIZATION_USED } from "./chain-rpc.js";
-import { MAINNET_SHAPE_TEST_ENV, baseMainnetShapeConstantsOf, syntheticChainTransportOf, SYNTHETIC_CHAIN_URL_REFUSAL } from "./mainnet-shape-host.js";
+import { startBaseSepoliaShapeFacilitatorForTest } from "./mainnet-shape-84532-factory.js";
+import { MAINNET_SHAPE_TEST_ENV, baseMainnetShapeConstantsOf, baseSepoliaShapeConstantsOf, syntheticChainTransportOf, SYNTHETIC_CHAIN_URL_REFUSAL } from "./mainnet-shape-host.js";
 
 const E = MAINNET_SHAPE_TEST_ENV;
 const F = MAINNET_FACILITATOR_ENV;
@@ -140,7 +142,10 @@ async function main(): Promise<void> {
   record("start");
   const env = process.env;
   const port = Number(env[E.facilitatorPort] ?? "0");
-  const constants = env[E.productionBundle] === "1" ? PRODUCTION_DEPLOYMENT_CONSTANTS : baseMainnetShapeConstantsOf(port);
+  // 束の選択（P-T14b の b2）: `MAINNET_SHAPE_TEST_BUNDLE=84532` と明示した時だけ、84532 の試験の束と試験だけの factory。無い・`8453` は今までどおり。
+  const sepolia = env[E.bundle] === "84532";
+  const constants = env[E.productionBundle] === "1" ? PRODUCTION_DEPLOYMENT_CONSTANTS : sepolia ? baseSepoliaShapeConstantsOf(port) : baseMainnetShapeConstantsOf(port);
+  const start = sepolia ? startBaseSepoliaShapeFacilitatorForTest : startMainnetFacilitatorForTest;
   const chainUrl = env[E.sendChainUrl] ?? env[E.chainUrl] ?? "";
   const journalFile = env[F.journal] ?? "";
   const checkpoint = env[F.checkpoint] ?? "";
@@ -149,7 +154,7 @@ async function main(): Promise<void> {
     mkdirSync(path.dirname(journalFile), { recursive: true, mode: 0o700 });
   }
   const initial = env[F.initialFundedWei];
-  const running = await startMainnetFacilitatorForTest({
+  const running = await start({
     constants,
     env,
     transportOf: () => {

@@ -3,7 +3,7 @@
  *
  * - `baseSepoliaShapeConstantsOf(port)`: 試験の入口だけが差し込める束。承認した値（`STAGE_A_APPROVED`）の network・chain id・USDC を 84532 のものに
  *   替えたもの（上限・手数料・gas の方針・プロファイルの形は同じ）。受信の facilitator の origin の port は試験が選ぶ（並列の試験で衝突しないように）。
- *   承認した実装は合成の値（P-T14 で実測の値に替える）。
+ *   承認した実装は P-T14a で読んだ値（P-T14b の b2 で合成の値から替えた）。
  * - `TEST_BASE_SEPOLIA_SHAPE_NETWORKS`: 本番の表の 84532 の行だけを種別 `mainnet` にした写し。mainnet の形の守り（表の種別・資産の綴り・domain の照合）を
  *   84532 でそのまま動かすため（testnet の設定と混ぜる試験には使わない）。
  * - process の harness（このファイルを直接起動した時だけ）: 起動側の env（`SUBETHA_MAINNET_*` の試験の値）から計画を作り、journal を初期化して、
@@ -33,8 +33,8 @@ export const TEST_BASE_SEPOLIA_NETWORK = "eip155:84532";
 export const TEST_BASE_SEPOLIA_CHAIN_ID = 84532;
 /** Base Sepolia の USDC（表と同じ綴り）。 */
 export const TEST_BASE_SEPOLIA_USDC = "0x036CbD53842c5426634e7929541eC2318f3dCF7e";
-/** 試験の束の承認した実装（**合成の値**。P-T14 で、鍵を使わない読み取りで確かめた値に替える）。 */
-export const TEST_BASE_SEPOLIA_IMPLEMENTATION = "0x0000000000000000000000000000000000845320";
+/** 試験の束の承認した実装（P-T14a の鍵を使わない読み取りで確かめた、Base Sepolia の USDC の proxy の古い形の slot の値。P-T14b の b2 で合成の値から替えた）。 */
+export const TEST_BASE_SEPOLIA_IMPLEMENTATION = "0xd74cc5d436923b8ba2c179b4bca2841d8a52c5b5";
 /** 束の名前（記録と診断。本番の束の名前と違う）。 */
 export const MAINNET_SHAPE_84532_BUNDLE_ID = "test-only-mainnet-shape-84532";
 

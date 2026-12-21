@@ -371,6 +371,8 @@ function mainnetWitnessOf(raw: string | undefined): { readonly intervalMs: numbe
  * - 作るのは承認した network の送信の署名の能力だけ。Tempo の能力・既定の RPC の URL（依存先）は作らない（A で Tempo の依存も、証拠の RPC 以外の chain の依存も無い）。
  * - 受信の証拠の読み手（`evidence`）は呼ぶ側が渡した時だけ `mainnetEvidence` にし、見届けの設定を足す。**実際の RPC への transport は、P-T13 の承認まで、
  *   どの入口も作らない**（`tools/remote-router-process.ts` は本番の拒否のまま、この関数を呼ばない）。
+ *   これは本番の入口についての決まりで、例外は 1 つだけ: P-T14c の承認の記録がある時の、`tests/` の下の試験の入口による Base Sepolia（84532）への接続
+ *   （`docs/mainnet-public-i1-tasks.md` の「P-T14b の設計と小分け」の b3・b4）。8453 への接続と、`tools/`・`src/` の入口からの接続は、この例外に入らない。
  */
 export function mainnetRouterProcessCapabilitiesOf(
   env: Readonly<Record<string, string | undefined>>,

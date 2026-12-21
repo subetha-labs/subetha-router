@@ -177,11 +177,15 @@ describe("送る順: 意図の行（nonce と hash）→ 控え → その場の
   });
 
   // Codex 11: 要求をまたいでも、自分の receipt の block の続き（N と N+1 の親の hash・時刻の順）を比べる（起動の復旧と同じ）。
+  // 時刻の順は「減らない」（P-T14b の b1。前は「N+1 は N より後」で、同じ時刻も拒んでいた）: 同じ時刻は受け、前の時刻は拒む。
   test.each([
     ["N+1 の親の hash が N と違う", { parentHash: `0x${"cb".repeat(32)}` }, 500],
-    ["N+1 の時刻が N と同じ", { timestamp: "same" }, 500],
+    ["N+1 の時刻が N と同じ", { timestamp: 0n }, 200],
+    ["N+1 の時刻が N と同じで、親の hash が N と違う", { timestamp: 0n, parentHash: `0x${"cb".repeat(32)}` }, 500],
+    ["N+1 の時刻が N より 1 秒前", { timestamp: -1n }, 500],
+    ["N+1 の時刻が N より 5 秒前", { timestamp: -5n }, 500],
     ["N+1 が N に続く（対照）", {}, 200],
-  ] as Array<[string, { parentHash?: string; timestamp?: "same" }, number]>)("1 件目が block N、2 件目が N+1 で %s（違えば 500 `submission_unresolved`、結果の行は 1 件目だけ）", async (_label, child, status) => {
+  ] as Array<[string, { parentHash?: string; timestamp?: bigint }, number]>)("1 件目が block N、2 件目が N+1 で %s（違えば 500 `submission_unresolved`、結果の行は 1 件目だけ）", async (_label, child, status) => {
     const w = world();
     const n = w.chain.head().number - 1n;
     const f = await run(w);
@@ -194,13 +198,60 @@ describe("送る順: 意図の行（nonce と hash）→ 控え → その場の
     const patched = {
       ...w.stub.node().blockJson(block),
       ...(child.parentHash === undefined ? {} : { parentHash: child.parentHash }),
-      ...(child.timestamp === undefined ? {} : { timestamp: (w.stub.node().blockJson(w.chain.at(n)!) as { timestamp: string }).timestamp }),
+      ...(child.timestamp === undefined ? {} : { timestamp: `0x${(w.chain.at(n)!.timestamp + child.timestamp).toString(16)}` }),
     };
     w.stub.override((call) => (call.method === "eth_getBlockByNumber" && (call.params as unknown[])[0] === `0x${(n + 1n).toString(16)}` ? { result: patched } : undefined));
     const second = await f.settle(body({ nonce: nonceOf(2) }));
     expect(second.status).toBe(status);
+    if (status === 500) expect(second).toEqual(failed(500, "submission_unresolved"));
     expect(rowsOf(w, "settled").length).toBe(status === 200 ? 2 : 1);
     expect(broadcastsOf(w)).toBe(2);
+  });
+
+  // P-T14b の b1: 同じ時刻が続く chain（1 秒に 5 block）。自分の取引が N、N+1、N+3 の順に 3 件載り、どの block も同じ時刻 → 全て 200。
+  // 続けて、同じ時刻の並びの後の block（頭）の時刻が 1 秒戻っていれば、その 1 件だけ拒む。
+  test("同じ時刻が続く block（N、N+1、N+3）に 1 件ずつ載る → 全て 200。次の block（頭）の時刻が 1 秒戻る → 500 `submission_unresolved`", async () => {
+    const w = world();
+    const head = w.chain.head().number;
+    const n = head - 4n;
+    const base = w.chain.at(n)!.timestamp;
+    // 高さ N 以上の block の答えの時刻（頭だけは 1 秒前）。番号で引いた答えにだけ掛ける（頭の tag の読み取りは変えない）。
+    const inner = w.stub.decorate;
+    w.stub.decorate = (call, result) => {
+      const answer = inner === undefined ? result : inner(call, result);
+      if (call.method !== "eth_getBlockByNumber" || answer === null || typeof answer !== "object" || !String((call.params as unknown[])[0]).startsWith("0x")) return answer;
+      const number = BigInt((answer as { number: string }).number);
+      return number >= n ? { ...answer, timestamp: `0x${(number === head ? base - 1n : base).toString(16)}` } : answer;
+    };
+    const f = await run(w);
+    const at = [n, n + 1n, n + 3n, head];
+    for (let i = 0; i < at.length; i += 1) {
+      w.r.balance = DEFAULT_BALANCE - BigInt(i) * COST;
+      w.oracle.accountNonce = BigInt(i);
+      w.send.autoReceipt = (raw) => receiptOf(raw, w.s.address, w.chain, { blockNumber: at[i]! });
+      const reply = await f.settle(body({ nonce: nonceOf(i + 1) }));
+      if (i < 3) expect(reply.status).toBe(200);
+      else expect(reply).toEqual(failed(500, "submission_unresolved"));
+    }
+    expect(rowsOf(w, "settled").length).toBe(3);
+    expect(broadcastsOf(w)).toBe(4);
+  });
+
+  // authorization の有効な時間の境（変えていない: validAfter < 正規の block の時刻 < validBefore。既定の validBefore は NOW_S + 3,000）。
+  test.each([
+    ["validBefore − 1（境の内）", 2_999, 200],
+    ["validBefore ちょうど", 3_000, 500],
+  ] as Array<[string, number, number]>)("送った process: 正規の block の時刻が %s → %s", async (_label, offset, status) => {
+    const w = world();
+    const f = await run(w);
+    const head = w.chain.head();
+    w.stub.override((call) =>
+      call.method === "eth_getBlockByNumber" && (call.params as unknown[])[0] === `0x${head.number.toString(16)}` ? { result: { ...w.stub.node().blockJson(head), timestamp: `0x${(NOW_S + offset).toString(16)}` } } : undefined,
+    );
+    const reply = await f.settle(body());
+    expect(reply.status).toBe(status);
+    if (status === 500) expect(reply).toEqual(failed(500, "submission_unresolved"));
+    expect(rowsOf(w, "settled").length).toBe(status === 200 ? 1 : 0);
   });
 
   test("費用の記録: 決まった欄だけを log に出す（鍵・token・RPC の URL を含まない）", async () => {

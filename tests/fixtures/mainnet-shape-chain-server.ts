@@ -99,7 +99,7 @@ export async function startShapeChainServer(options: ShapeChainOptions): Promise
     return { result: `0x${value.toString(16)}` };
   });
   stub.override(gasOracleOverride(oracle));
-  // block の時刻は親より厳しく後（facilitator の核の `chronological` が見る）。送った後に確認の数だけ block をまとめて掘る（1 回 21 block）ので、
+  // この合成の chain は block の時刻を 1 秒ずつ進める（核の `chronological` は「時刻は減らない」だけを求める: P-T14b の b1）。送った後に確認の数だけ block をまとめて掘る（1 回 21 block）ので、
   // 頭は普段は今より `LAG_SECONDS` 前に置き、まとめて掘った分は今を越えてよい。許しは Router の証拠の読み手が ±30 秒、facilitator が ±60 秒:
   // 続けて 2 回の送信までは越えない（頭は今 + 22 秒まで）。刻みは頭が今 − LAG に追いつくまで止まる。
   const LAG_SECONDS = 20n;

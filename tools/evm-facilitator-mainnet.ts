@@ -30,8 +30,8 @@ import { mainnetApprovedLimitsOf } from "../src/config-mainnet.js";
 import { DRAIN_TIMEOUT_MS } from "../src/shared/drain.js";
 import { nodeDurableFs, writeCheckpointDurably } from "../src/core/journal.js";
 import { PRODUCTION_DEPLOYMENT_CONSTANTS, STAGE_A_APPROVED, type DeploymentConstants, type MainnetShapeConstants } from "../src/deployment-constants.js";
-import { evmChainIdOf, KNOWN_NETWORKS, knownAssetOf, knownNetworkOf } from "../src/shared/networks.js";
-import { FACILITATOR_MAINNET_REFUSAL, MAINNET_FACILITATOR_ENV, MAINNET_FACILITATOR_ENV_PREFIX, SELF_FACILITATOR_NETWORKS } from "../src/shared/self-facilitator.js";
+import { evmChainIdOf, knownAssetOf, knownNetworkOf } from "../src/shared/networks.js";
+import { FACILITATOR_MAINNET_REFUSAL, MAINNET_FACILITATOR_ENV, MAINNET_FACILITATOR_ENV_PREFIX } from "../src/shared/self-facilitator.js";
 import {
   acquireFacilitatorLock,
   checkGasJournal,
@@ -45,6 +45,9 @@ import {
   mainnetPolicyDigestOf,
   checkMainnetGasJournal,
   createEvmFacilitator,
+  createEvmFacilitatorWithCoreFrame,
+  knownCoreFrameOf,
+  PRODUCTION_KNOWN_CORE_FRAME,
   grantMainnetListen,
   isAcceptedFeeForm,
   isFacilitatorToken,
@@ -60,6 +63,9 @@ import {
   type CliOutput,
   type Clock,
   type EvmFacilitator,
+  type EvmFacilitatorOptions,
+  type KnownCoreFrame,
+  type MainnetCoreFrame,
   type FacilitatorCopy,
   type FacilitatorJournal,
   type FacilitatorLock,
@@ -154,14 +160,29 @@ export function mainnetFacilitatorMaxAmountOf(shape: MainnetShapeConstants): big
   }
 }
 
-/** 束の検査（env を読む前）: 表の種別・chain id・資産の綴り・domain、受信の facilitator の origin（`http://127.0.0.1:<port>`）。返り値は port。 */
-function bundlePortOf(shape: MainnetShapeConstants): number {
-  const entry = knownNetworkOf(KNOWN_NETWORKS, shape.network);
+/**
+ * 束の検査（env を読む前）: 表の種別・chain id・資産の綴り・domain、受信の facilitator の origin（`http://127.0.0.1:<port>`）。返り値は port。
+ * 表と除外は核の組のもの（P-T14b の b2。既定は本番の組 = `KNOWN_NETWORKS` と `SELF_FACILITATOR_NETWORKS`。停止中の道具はいつも既定）。
+ * 本番でない組（Base Sepolia の形。`tests/` の factory だけが渡す）では、束の network・chain id・資産・domain・承認した実装が、組の値と全て同じであること。
+ */
+function bundlePortOf(shape: MainnetShapeConstants, known: KnownCoreFrame = PRODUCTION_KNOWN_CORE_FRAME): number {
+  const entry = knownNetworkOf(known.frame.networks, shape.network);
   const asset = entry === undefined ? undefined : knownAssetOf(entry, shape.usdc.asset);
+  if (
+    !known.production &&
+    (shape.network !== known.frame.network ||
+      shape.chainId !== known.frame.chainId ||
+      shape.usdc.asset !== known.frame.asset ||
+      shape.usdc.domain.name !== known.frame.domain.name ||
+      shape.usdc.domain.version !== known.frame.domain.version ||
+      shape.usdc.expectedImplementation !== known.frame.expectedImplementation)
+  ) {
+    throw new StartupError("mainnet_bundle_mismatch");
+  }
   if (
     entry?.environment !== "mainnet" ||
     shape.networkEnvironment !== "mainnet" ||
-    SELF_FACILITATOR_NETWORKS.has(shape.network) ||
+    known.excluded.includes(shape.network) ||
     evmChainIdOf(shape.network) !== shape.chainId ||
     asset === undefined ||
     asset.id !== shape.usdc.asset ||
@@ -612,9 +633,23 @@ function blockOf(
 }
 
 export async function createMainnetFacilitatorForTest(options: MainnetFacilitatorEntryOptions): Promise<CreatedMainnetFacilitator> {
+  // 本番の組（Base mainnet）だけ。この関数に組を選ぶ引数は無い。
+  return createMainnetFacilitatorOn(options, PRODUCTION_KNOWN_CORE_FRAME);
+}
+
+/**
+ * 組を受ける入口（P-T14b の b2。**`tests/` の下の試験だけの factory のための中継**）。組は核が値で確かめる（`knownCoreFrameOf`。閉じた 2 つだけ）。
+ * env を 1 つも読む前に確かめる。`tools/`・`src/` のどこからも呼ばない（静的な試験で固定する）。起動の確かめ・journal・lock・送る順・復旧は
+ * `createMainnetFacilitatorForTest` と同じ 1 つの実装。
+ */
+export async function createMainnetFacilitatorWithCoreFrame(options: MainnetFacilitatorEntryOptions, coreFrame: MainnetCoreFrame): Promise<CreatedMainnetFacilitator> {
+  return createMainnetFacilitatorOn(options, knownCoreFrameOf(coreFrame));
+}
+
+async function createMainnetFacilitatorOn(options: MainnetFacilitatorEntryOptions, known: KnownCoreFrame): Promise<CreatedMainnetFacilitator> {
   const shape = options.constants.mainnetShape;
   if (shape === undefined) throw new StartupError(FACILITATOR_MAINNET_REFUSAL);
-  const port = bundlePortOf(shape);
+  const port = bundlePortOf(shape, known);
   // 束の上限が核の上限（承認した値の計算）と同じか。核は自分の上限を使う（束の値は渡さない）。
   mainnetFacilitatorMaxAmountOf(shape);
   const config = mainnetEnvOf(options.env, shape.network);
@@ -664,7 +699,7 @@ export async function createMainnetFacilitatorForTest(options: MainnetFacilitato
     },
   };
   const readiness = options.readinessForTest ?? (() => false);
-  const facilitator = createEvmFacilitator({
+  const coreOptions: EvmFacilitatorOptions = {
     networks: [shape.network],
     chains: new Map([[shape.network, io]]),
     journal: options.journal,
@@ -674,7 +709,9 @@ export async function createMainnetFacilitatorForTest(options: MainnetFacilitato
     ...(options.log === undefined ? {} : { log: options.log }),
     frame: { kind: "mainnet", ready: readiness },
     ...(records === undefined ? {} : { mainnetRecords: records }),
-  });
+  };
+  // 本番の組は今までどおり `createEvmFacilitator`（組を渡さない）。組を渡すのは、本番でない組（`tests/` の factory から来た時）だけ。
+  const facilitator = known.production ? createEvmFacilitator(coreOptions) : createEvmFacilitatorWithCoreFrame(coreOptions, known.frame);
   // journal の lock（停止中の道具と同じ lock）: journal を読む前に取り、閉じるまで持つ。持っている間、上限・入れた額の道具は断られる
   // （停止中だけ: Codex R1 #4）。取れなければ起動しない（もう 1 つの facilitator か道具が動いている）。
   let lock: FacilitatorLock;
@@ -1163,7 +1200,18 @@ export interface RunningMainnetFacilitator {
  * port は束の origin の port。試験は `listenPortForTest`（0 = 使い捨て）で替える。出力は固定の 1 行（token・鍵・RPC の URL は出さない）。
  */
 export async function startMainnetFacilitatorForTest(options: MainnetFacilitatorEntryOptions & { readonly listenPortForTest?: number; readonly out?: CliOutput }): Promise<RunningMainnetFacilitator> {
-  const created = await createMainnetFacilitatorForTest(options);
+  return listenCreatedMainnetFacilitator(await createMainnetFacilitatorForTest(options), options);
+}
+
+/** 組を受ける入口の listen つき（P-T14b の b2。`createMainnetFacilitatorWithCoreFrame` と同じく、`tests/` の factory のための中継）。 */
+export async function startMainnetFacilitatorWithCoreFrame(
+  options: MainnetFacilitatorEntryOptions & { readonly listenPortForTest?: number; readonly out?: CliOutput },
+  coreFrame: MainnetCoreFrame,
+): Promise<RunningMainnetFacilitator> {
+  return listenCreatedMainnetFacilitator(await createMainnetFacilitatorWithCoreFrame(options, coreFrame), options);
+}
+
+async function listenCreatedMainnetFacilitator(created: CreatedMainnetFacilitator, options: { readonly listenPortForTest?: number; readonly out?: CliOutput }): Promise<RunningMainnetFacilitator> {
   const port = options.listenPortForTest ?? created.guard.port();
   let listening: Awaited<ReturnType<typeof listenMainnetFacilitator>>;
   try {
