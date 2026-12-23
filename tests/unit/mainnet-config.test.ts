@@ -27,6 +27,7 @@ import { RAILS_ACTIVATION_ENV, SOLANA_OUTBOUND_KEY_ENV } from "../../tools/rails
 import { PRODUCTION_DEPLOYMENT_CONSTANTS, STAGE_A_APPROVED, type DeploymentConstants } from "../../src/deployment-constants.js";
 import { sha256File } from "../../src/private/verifier.js";
 import { eip3009DomainOfTable } from "../../src/shared/eip3009.js";
+import { STUB_CODE_HASHES } from "../fixtures/chain-rpc.js";
 import { TEST_NETWORKS } from "../fixtures/known-networks.js";
 import {
   MAINNET_NETWORK,
@@ -112,13 +113,20 @@ describe("全ての行を満たす設定（fixture）", () => {
     const shape = TEST_MAINNET_SHAPE_CONSTANTS.mainnetShape!;
     expect(shape.network).toBe("eip155:8453");
     expect(shape.chainId).toBe(8453);
-    expect(shape.usdc).toEqual({ asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", decimals: 6, domain: { name: "USD Coin", version: "2" }, expectedImplementation: "0x2Ce6311ddAE708829bc0784C967b7d77D19FD779" });
+    // bytecode の hash だけは、合成の chain の架空の code のもの（本番の値は、本物の code が無いと合わない）。
+    expect(shape.usdc).toEqual({ asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", decimals: 6, domain: { name: "USD Coin", version: "2" }, expectedImplementation: "0x2Ce6311ddAE708829bc0784C967b7d77D19FD779", codeHashes: STUB_CODE_HASHES });
+    // 承認した束（段階 A）は、P-T13a の 6 で読んで一致した proxy と実装の bytecode の hash を持つ（P-T13b の 12）。
+    expect(STAGE_A_APPROVED.usdc.codeHashes).toEqual({
+      proxy: "0xa6705a10bb756b5dea144591118be77d7af0c3eee3bf2dfe2583dcb0364fefab",
+      implementation: "0x11b75a237997ab8328f65b2d5a55c10f0346d0a175741ed42ddf4f2c66b9e873",
+    });
+    expect(STUB_CODE_HASHES).not.toEqual(STAGE_A_APPROVED.usdc.codeHashes);
     expect(shape.fee).toEqual({ flat: "3000", bps: 0, min: "0" });
     expect(shape.limits).toEqual({ maxPurchases: 200, maxUpstreamAmount: "100000", maxInboundAmount: "103000", bucketMaxPerPurchase: "203000", bucketMaxTotal: "40600000" });
     expect(shape.handoverProfile).toEqual({ pay: "usdc", rail: "x402", entry: "usdc" });
     expect(shape.inboundFacilitator).toEqual({ kind: "x402", origin: TEST_FACILITATOR_ORIGIN, tokenEnv: "ROUTER_INBOUND_FACILITATOR_TOKEN" });
     expect(shape.refunds.policy).toBe("manual");
-    expect({ ...shape, inboundFacilitator: STAGE_A_APPROVED.inboundFacilitator, refunds: STAGE_A_APPROVED.refunds }).toEqual(STAGE_A_APPROVED);
+    expect({ ...shape, usdc: STAGE_A_APPROVED.usdc, inboundFacilitator: STAGE_A_APPROVED.inboundFacilitator, refunds: STAGE_A_APPROVED.refunds }).toEqual(STAGE_A_APPROVED);
   });
 
   test("検査済みの合成の設定（後の合成の試験用）は、表と束と fixture の生の設定に合う", () => {
@@ -260,7 +268,24 @@ describe("設計 §1.1 の表の各行（1 行だけを破る）", () => {
   test("6. 受信の証拠の設定は必須", () => expectRow((raw) => { delete raw.document["x402"]["inboundEvidence"]; }, /mainnet shape requires exactly x402\.inboundEvidence\["eip155:8453"\]/));
   test("6. 受信の証拠の設定の欄の形", () => expectRow((raw) => { raw.document["x402"]["inboundEvidence"][MAINNET_NETWORK]["pollMs"] = 0; }, /mainnet shape: x402\.inboundEvidence\.pollMs must be a positive integer/));
   test("6. 受信の証拠: searchReserveMs < budgetMs", () => expectRow((raw) => { raw.document["x402"]["inboundEvidence"][MAINNET_NETWORK]["searchReserveMs"] = 30_000; }, /searchReserveMs must be less than budgetMs/));
-  test("6. 受信の証拠: maxAncestryBlocks ≥ confirmations − 1", () => expectRow((raw) => { raw.document["x402"]["inboundEvidence"][MAINNET_NETWORK]["maxAncestryBlocks"] = 18; }, /maxAncestryBlocks must be at least confirmations - 1/));
+  test("6. 受信の証拠: maxAncestryBlocks は確認の深さより小さくてよい（深い祖先は履歴の contract で読む。P-T13b の 3b）。上限は 64", () => {
+    for (const depth of [1, 4, 18, 64]) {
+      const raw: Raw = validMainnetRaw();
+      raw.document["x402"]["inboundEvidence"][MAINNET_NETWORK]["maxAncestryBlocks"] = depth;
+      expect(load(raw)).toMatchObject({ inboundEvidence: { maxAncestryBlocks: depth } });
+    }
+    expectRow((raw) => { raw.document["x402"]["inboundEvidence"][MAINNET_NETWORK]["maxAncestryBlocks"] = 65; }, /maxAncestryBlocks must be at most 64/);
+    expectRow((raw) => { raw.document["x402"]["inboundEvidence"][MAINNET_NETWORK]["maxAncestryBlocks"] = 0; }, /maxAncestryBlocks must be a positive integer/);
+  });
+  test("6. 受信の証拠: witnessLogWindowBlocks は必須で、logWindowBlocks 以上、探索の回数は 32 回まで", () => {
+    expect(load(validMainnetRaw())).toMatchObject({ inboundEvidence: { witnessLogWindowBlocks: 12_000, logWindowBlocks: 2_000, maxAncestryBlocks: 4 } });
+    expectRow((raw) => { delete raw.document["x402"]["inboundEvidence"][MAINNET_NETWORK]["witnessLogWindowBlocks"]; }, /witnessLogWindowBlocks must be a positive integer/);
+    expectRow((raw) => { raw.document["x402"]["inboundEvidence"][MAINNET_NETWORK]["witnessLogWindowBlocks"] = 1_999; }, /witnessLogWindowBlocks must be at least logWindowBlocks/);
+    expectRow((raw) => { raw.document["x402"]["inboundEvidence"][MAINNET_NETWORK]["witnessLogWindowBlocks"] = 16_000; }, /witnessLogWindowBlocks needs more than 32 log reads/);
+    const edge: Raw = validMainnetRaw();
+    edge.document["x402"]["inboundEvidence"][MAINNET_NETWORK]["witnessLogWindowBlocks"] = 15_999;
+    expect(load(edge)).toMatchObject({ inboundEvidence: { witnessLogWindowBlocks: 15_999 } });
+  });
   test("6. 受信の証拠: expectedImplementation は承認した USDC の実装", () =>
     expectRow((raw) => { raw.document["x402"]["inboundEvidence"][MAINNET_NETWORK]["expectedImplementation"] = "0x" + "12".repeat(20); }, /expectedImplementation must be the approved USDC implementation/));
   test("6. 受信の証拠: expectedImplementation は境界で小文字に揃う（記録の型が小文字を求める）", () => {

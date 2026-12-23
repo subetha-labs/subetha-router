@@ -126,6 +126,11 @@ describe("本物の接続の部品は、`tools/`・`src/` から届かない（P
       "createHttpsJsonRpcTransport",
       "HttpsJsonRpc",
       "httpsEvidenceRpcTransport",
+      // 渡せる形の値を作る組み立て（P-T13b の 9）は、試験の fixture（`tests/fixtures/live-evidence.ts`）にだけある。本番の source に名前が無いこと。
+      "live-evidence",
+      "liveEvidenceOf",
+      "LiveEvidence",
+      "LIVE_EVIDENCE_OPERATION",
       "mainnetChainIoOf",
       "mainnetVerifyClientOf",
       "MainnetChainIoError",

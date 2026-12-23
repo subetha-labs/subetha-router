@@ -99,6 +99,28 @@ export interface GuardedTransportOptions {
    * 元のホスト名のまま。本番の入口はこれを渡さない（静的検査で固定する）。
    */
   readonly dialForTest?: (target: { readonly hostname: string; readonly port: number }) => { readonly host: string; readonly port: number } | undefined;
+
+  /**
+   * 接続の使い回し（`docs/mainnet-public-i1-tasks.md` の P-T13b の 2a）。**RPC の読み取りの transport だけが指定する。未指定なら、この transport の
+   * 通信の挙動は従来と 1 つも変わらない**（要求ごとに新しい接続。返る object に `reusesConnections`・`close` の 2 つの欄が増えるだけ）。
+   * `dns`（名前解決の期限）が要り、`admit`（動的経路の門）とは一緒に使えない。束を古さで作り直す間は、古い束の進行中の要求が終わるまで、
+   * origin ごとの接続の数が一時的に上限を越え得る。
+   *
+   * 指定した時に保つこと:
+   * - 接続の束は origin（scheme・host・port）ごと。この transport の守りの決まり（`allowLoopback` など）は 1 つなので、束は決まりをまたがない。
+   * - **新しい接続を作るたびに**（最初も、切れた後の張り直しも）、名前を解決し、全アドレスを分類する。1 つでも禁止なら接続しない。
+   *   接続する先は、その時に検査したアドレスだけ。束は `maxAgeMs` で捨てて作り直す（名前の解決の変化を、その時に拾う）。
+   * - HTTP/1.1 だけ・pipelining なし・転送を追わない・1 回の fetch に 1 回の dispatch、は従来のまま。
+   * - **自動の再送をしない。** 使い回した接続が切れていて要求が落ちた時は、その fetch を失敗させる（呼ぶ側は、届いたか分からないものとして扱う）。
+   */
+  readonly reuse?: {
+    /** 束（と、その接続）を捨てて作り直すまでの時間（ms）。 */
+    readonly maxAgeMs: number;
+    /** 使っていない接続を保つ時間（ms）。相手の keep-alive の知らせがこれより短ければ、短い方。 */
+    readonly keepAliveMs: number;
+    /** origin ごとの接続の数の上限（同時の要求がこれを越えたら、空くまで待つ）。 */
+    readonly maxConnectionsPerOrigin: number;
+  };
 }
 
 export type GuardedFetch = (
@@ -198,7 +220,14 @@ export interface GuardedTransport {
    * （abort signal）を越えて待ち続ける。動的上流 URL の経路はこれが真の transport しか受け取らない。
    */
   readonly boundsDns: boolean;
+  /** 接続を使い回す transport か（`reuse` を指定して作ったか）。無い・false は、要求ごとに新しい接続。 */
+  readonly reusesConnections?: boolean;
+  /** 使い回しの接続の束を閉じる（進行中の要求は終えてから）。使い回さない transport では何もしない。 */
+  readonly close?: () => Promise<void>;
 }
+
+/** 使い回しの束の数の上限（origin の数）。越えたら、いちばん古い束を閉じる。 */
+const REUSE_MAX_ORIGINS = 8;
 
 const CONNECT_CODES = new Set([
   "ECONNREFUSED",
@@ -353,6 +382,193 @@ export function createGuardedTransport(options: GuardedTransportOptions): Guarde
     return vetted;
   }
 
+  /* ── 接続の使い回し（`options.reuse`。P-T13b の 2a） ── */
+
+  const reuse = options.reuse;
+  if (reuse !== undefined) {
+    const positive = (value: unknown): boolean => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+    if (options.dns === undefined || options.admit !== undefined) throw new Error("guarded transport: connection reuse needs dns limits and no admission gate");
+    if (!positive(reuse.maxAgeMs) || !positive(reuse.keepAliveMs) || !positive(reuse.maxConnectionsPerOrigin)) throw new Error("guarded transport: bad connection reuse limits");
+  }
+  // 外へは出ない文脈（呼ぶ側へ返す失敗は、要求の文脈で作り直す）。op は診断の語の集合にあるものを使う。
+  const CONNECT_CONTEXT: TransportContext = Object.freeze({ operation: "rpc" });
+  /**
+   * 接続を作る時の判定が作った拒否（この transport が作ったものだけ）。fetch の失敗の `cause` の連鎖から、これだけを分類に使う
+   * （呼ぶ側が中断の理由に入れた `TransportError` を、「接続の前の失敗」と読み違えない）。
+   */
+  const connectRefusals = new WeakSet<object>();
+  /** 接続を作る所（TCP・TLS の握手）が返した失敗。「接続の失敗」の分類は、これに限る。 */
+  const connectorFailures = new WeakSet<object>();
+  const refuseConnect = (code: TransportCode, cause?: unknown): TransportError => {
+    const error = new TransportError(code, CONNECT_CONTEXT, cause);
+    connectRefusals.add(error);
+    return error;
+  };
+  const connectRefusalOf = (error: unknown): TransportCode | undefined => {
+    for (const candidate of causes(error)) {
+      if (typeof candidate === "object" && candidate !== null && connectRefusals.has(candidate)) return (candidate as TransportError).code;
+    }
+    return undefined;
+  };
+  /** 進行中の、接続のための名前解決（名前ごとに 1 つ。同時に張る接続は、同じ解決を待つ）。 */
+  const connectVetting = new Map<string, Promise<readonly ParsedAddress[]>>();
+
+  /**
+   * 新しい接続のための宛先の判定（使い回しの道。接続を作るたびに呼ぶ）。名前を解決して全アドレスを分類し、1 つでも禁止なら
+   * `TransportError("destination_blocked")` で reject する。報告はしない（報告は、落ちた fetch が 1 回だけ行う）。
+   */
+  function vetForConnect(host: string): Promise<readonly ParsedAddress[]> {
+    const bare = stripBrackets(host);
+    const classifyAll = (candidates: readonly string[]): readonly ParsedAddress[] => {
+      if (candidates.length === 0) throw refuseConnect("dns_failed");
+      const vetted: ParsedAddress[] = [];
+      for (const candidate of candidates) {
+        const verdict = classifyAddress(candidate, policy);
+        if (!verdict.allowed) throw refuseConnect("destination_blocked");
+        vetted.push(verdict.address);
+      }
+      return vetted;
+    };
+    if (isIP(bare) !== 0) {
+      try {
+        return Promise.resolve(classifyAll([bare]));
+      } catch (error) {
+        return Promise.reject(error);
+      }
+    }
+    const shared = connectVetting.get(bare);
+    if (shared !== undefined) return shared;
+    const limits = options.dns!;
+    if (resolving >= limits.maxInFlight) return Promise.reject(refuseConnect("admission_refused"));
+    resolving += 1;
+    const resolved = resolveAll(bare).finally(() => {
+      resolving -= 1;
+    });
+    // 待つのをやめた後で失敗しても、未処理の拒否にしない。
+    resolved.catch(() => {});
+    let timer: NodeJS.Timeout | undefined;
+    const pending = Promise.race([
+      resolved,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(refuseConnect("dns_failed")), limits.timeoutMs);
+      }),
+    ])
+      .then(classifyAll, (error: unknown) => {
+        throw connectRefusalOf(error) !== undefined ? error : refuseConnect("dns_failed", error);
+      })
+      .finally(() => {
+        clearTimeout(timer);
+        connectVetting.delete(bare);
+      });
+    pending.catch(() => {});
+    connectVetting.set(bare, pending);
+    return pending;
+  }
+
+  interface Pool {
+    readonly agent: Agent;
+    readonly createdAt: number;
+  }
+  const pools = new Map<string, Pool>();
+
+  /** 捨てた束の、閉じ終わるまでの約束（`close()` が待つ）。 */
+  const retiring = new Set<Promise<void>>();
+
+  function retire(origin: string, pool: Pool): void {
+    if (pools.get(origin) === pool) pools.delete(origin);
+    // 進行中の要求は終えてから閉じる。閉じ終わるまで数える（`close()` は、捨てた束も待つ）。
+    const closing: Promise<void> = pool.agent
+      .close()
+      .catch(() => {})
+      .finally(() => {
+        retiring.delete(closing);
+      });
+    retiring.add(closing);
+  }
+
+  function poolOf(origin: string): Pool {
+    const limits = reuse!;
+    const known = pools.get(origin);
+    if (known !== undefined) {
+      if (performance.now() - known.createdAt < limits.maxAgeMs) return known;
+      retire(origin, known);
+    }
+    while (pools.size >= REUSE_MAX_ORIGINS) {
+      const oldest = pools.entries().next().value as [string, Pool];
+      retire(oldest[0], oldest[1]);
+    }
+    const dial = options.dialForTest;
+    const tlsOptions = options.tls?.ca === undefined ? {} : { ca: [...options.tls.ca] };
+    // 接続を作るたびに呼ばれる。ここで宛先を判定し、検査したアドレスだけを返す lookup で接続する。
+    const connector: buildConnector.connector = (connect, callback) => {
+      vetForConnect(connect.hostname).then(
+        (vetted) => {
+          try {
+            const base = buildConnector({ ...tlsOptions, lookup: createVettedLookup(vetted) as unknown as typeof dnsLookup, allowH2: false });
+            let target: ReturnType<NonNullable<typeof dial>> = undefined;
+            if (dial !== undefined) {
+              const port = connect.port === "" || connect.port == null ? (connect.protocol === "https:" ? 443 : 80) : Number(connect.port);
+              // 試験専用: 判定は済んでいる。TCP の行き先だけを差し替え、SNI と証明書の検証は元のホスト名のまま。
+              target = dial({ hostname: connect.hostname, port });
+            }
+            base(target === undefined ? connect : { ...connect, hostname: target.host, port: String(target.port), servername: connect.servername ?? connect.hostname }, (error, socket) => {
+              // 接続を作る途中の失敗（TCP・TLS の握手）。要求は、まだどの接続にも書かれていない。
+              if (error !== null && typeof error === "object") connectorFailures.add(error);
+              (callback as (error: Error | null, socket: unknown) => void)(error, socket);
+            });
+          } catch (error) {
+            // 差し替え側の拒否・接続の組み立ての失敗。接続を作らずに失敗させる。
+            if (typeof error === "object" && error !== null) connectorFailures.add(error);
+            callback(error as Error, null);
+          }
+        },
+        (error: unknown) => callback(error as Error, null),
+      );
+    };
+    const agent = new Agent({
+      // HTTP/1.1 だけ・pipelining なし（1 つの接続に、同時には 1 つの要求）。
+      allowH2: false,
+      pipelining: 1,
+      connections: limits.maxConnectionsPerOrigin,
+      keepAliveTimeout: limits.keepAliveMs,
+      keepAliveMaxTimeout: limits.keepAliveMs,
+      ...(options.maxHeaderSize === undefined ? {} : { maxHeaderSize: options.maxHeaderSize }),
+      connect: connector,
+    });
+    const pool: Pool = { agent, createdAt: performance.now() };
+    pools.set(origin, pool);
+    return pool;
+  }
+
+  async function runReusing(url: URL, init: RequestInit | undefined, context: TransportContext): Promise<Response> {
+    if (init?.signal?.aborted === true) return fail("aborted", context);
+    // IP の宛先は、接続の時の lookup を通らないことがあるので、要求ごとにここでも分類する（名前の宛先は、接続を作る時に判定する）。
+    const bare = stripBrackets(url.hostname);
+    if (isIP(bare) !== 0 && !classifyAddress(bare, policy).allowed) return fail("destination_blocked", context);
+    const pool = poolOf(url.origin);
+    try {
+      const response = await undiciFetch(url, {
+        ...(init as Parameters<typeof undiciFetch>[1]),
+        redirect: "error",
+        // 2 回目の dispatch（421 再試行）を拒む。切れた接続での要求も送り直さない（落とす）。
+        dispatcher: pool.agent.compose(oneDispatch()),
+      });
+      return response as unknown as Response;
+    } catch (error) {
+      // 接続を作る時の判定の拒否は、その符号で（接続は作っていない）。
+      const refusal = connectRefusalOf(error);
+      if (refusal !== undefined) return fail(refusal, context, error);
+      // 「接続の失敗」（= 要求は出ていない）と言うのは、接続を作る所から出た失敗だと分かる時だけ。使い回した接続の上の失敗が、
+      // 符号だけで「接続の失敗」に見えても、届いたかもしれない側（`transport_failed`）に倒す。
+      const code = classifyTransportError(error);
+      let fromConnector = false;
+      for (const candidate of causes(error)) {
+        if (typeof candidate === "object" && candidate !== null && connectorFailures.has(candidate)) fromConnector = true;
+      }
+      return fail(code === "connect_failed" && !fromConnector ? "transport_failed" : code, context, error);
+    }
+  }
+
   async function run(input: string | URL, init: RequestInit | undefined, context: TransportContext): Promise<Response> {
     let url: URL;
     try {
@@ -363,6 +579,7 @@ export function createGuardedTransport(options: GuardedTransportOptions): Guarde
     if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username !== "" || url.password !== "") {
       return fail("destination_blocked", context);
     }
+    if (reuse !== undefined) return runReusing(url, init, context);
     const vetted = await vet(url.hostname, context, options.dns === undefined ? undefined : (init?.signal ?? undefined));
 
     /**
@@ -454,5 +671,11 @@ export function createGuardedTransport(options: GuardedTransportOptions): Guarde
     },
     allowLoopback: options.allowLoopback,
     boundsDns: options.dns !== undefined,
+    reusesConnections: reuse !== undefined,
+    async close() {
+      for (const [origin, pool] of [...pools.entries()]) retire(origin, pool);
+      // 古さで捨てた束（進行中の要求が残っているもの）も、閉じ終わるまで待つ。
+      await Promise.all([...retiring]);
+    },
   };
 }

@@ -489,10 +489,10 @@ describe("process の配線（tools/router-diagnostics.ts・tools/remote-router-
     expect(typeof routerDiagnosticsSinkOf({ SUBETHA_DIAGNOSTICS_PATH: "/nonexistent/x.ndjson" })?.emit).toBe("function");
   });
 
-  test("本番の Router の子は env から sink を作って startRouter に渡す（routerProcessCapabilitiesOf は純粋なまま）", () => {
+  test("本番の Router の子は env から sink を作って startProductionRouter に渡す（routerProcessCapabilitiesOf は純粋なまま）", () => {
     const source = readFileSync(path.resolve(import.meta.dirname, "../../tools/remote-router-process.ts"), "utf8");
     expect(source).toMatch(/const diagnostics = routerDiagnosticsSinkOf\(process\.env\);/);
-    expect(source).toMatch(/startRouter\(diagnostics === undefined \? capabilities : \{ \.\.\.capabilities, diagnostics \}\)/);
+    expect(source).toMatch(/startProductionRouter\(diagnostics === undefined \? capabilities : \{ \.\.\.capabilities, diagnostics \}\)/);
     expect(readFileSync(path.resolve(import.meta.dirname, "../../tools/rails-entry.ts"), "utf8")).not.toMatch(/diagnostics/i);
   });
 

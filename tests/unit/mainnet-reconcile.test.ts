@@ -265,7 +265,7 @@ async function build(world: World, config: MainnetRuntimeConfig, journal: Mainne
     evidence: {
       reader,
       deploymentId: config.router.deploymentId,
-      settings: { confirmations: e.confirmations, logWindowBlocks: e.logWindowBlocks, pollMs: e.pollMs, budgetMs: e.budgetMs, searchReserveMs: e.searchReserveMs, expectedImplementation: e.expectedImplementation },
+      settings: { confirmations: e.confirmations, logWindowBlocks: e.logWindowBlocks, witnessLogWindowBlocks: e.witnessLogWindowBlocks, pollMs: e.pollMs, budgetMs: e.budgetMs, searchReserveMs: e.searchReserveMs, expectedImplementation: e.expectedImplementation },
       monotonicNow: () => world.clock.ms,
       sleep: async (ms: number) => {
         world.clock.ms += ms;
@@ -692,12 +692,75 @@ describe("(B) 束縛だけの注文の見届け", () => {
   test("探索の窓より古い取り込み（窓の外で使われた）: 完全な探索で見つからず、状態は使われた → 格上げ（paid_finalized にも期限切れにもしない）", async () => {
     const rig = await start();
     const { paymentId, presented } = await boundAndAbandoned(rig, 1);
-    include(rig.world, paymentTx(authorizationOfPresented(presented), "old"), 2_100);
+    // 見届けの探索の幅（12,000 block。P-T13b の 3d）より古い。
+    include(rig.world, paymentTx(authorizationOfPresented(presented), "old"), Number(rig.config.inboundEvidence.witnessLogWindowBlocks) + 100);
     pastDeadlines(rig.world);
     await rig.core.witnessPass();
     expect(rowOf(rig, paymentId, "source_reconcile_escalated")).toEqual({ reason: "search_not_found" });
     expect(rig.store.markedOrderOf(paymentId)?.reconciled).toBeUndefined();
     expect(rig.store.sourceDisclosureFor(paymentId)).toBe("not_settled");
+  });
+
+  test("見届けの探索に、狭い範囲（2,000）だけを「完全」と答える読み手: 範囲の不足として、決着を書かない（P-T13b の 3d の、core の側の確かめ）", async () => {
+    const rig = await start();
+    const { paymentId, presented } = await boundAndAbandoned(rig, 1);
+    include(rig.world, paymentTx(authorizationOfPresented(presented), "narrow-answer"));
+    pastDeadlines(rig.world);
+    const windows: unknown[] = [];
+    const covering = (blocks: bigint) => (request: Parameters<EvidenceReader["searchAuthorizationEvents"]>[0]): SearchResult | undefined => {
+      windows.push(request.window);
+      if (request.pin === undefined) return undefined;
+      const end = rig.world.chain.at(request.pin.number)!;
+      const anchor = { kind: "finalized", number: end.number, hash: end.hash, parentHash: end.parentHash, timestamp: end.timestamp };
+      return { kind: "search", complete: true, anchor, fromBlock: end.number > blocks ? end.number - blocks : 0n, toBlock: end.number, hints: [] } as unknown as SearchResult;
+    };
+    const rows = eventsOf(rig, paymentId).length;
+    rig.probes.searchInstead = covering(2_000n);
+    await rig.core.witnessPass();
+    expect(windows).toContain("witness");
+    // 範囲の不足は「まだ」: 決着（`source_reconciled`）も格上げも書かない（書くのは、行だけで決まる閉じる行だけ）。
+    expect(eventsOf(rig, paymentId).slice(rows)).toEqual(["handover_closed"]);
+    // 対照: 見届けの幅（12,000）を覆う答えなら、完全な探索として扱う（状態は使われた・取引は無い → 格上げ）。
+    rig.probes.searchInstead = covering(12_000n);
+    await rig.core.witnessPass();
+    expect(rowOf(rig, paymentId, "source_reconcile_escalated")).toEqual({ reason: "search_not_found" });
+  });
+
+  test("候補の取り込みの block の読み取りが大きすぎる（上限越え）: 見届けは「まだ」のまま。決着も格上げも書かない（何度読んでも）", async () => {
+    const rig = await start();
+    const { paymentId, presented } = await boundAndAbandoned(rig, 1);
+    const tx = paymentTx(authorizationOfPresented(presented), "oversized");
+    include(rig.world, tx);
+    pastDeadlines(rig.world);
+    const block = rig.world.chain.findTx(tx.hash)!.block;
+    let padded = 0;
+    rig.world.stub.decorate = (call, result) => {
+      const filter = (call.params as { blockHash?: unknown }[])[0];
+      if (call.method !== "eth_getLogs" || filter?.blockHash !== block.hash) return result;
+      padded += 1;
+      return (result as Record<string, unknown>[]).map((log) => ({ ...log, padding: "f".repeat(1_200_000) }));
+    };
+    const rows = eventsOf(rig, paymentId).length;
+    await rig.core.witnessPass();
+    await rig.core.witnessPass();
+    expect(padded).toBeGreaterThan(0);
+    const added = eventsOf(rig, paymentId).slice(rows);
+    expect(added).not.toContain("source_reconciled");
+    expect(added).not.toContain("source_reconcile_escalated");
+    expect(rig.store.markedOrderOf(paymentId)?.reconciled).toBeUndefined();
+  });
+
+  test("決済の探索の窓（2,000）より古く、見届けの幅（12,000）の内の取り込み: 見届けが見つける（格上げにしない。P-T13b の 3d）", async () => {
+    const rig = await start();
+    expect([rig.config.inboundEvidence.logWindowBlocks, rig.config.inboundEvidence.witnessLogWindowBlocks]).toEqual([2_000, 12_000]);
+    const { paymentId, presented } = await boundAndAbandoned(rig, 1);
+    include(rig.world, paymentTx(authorizationOfPresented(presented), "old"), 2_100);
+    pastDeadlines(rig.world);
+    await rig.core.witnessPass();
+    expect(eventsOf(rig, paymentId)).not.toContain("source_reconcile_escalated");
+    expect(rowOf(rig, paymentId, "source_reconciled")).toMatchObject({ outcome: "paid_finalized" });
+    expect(rig.store.issuanceBlockersFor(paymentId)).toContain("reconciled_paid_finalized");
+    expectRuntimeEqualsReplay(rig);
   });
 });
 
@@ -1849,6 +1912,15 @@ describe("停止の解除の道具（lock → 印 → 道具だけの開き方 �
     expect(bytes(config)).toEqual(before);
     // ほかの失敗は種類の符号だけ（生の文のパスを出さない）。
     expect(haltReleaseErrorTextOf(Object.assign(new Error(`open ${config.journalPath}`), { code: "EACCES" }))).toBe("halt release failed (EACCES)");
+  });
+
+  test("読み手の接続を閉じる口（P-T13b の 9。型だけ）: `close` を持つ読み手を渡せる。P-T13c では、道具は `close` を呼ばない（ふるまいは変えない）", async () => {
+    const solved = await haltedWithoutRow(true);
+    let closes = 0;
+    const closing: HaltReleaseEvidence = { ...evidenceFor(solved.world, solved.config), close: async () => void (closes += 1) };
+    expect(await releaseHalt(solved.config, TEST_MAINNET_SHAPE_CONSTANTS, { reason: "checked", recordedHalt: recordedHaltOf(solved.world) }, closing)).toMatchObject({ kind: "released" });
+    expect(await releaseHalt(solved.config, TEST_MAINNET_SHAPE_CONSTANTS, { reason: "again" }, closing)).toEqual({ kind: "nothing_to_release" });
+    expect(closes).toBe(0);
   });
 
   test("道具の引数: 理由が無い・停止の欄が揃わない・知らない欄は使い方（2）。読み手が渡されなければ書かない", async () => {

@@ -8,6 +8,12 @@
 import { EvidenceResponseTooLargeError, EvidenceTransportError, type EvidenceRpcTransport } from "./evm-evidence-reader.js";
 import { HttpsJsonRpcError, type HttpsJsonRpcTransport } from "./https-json-rpc.js";
 
+/**
+ * 証拠の読み取りの https の transport の上限（P-T13b の 3e）。1 回の要求の期限は 5 秒（設定の `rpcTimeoutMs` と同じ。読み手は、これと仕事の残りの
+ * 予算の短い方で切る）、答えの大きさは 2 MiB（読み手の既定の上限と同じ）。transport を作る側が、この値を渡す。
+ */
+export const EVIDENCE_HTTPS_LIMITS = Object.freeze({ deadlineMs: 5_000, maxResponseBytes: 2 * 1024 * 1024 });
+
 /** `new EvmEvidenceReader({ transport: httpsEvidenceRpcTransport(rpc), … })` の形で使う。失敗の値は URL・答えの本文を持たない。 */
 export function httpsEvidenceRpcTransport(rpc: HttpsJsonRpcTransport): EvidenceRpcTransport {
   const send = rpc.send.bind(rpc);

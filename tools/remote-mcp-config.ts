@@ -1192,7 +1192,10 @@ export const MAINNET_PUBLIC = Object.freeze({
     blockSkewToleranceSeconds: 30,
     logWindowBlocks: 2_000,
     logChunkBlocks: 500,
-    maxAncestryBlocks: 64,
+    // 見届けの探索だけの幅（約 40 分。500 block ずつ 25 回。P-T13b の 3d）。
+    witnessLogWindowBlocks: 12_000,
+    // 深さが 4 を越える祖先は、履歴の contract で読む（P-T13b の 3b。確認の深さ 20 の観測の呼び出しが減る）。
+    maxAncestryBlocks: 4,
   }),
   /** 見届けの繰り返しの設定（`mainnetEvidence.witness`。core の既定と同じ値を、生成が明示して子へ渡す）。 */
   witness: Object.freeze({

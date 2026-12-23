@@ -71,6 +71,36 @@ describe("恒久の理由（facilitator の側の分類の全て）", () => {
     expect(spawns).toBe(1);
     expect(notes).toEqual([`mainnet facilitator: not restarting (${reason}); operator action required: ${FACILITATOR_PERMANENT_ADVICE[reason]}; ${RECOVERY_ONLY}`]);
     expect(supervisor.current()).toBeUndefined();
+    // 読める欄（P-T13b の 8）: 理由の語だけ（子の文は入らない）。止めた後も同じ。
+    expect(supervisor.permanentRefusal()).toBe(reason);
+    supervisor.halt();
+    expect(supervisor.permanentRefusal()).toBe(reason);
+  });
+
+  test("恒久の拒否の欄は、一時の理由・知らない出力・動いている間・自分で止めた時は `undefined`（「まだ準備中」と区別できる）", async () => {
+    for (const output of ["evm-facilitator-mainnet: preflight_rpc_unavailable\n", "evm-facilitator-mainnet: internal_error\n", ""]) {
+      const failing = superviseMainnetFacilitator({ spawn: async () => Promise.reject(failedStart(output)), restartMs: 5, note: () => {} });
+      expect(failing.permanentRefusal()).toBeUndefined();
+      await failing.firstAttempt;
+      expect(failing.permanentRefusal()).toBeUndefined();
+      failing.halt();
+      expect(failing.permanentRefusal()).toBeUndefined();
+    }
+    const running = superviseMainnetFacilitator({ spawn: async () => fakeChild(7), restartMs: 5, note: () => {} });
+    await running.firstAttempt;
+    expect(running.current()?.port).toBe(7);
+    expect(running.permanentRefusal()).toBeUndefined();
+    running.halt();
+  });
+
+  test("listen の後で落ちた子が恒久の理由を出したら、欄にその理由が入る", async () => {
+    const child = fakeChild(3, "evm-facilitator-mainnet: recovery_inconsistent\n");
+    const supervisor = superviseMainnetFacilitator({ spawn: async () => child, restartMs: 5, note: () => {} });
+    await supervisor.firstAttempt;
+    expect(supervisor.permanentRefusal()).toBeUndefined();
+    child.exit();
+    await tick(20);
+    expect(supervisor.permanentRefusal()).toBe("recovery_inconsistent");
   });
 
   test("listen の後で落ちた子の出力が恒久の理由なら、立て直さない", async () => {

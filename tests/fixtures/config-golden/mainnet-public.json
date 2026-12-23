@@ -92,7 +92,8 @@
      "blockSkewToleranceSeconds": 30,
      "logWindowBlocks": 2000,
      "logChunkBlocks": 500,
-     "maxAncestryBlocks": 64,
+     "witnessLogWindowBlocks": 12000,
+     "maxAncestryBlocks": 4,
      "expectedImplementation": "0x2Ce6311ddAE708829bc0784C967b7d77D19FD779"
     }
    }

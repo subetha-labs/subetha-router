@@ -10,6 +10,7 @@
  */
 import type { DeploymentConstants } from "../../src/deployment-constants.js";
 import { STAGE_A_APPROVED } from "../../src/deployment-constants.js";
+import { STUB_CODE_HASHES } from "./chain-rpc.js";
 import type { MainnetRouterConfig, MainnetRuntimeConfig } from "../../src/config-mainnet.js";
 import { DEFAULT_DYNAMIC_LIMITS, parseHandoverUpstreams, type HandoverX402Profile } from "../../src/config.js";
 
@@ -30,6 +31,8 @@ export const TEST_MAINNET_SHAPE_CONSTANTS: DeploymentConstants = Object.freeze({
   id: "test-only-mainnet-shape",
   mainnetShape: Object.freeze({
     ...STAGE_A_APPROVED,
+    // bytecode の hash は、合成の chain の架空の code のもの（本番の値は、本物の code が無いと合わない）。
+    usdc: Object.freeze({ ...STAGE_A_APPROVED.usdc, codeHashes: STUB_CODE_HASHES }),
     inboundFacilitator: Object.freeze({ ...STAGE_A_APPROVED.inboundFacilitator, origin: TEST_FACILITATOR_ORIGIN }),
     refunds: Object.freeze({ ...STAGE_A_APPROVED.refunds, contact: TEST_REFUND_CONTACT }),
   }),
@@ -88,7 +91,8 @@ export function validMainnetX402Raw(): Json {
         blockSkewToleranceSeconds: 30,
         logWindowBlocks: 2_000,
         logChunkBlocks: 500,
-        maxAncestryBlocks: 64,
+        witnessLogWindowBlocks: 12_000,
+        maxAncestryBlocks: 4,
         expectedImplementation: STAGE_A_APPROVED.usdc.expectedImplementation,
       },
     },

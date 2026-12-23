@@ -36,6 +36,11 @@ export interface HaltReleaseRequest {
 export interface HaltReleaseEvidence {
   readonly reader: EvidenceReader;
   readonly monotonicNow: () => number;
+  /**
+   * 読み手の接続を閉じる口（P-T13b の 9。**型だけ**: 本物の読み取りを渡せる形のため。合成の読み手は持たない）。P-T13c では、この道具は呼ばない
+   * （ふるまいは変えない）。いつ・どう呼ぶか（閉じるのを待つ上限を含む）は、本物の読み手をつなぐ P-T13d で決める。
+   */
+  readonly close?: () => Promise<void>;
 }
 
 export interface HaltReleaseOptions {

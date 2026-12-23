@@ -7,6 +7,10 @@
  * - **祖先の確かめ**: 近い取り込み（`anchor − b ≤ maxAncestryBlocks`）は `parentHash` を辿る（block の header だけを信じる。状態の実行を信じない）。
  *   遠い取り込みは EIP-2935 の履歴の contract を、確かめ済みの block の hash に固定して読む（P-T0 (3)。届く範囲は手前の 8,191 block で、
  *   それより遠い祖先は、確かめた点から鎖にして辿る。その block の状態を node が持っていることが要る）。
+ *   **`maxAncestryBlocks` は確認の深さより小さくてよい**（P-T13b の 3b。本番の値は 4）: その時、確認の深さの取り込みも履歴の contract の道で読む。
+ *   この道は、RPC が contract の状態を正しく実行して返すことに頼る（header だけに頼る道より、信頼の置き方が広い。オーナーが受け入れた）。
+ *   どの道でも残るもの: anchor の hash への固定、起動の時の履歴の contract の確かめ、0 でない hash、目当ての block の hash と高さの一致、
+ *   取引がその block にあること、anchor の読み直し、独立した 2 回目の観測、確かめられない時は受け入れないこと。
  * - **取引が block に入っていること**: 取り込みの block の `transactions[transactionIndex]` が取引の hash（3 つの道のどれでも）。
  *   block の log（hash に固定）も、各 log の取引の位置が block の取引の一覧と合うこと。
  * - **確かめる読み取りは hash に固定**（EIP-1898 の `{ blockHash, requireCanonical: true }`。`requireCanonical` には頼らない: P-T0 (3)）。
@@ -22,7 +26,7 @@
  */
 import { domainSeparator, encodeAbiParameters, keccak256, toEventSelector, toFunctionSelector, toHex } from "viem";
 
-import type { InboundEvidenceConfig } from "../../config-mainnet.js";
+import { MAX_ANCESTRY_WALK_BLOCKS, MAX_WITNESS_SEARCH_CHUNKS, type InboundEvidenceConfig } from "../../config-mainnet.js";
 import type { MainnetShapeConstants } from "../../deployment-constants.js";
 import type { TransportContext } from "../../net/guarded-fetch.js";
 import { readBoundedBody } from "../../net/bounded-body.js";
@@ -50,6 +54,7 @@ import type {
   ReceiptLogs,
   SearchHint,
   SearchResult,
+  SearchWindow,
   TransactionObservationResult,
   VerifiedAncestor,
 } from "../../ports/evidence.js";
@@ -65,6 +70,8 @@ export const EVIDENCE_RPC_METHODS: readonly string[] = Object.freeze([
   "eth_call",
   "eth_getLogs",
   "eth_getStorageAt",
+  // 起動の確かめだけ（proxy と実装の bytecode。束が hash を持つ時。P-T13b の 12）。
+  "eth_getCode",
 ]);
 
 /** USDC の proxy（`AdminUpgradeabilityProxy`）の実装の slot: `keccak256("org.zeppelinos.proxy.implementation")`（EIP-1967 の slot ではない。P-T0 (4)）。 */
@@ -82,8 +89,14 @@ export const UPGRADED_TOPIC = toEventSelector("Upgraded(address)");
 export const AUTHORIZATION_STATE_SELECTOR = toFunctionSelector("authorizationState(address,bytes32)");
 export const DOMAIN_SEPARATOR_SELECTOR = toFunctionSelector("DOMAIN_SEPARATOR()");
 
-/** 応答の大きさの既定の上限（1 block の proxy の log を `blockHash` で読む応答が収まる大きさ）。 */
-export const DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+/**
+ * 応答の大きさの既定の上限（1 block の proxy の log を `blockHash` で読む応答が収まる大きさ）。2 MiB（P-T13b の 3e: 測った答えは、絞りの緩い形でも
+ * 81 KB で、その約 25 倍）。**81 KB は測った値で、上限ではない**: 取り込みの block の proxy の log・receipt・block の取引の一覧が 2 MiB を越える
+ * 時は、その block の読み取りは何度読んでも `response_too_large`（「まだ」）で、受け入れの証拠にならない（発行しない側）。**見届けも
+ * 「まだ」のまま**で、決着も格上げも書かない（その注文の見届けは、運用者が気づいて扱うまで決着しない。今までと同じ動きで、上限が小さくなった分だけ
+ * 起こりやすい）。
+ */
+export const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 /** 遠い祖先を EIP-2935 で辿る時の、1 回の観測での段の上限（1 段 = 8,191 block）。越えたら「まだ」（`ancestry_unreachable`）。 */
 export const DEFAULT_MAX_HISTORY_HOPS = 4;
 /** 載り直しの探索の手がかりの上限。 */
@@ -96,6 +109,8 @@ const MAX_TIMESTAMP = 2n ** 40n;
 const MAX_POSITION = 2n ** 24n;
 
 const HASH32 = /^0x[0-9a-fA-F]{64}$/;
+/** Base mainnet の chain id（この chain の束は、bytecode の hash を必ず持つ）。 */
+const BASE_MAINNET_CHAIN_ID = 8453;
 const ADDRESS20 = /^0x[0-9a-fA-F]{40}$/;
 const QUANTITY = /^0x(0|[1-9a-fA-F][0-9a-fA-F]*)$/;
 const DATA = /^0x([0-9a-fA-F]{2})*$/;
@@ -203,6 +218,8 @@ export interface EvidenceRpcPolicy {
   readonly proxy: string;
   /** 番号の範囲の `eth_getLogs` の block の数の上限（両端を含む）。 */
   readonly maxLogRange: number;
+  /** `eth_getCode` で読んでよいアドレス（小文字。proxy と承認した実装だけ）。無ければ `eth_getCode` は全て断る。 */
+  readonly codeAddresses?: readonly string[];
 }
 
 /**
@@ -260,6 +277,10 @@ export function checkEvidenceRpcRequest(method: string, params: unknown, policy:
       if (p.length !== 3 || typeof p[0] !== "string" || p[0].toLowerCase() !== policy.proxy) refuse("params");
       if (typeof p[1] !== "string" || p[1].toLowerCase() !== LEGACY_IMPLEMENTATION_SLOT) refuse("storage_slot");
       if (!isPinnedBlock(p[2])) refuse("not_hash_pinned");
+      return;
+    case "eth_getCode":
+      if (p.length !== 2 || typeof p[0] !== "string" || !(policy.codeAddresses ?? []).includes(p[0].toLowerCase())) refuse("code_target");
+      if (!isPinnedBlock(p[1])) refuse("not_hash_pinned");
       return;
     case "eth_getLogs": {
       const filter = p[0];
@@ -328,7 +349,7 @@ export function createEvidenceRpc(transport: EvidenceRpcTransport, input: { read
     rpcTimeoutMs: input.rpcTimeoutMs,
     maxResponseBytes: input.maxResponseBytes,
     now: input.now,
-    policy: Object.freeze({ proxy: input.policy.proxy, maxLogRange: input.policy.maxLogRange }),
+    policy: Object.freeze({ proxy: input.policy.proxy, maxLogRange: input.policy.maxLogRange, ...(input.policy.codeAddresses === undefined ? {} : { codeAddresses: Object.freeze([...input.policy.codeAddresses]) }) }),
   });
   const send = transport.send.bind(transport);
   let nextId = 1;
@@ -791,6 +812,8 @@ export class EvmEvidenceReader implements EvidenceReader {
   }
   readonly #maxHistoryHops: number;
   readonly #maxSearchHints: number;
+  /** proxy と実装の bytecode の、承認した keccak256（束が持つ時だけ。起動の確かめが照らす）。 */
+  readonly #codeHashes: { readonly proxy: string; readonly implementation: string } | undefined;
   /** 使える結果を返した操作が読んだ `latest` の最大の番号（頭の後戻りを「まだ」にする。決まりは口の説明）。 */
   #highestLatest: bigint | undefined;
   /** この読み手が返した、`finalized` の祖先と確かめた点と、その点の読み手だけが持つ事実（時刻・元の anchor の時刻）。 */
@@ -810,6 +833,7 @@ export class EvmEvidenceReader implements EvidenceReader {
       blockSkewToleranceSeconds: input.blockSkewToleranceSeconds,
       logWindowBlocks: input.logWindowBlocks,
       logChunkBlocks: input.logChunkBlocks,
+      witnessLogWindowBlocks: input.witnessLogWindowBlocks,
       maxAncestryBlocks: input.maxAncestryBlocks,
       expectedImplementation: input.expectedImplementation,
     });
@@ -820,7 +844,14 @@ export class EvmEvidenceReader implements EvidenceReader {
       expectedImplementation: options.shape.usdc.expectedImplementation,
       domainName: options.shape.usdc.domain.name,
       domainVersion: options.shape.usdc.domain.version,
+      codeHashes: options.shape.usdc.codeHashes === undefined ? undefined : Object.freeze({ proxy: options.shape.usdc.codeHashes.proxy, implementation: options.shape.usdc.codeHashes.implementation }),
     });
+    // Base mainnet（8453）の束は、bytecode の hash を必ず持つ（無ければ読み手を作らない。検査が黙って外れる道を作らない）。ほかの chain（84532 の
+    // 試験の束）は、持たなければ検査しない。
+    if (shape.codeHashes === undefined && shape.chainId === BASE_MAINNET_CHAIN_ID) throw new RangeError("deployment constants for Base mainnet carry no code hashes");
+    if (shape.codeHashes !== undefined && (typeof shape.codeHashes.proxy !== "string" || !HASH32.test(shape.codeHashes.proxy) || typeof shape.codeHashes.implementation !== "string" || !HASH32.test(shape.codeHashes.implementation))) {
+      throw new RangeError("deployment constants carry a malformed code hash");
+    }
     const chosen = Object.freeze({
       transport: options.transport,
       now: options.now,
@@ -834,13 +865,18 @@ export class EvmEvidenceReader implements EvidenceReader {
     if (config.expectedImplementation.toLowerCase() !== shape.expectedImplementation.toLowerCase()) throw new RangeError("evidence config implementation differs from the deployment constants");
     if (!ADDRESS20.test(shape.asset) || !ADDRESS20.test(shape.expectedImplementation)) throw new RangeError("deployment constants carry a malformed address");
     if (!Number.isSafeInteger(shape.chainId) || shape.chainId < 1) throw new RangeError("deployment constants carry a malformed chain id");
-    for (const key of ["confirmations", "rpcTimeoutMs", "blockSkewToleranceSeconds", "logWindowBlocks", "logChunkBlocks", "maxAncestryBlocks"] as const) {
+    for (const key of ["confirmations", "rpcTimeoutMs", "blockSkewToleranceSeconds", "logWindowBlocks", "logChunkBlocks", "witnessLogWindowBlocks", "maxAncestryBlocks"] as const) {
       if (!Number.isSafeInteger(config[key]) || config[key] < 1) throw new RangeError(`evidence config ${key} must be a positive integer`);
     }
+    if (config.witnessLogWindowBlocks < config.logWindowBlocks) throw new RangeError("evidence config witnessLogWindowBlocks must be at least logWindowBlocks");
+    // 設定の読み込み（`parseMainnetInboundEvidence`）と同じ上限を、直接組み立てた読み手にも掛ける。
+    if (config.maxAncestryBlocks > MAX_ANCESTRY_WALK_BLOCKS) throw new RangeError("evidence config maxAncestryBlocks is above the walk limit");
+    if (Math.ceil((config.witnessLogWindowBlocks + 1) / config.logChunkBlocks) > MAX_WITNESS_SEARCH_CHUNKS) throw new RangeError("evidence config witnessLogWindowBlocks needs too many log reads");
     this.#config = config;
     this.#chainId = shape.chainId;
     this.#proxy = shape.asset.toLowerCase();
     this.#expectedImplementation = shape.expectedImplementation.toLowerCase();
+    this.#codeHashes = shape.codeHashes;
     this.#identity = Object.freeze({ network: config.network, asset: this.#proxy, expectedImplementation: this.#expectedImplementation });
     this.#expectedDomainSeparator = domainSeparator({
       domain: { name: shape.domainName, version: shape.domainVersion, chainId: shape.chainId, verifyingContract: shape.asset as `0x${string}` },
@@ -866,7 +902,7 @@ export class EvmEvidenceReader implements EvidenceReader {
       rpcTimeoutMs: config.rpcTimeoutMs,
       maxResponseBytes: chosen.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES,
       now: this.#now,
-      policy: { proxy: this.#proxy, maxLogRange: config.logChunkBlocks },
+      policy: { proxy: this.#proxy, maxLogRange: config.logChunkBlocks, ...(this.#codeHashes === undefined ? {} : { codeAddresses: Object.freeze([this.#proxy, this.#expectedImplementation]) }) },
     });
   }
 
@@ -931,6 +967,16 @@ export class EvmEvidenceReader implements EvidenceReader {
         const domain = await this.#request(op, "eth_call", [{ to: this.#proxy, data: DOMAIN_SEPARATOR_SELECTOR }, this.#pin(head.value)]);
         if (!domain.ok) return refuse("no_answer");
         if (hash32Of(domain.result) !== this.#expectedDomainSeparator) return refuse("domain_mismatch");
+        // proxy と実装の bytecode の hash（束が持つ時。実装の slot を読んだのと同じ、頭の block の hash に固定して読む）。
+        if (this.#codeHashes !== undefined) {
+          for (const [address, expected] of [[this.#proxy, this.#codeHashes.proxy], [this.#expectedImplementation, this.#codeHashes.implementation]] as const) {
+            const code = await this.#request(op, "eth_getCode", [address, this.#pin(head.value)]);
+            if (!code.ok) return refuse("no_answer");
+            // 無い（`0x`）・hex でない・合わない → 起動しない。
+            if (typeof code.result !== "string" || !/^0x([0-9a-fA-F]{2})+$/.test(code.result)) return refuse("code_mismatch");
+            if (keccak256(code.result.toLowerCase() as `0x${string}`) !== expected.toLowerCase()) return refuse("code_mismatch");
+          }
+        }
         // 遠い祖先の確かめに使う履歴の contract が、頭の hash に固定して親の hash を返すこと。
         if (head.value.number < 1n) return refuse("history_unavailable");
         const history = await this.#historyHashAt(op, head.value, head.value.number - 1n);
@@ -1449,11 +1495,18 @@ export class EvmEvidenceReader implements EvidenceReader {
    * 残る信頼: 形の正しい答えが黙って一部の log を落としていても、読み手には見抜けない（anchor の読み直しは完全さの証明にならない）。
    * 見抜けるのは error・壊れた応答・範囲や filter の外の log・同じ位置で中身の違う重複・同じ高さの違う block の hash・anchor の移動だけ。
    */
-  async searchAuthorizationEvents(request: { readonly binding: AuthorizationBinding; readonly deadlineAt: number; readonly pin?: BlockRef }): Promise<SearchResult> {
+  async searchAuthorizationEvents(request: { readonly binding: AuthorizationBinding; readonly deadlineAt: number; readonly pin?: BlockRef; readonly window?: SearchWindow }): Promise<SearchResult> {
     const binding = this.#snapshotBinding(request.binding);
     const deadlineAt = request.deadlineAt;
-    // 固定（`pin`）があれば、範囲の終わりはその確定の block（`[pin − logWindowBlocks, pin]`）。答えの anchor もその block（`finalized`）。
-    const pin = this.#snapshotPin(request.pin, request.pin === undefined ? "latest" : "finalized");
+    // 幅は、最初の await の前に 1 度だけ決める。見届けの幅（広い方）は、確定の block に固定した探索でだけ受ける（呼ぶ側の誤りは投げる）。
+    const requestedWindow = request.window;
+    const requestedPin = request.pin;
+    if (requestedWindow !== undefined && requestedWindow !== "settlement" && requestedWindow !== "witness") throw new RangeError("search window must be settlement or witness");
+    if (requestedWindow === "witness" && requestedPin === undefined) throw new RangeError("the witness search window needs a finalized pin");
+    const windowBlocks = requestedWindow === "witness" ? this.#config.witnessLogWindowBlocks : this.#config.logWindowBlocks;
+    // 固定（`pin`）があれば、範囲の終わりはその確定の block（`[pin − 幅, pin]`。幅は `logWindowBlocks`、見届けの探索は `witnessLogWindowBlocks`）。
+    // 答えの anchor もその block（`finalized`）。
+    const pin = this.#snapshotPin(requestedPin, requestedPin === undefined ? "latest" : "finalized");
     let hints: SearchHint[] = [];
     const incomplete = (reason: Extract<SearchResult, { complete: false }>["reason"]): SearchResult => Object.freeze({ kind: "search", complete: false, reason, hints: Object.freeze([...hints]) });
     return this.#run<SearchResult>(
@@ -1462,7 +1515,7 @@ export class EvmEvidenceReader implements EvidenceReader {
         const anchor = pin === undefined ? await this.#latest(op) : await this.#anchored(op, "finalized", pin).then((step) => (step.ok ? ok(step.value.anchor) : step));
         if (!anchor.ok) return incomplete(anchor.stop.kind === "not_yet" && anchor.stop.reason === "budget_exhausted" ? "budget_exhausted" : "anchor_unavailable");
         const head = anchor.value;
-        const window = BigInt(this.#config.logWindowBlocks);
+        const window = BigInt(windowBlocks);
         const chunk = BigInt(this.#config.logChunkBlocks);
         const fromBlock = head.number > window ? head.number - window : 0n;
         const fromTopic = topicOfAddress(binding.from);

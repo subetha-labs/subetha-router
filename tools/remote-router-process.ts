@@ -16,7 +16,7 @@
 
 import { readFileSync } from "node:fs";
 
-import { reportStartupFailure, startRouter, type RouterCapabilities } from "../src/main.js";
+import { reportStartupFailure, startProductionRouter, type ProductionRouterCapabilities } from "../src/main.js";
 import { ProcessEntryError, ROUTER_PROCESS_MAINNET_REFUSAL, routerProcessCapabilitiesOf, routerProcessMainnetRefusalOf } from "./rails-entry.js";
 import { routerDiagnosticsSinkOf } from "./router-diagnostics.js";
 
@@ -40,7 +40,7 @@ const checkedConfigDocument = gate.document;
  *   **設定生成と同じ値**で能力を作る（Arc: 売り手証明の能力。Solana: 起動時の検査の RPC を依存先に）。無効なら該当の env は読まない
  * 失敗は固定文だけ（鍵・URL の値は出さない）。
  */
-let capabilities: RouterCapabilities;
+let capabilities: ProductionRouterCapabilities;
 try {
   capabilities = { ...routerProcessCapabilitiesOf(process.env), checkedConfigDocument };
 } catch (error) {
@@ -76,4 +76,5 @@ if (capabilities.mppTempo !== undefined) {
  */
 const diagnostics = routerDiagnosticsSinkOf(process.env);
 
-startRouter(diagnostics === undefined ? capabilities : { ...capabilities, diagnostics }).catch(reportStartupFailure);
+// 本番の入口の起動（P-T13b の 7）: 試験のための差し込みの欄を受けず、束は本番の束そのものに決まる。
+startProductionRouter(diagnostics === undefined ? capabilities : { ...capabilities, diagnostics }).catch(reportStartupFailure);

@@ -291,7 +291,7 @@ async function build(world: World, baseConfig: MainnetRuntimeConfig, journal: Ma
     evidence: {
       reader,
       deploymentId: config.router.deploymentId,
-      settings: { confirmations: e.confirmations, logWindowBlocks: e.logWindowBlocks, pollMs: e.pollMs, budgetMs: e.budgetMs, searchReserveMs: e.searchReserveMs, expectedImplementation: e.expectedImplementation, ...options.settings },
+      settings: { confirmations: e.confirmations, logWindowBlocks: e.logWindowBlocks, witnessLogWindowBlocks: e.witnessLogWindowBlocks, pollMs: e.pollMs, budgetMs: e.budgetMs, searchReserveMs: e.searchReserveMs, expectedImplementation: e.expectedImplementation, ...options.settings },
       monotonicNow: () => world.clocks.mono,
       sleep: async (ms: number) => {
         advance(world, ms);

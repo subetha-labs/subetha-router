@@ -93,6 +93,14 @@ export interface InboundEvidenceConfig {
   readonly blockSkewToleranceSeconds: number;
   readonly logWindowBlocks: number;
   readonly logChunkBlocks: number;
+  /**
+   * 見届け（確定の block に固定した探索）だけが使う、探索の幅（`logWindowBlocks` 以上。P-T13b の 3d）。決済の時の探索は `logWindowBlocks` のまま。
+   */
+  readonly witnessLogWindowBlocks: number;
+  /**
+   * `parentHash` を辿る深さの上限。これより深い祖先は、EIP-2935 の履歴の contract で読む（起動の時に、その contract が読めることを確かめている。
+   * P-T13b の 3b: 確認の深さより小さくてよい）。
+   */
   readonly maxAncestryBlocks: number;
   readonly expectedImplementation: string;
 }
@@ -245,7 +253,11 @@ const LOOPBACK_LISTEN_HOSTS: ReadonlySet<string> = Object.freeze(new Set(["127.0
 const LOOPBACK_URL_HOSTS: ReadonlySet<string> = Object.freeze(new Set(["127.0.0.1", "localhost", "[::1]"]));
 const DEPLOYMENT_ID_PATTERN = /^[0-9a-f]{32}$/;
 const ADDRESS_PATTERN = /^0x[0-9a-fA-F]{40}$/;
-const INBOUND_EVIDENCE_INT_KEYS = ["confirmations", "pollMs", "budgetMs", "searchReserveMs", "rpcTimeoutMs", "blockSkewToleranceSeconds", "logWindowBlocks", "logChunkBlocks", "maxAncestryBlocks"] as const;
+const INBOUND_EVIDENCE_INT_KEYS = ["confirmations", "pollMs", "budgetMs", "searchReserveMs", "rpcTimeoutMs", "blockSkewToleranceSeconds", "logWindowBlocks", "logChunkBlocks", "witnessLogWindowBlocks", "maxAncestryBlocks"] as const;
+/** `parentHash` を辿る深さの上限の、設定で書ける最大（1 回の観測の RPC の数を抑える）。 */
+export const MAX_ANCESTRY_WALK_BLOCKS = 64;
+/** 見届けの 1 回の探索の `eth_getLogs` の回数の最大（12,000 block を 500 ずつ = 25 回が収まる）。 */
+export const MAX_WITNESS_SEARCH_CHUNKS = 32;
 const INBOUND_EVIDENCE_MS_KEYS: readonly string[] = Object.freeze(["pollMs", "budgetMs", "searchReserveMs", "rpcTimeoutMs"]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -643,11 +655,20 @@ export function parseMainnetInboundEvidence(raw: unknown, shape: MainnetShapeCon
   if (ints["searchReserveMs"]! >= ints["budgetMs"]!) {
     throw new ConfigError("mainnet shape: x402.inboundEvidence.searchReserveMs must be less than budgetMs");
   }
-  if (ints["maxAncestryBlocks"]! < ints["confirmations"]! - 1) {
-    throw new ConfigError("mainnet shape: x402.inboundEvidence.maxAncestryBlocks must be at least confirmations - 1");
+  // `maxAncestryBlocks` は、確認の深さより小さくてよい（P-T13b の 3b）: これより深い祖先は、読み手が履歴の contract（EIP-2935）で読む。
+  // その道があることは、読み手の起動の検査（`history_unavailable`）が確かめる。上限だけを置く（辿る回数が膨らまないように）。
+  if (ints["maxAncestryBlocks"]! > MAX_ANCESTRY_WALK_BLOCKS) {
+    throw new ConfigError(`mainnet shape: x402.inboundEvidence.maxAncestryBlocks must be at most ${String(MAX_ANCESTRY_WALK_BLOCKS)}`);
   }
   if (ints["logChunkBlocks"]! > ints["logWindowBlocks"]!) {
     throw new ConfigError("mainnet shape: x402.inboundEvidence.logChunkBlocks must be at most logWindowBlocks");
+  }
+  if (ints["witnessLogWindowBlocks"]! < ints["logWindowBlocks"]!) {
+    throw new ConfigError("mainnet shape: x402.inboundEvidence.witnessLogWindowBlocks must be at least logWindowBlocks");
+  }
+  // 見届けの 1 回の探索の `eth_getLogs` の回数に上限を置く（`ceil((幅 + 1) / 1 回の block の数)`。範囲は両端を含む）。
+  if (Math.ceil((ints["witnessLogWindowBlocks"]! + 1) / ints["logChunkBlocks"]!) > MAX_WITNESS_SEARCH_CHUNKS) {
+    throw new ConfigError(`mainnet shape: x402.inboundEvidence.witnessLogWindowBlocks needs more than ${String(MAX_WITNESS_SEARCH_CHUNKS)} log reads`);
   }
   const implementation = value["expectedImplementation"];
   if (typeof implementation !== "string" || !ADDRESS_PATTERN.test(implementation) || implementation.toLowerCase() !== shape.usdc.expectedImplementation.toLowerCase()) {
@@ -663,6 +684,7 @@ export function parseMainnetInboundEvidence(raw: unknown, shape: MainnetShapeCon
     blockSkewToleranceSeconds: ints["blockSkewToleranceSeconds"]!,
     logWindowBlocks: ints["logWindowBlocks"]!,
     logChunkBlocks: ints["logChunkBlocks"]!,
+    witnessLogWindowBlocks: ints["witnessLogWindowBlocks"]!,
     maxAncestryBlocks: ints["maxAncestryBlocks"]!,
     // 境界で小文字に揃える（記録の型 `src/core/mainnet-records.ts` は実装のアドレスを小文字で持つ）。
     expectedImplementation: implementation.toLowerCase(),

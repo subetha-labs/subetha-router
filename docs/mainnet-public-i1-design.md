@@ -80,10 +80,12 @@
 
 ### 2.2 チェーンを読む部品
 
-- port `EvmEvidenceReader`（`src/ports/`）と adapter（`src/adapters/chain/`）。通信は `guardedRpcTransport`。メソッドの許可の一覧: `eth_chainId`・`eth_getBlockByNumber`・`eth_getBlockByHash`・`eth_getTransactionReceipt`・`eth_call`・`eth_getLogs`・`eth_getStorageAt`。一覧の外は接続の前に断る。
+- port `EvmEvidenceReader`（`src/ports/`）と adapter（`src/adapters/chain/`）。通信は `guardedRpcTransport`。メソッドの許可の一覧: `eth_chainId`・`eth_getBlockByNumber`・`eth_getBlockByHash`・`eth_getTransactionReceipt`・`eth_call`・`eth_getLogs`・`eth_getStorageAt`・`eth_getCode`（8 つ）。一覧の外は接続の前に断る。`eth_getCode` は 2026-12-24 の P-T13c（P-T13b の 12）で足した: 起動時の検査だけが使い、宛先は proxy と承認した実装の 2 つだけ、block の hash に固定した読み取りだけ（束が bytecode の hash を持たない時は、全て断る。Base mainnet（8453）の束は hash を必ず持つ: 無ければ読み手を作らない）。
 - RPC の URL は env `ROUTER_INBOUND_EVIDENCE_RPC_URL`（秘密。host は依存先の拒否の一覧に入れる）。facilitator と別の事業者の RPC を使う（配備の手順に書く）。
-- 設定 `x402.inboundEvidence["eip155:8453"]`: `confirmations`・`pollMs`・`budgetMs`・`searchReserveMs`・`rpcTimeoutMs`・`blockSkewToleranceSeconds`・`logWindowBlocks`・`logChunkBlocks`・`maxAncestryBlocks`（`confirmations − 1` 以上）・`expectedImplementation`。
-- 起動時（FR-P6）: `eth_chainId` が束の値でない・答えが無ければ起動しない。頭の block の時刻と時計の差が許容を越えていれば起動しない。USDC の proxy の実装が `expectedImplementation` と違えば起動しない。
+- 設定 `x402.inboundEvidence["eip155:8453"]`: `confirmations`・`pollMs`・`budgetMs`・`searchReserveMs`・`rpcTimeoutMs`・`blockSkewToleranceSeconds`・`logWindowBlocks`・`logChunkBlocks`・`witnessLogWindowBlocks`（`logWindowBlocks` 以上。見届けの探索だけの幅。本番の値は 12,000）・`maxAncestryBlocks`（1〜64。本番の値は 4）・`expectedImplementation`。
+  - **`maxAncestryBlocks` は確認の深さより小さくてよい**（2026-12-23 の P-T13b の 3b で改めた。以前は `confirmations − 1` 以上）。これより深い祖先は、履歴の contract（EIP-2935）で読む。本番の値 4 では、確認の深さ 20 の取り込みも履歴の contract の道になる。**信頼の置き方の変化**: 親を辿る道は block の header だけに頼るが、履歴の contract の道は、RPC が contract の状態を正しく実行して返すことに頼る（遠い祖先では、以前からこの道）。オーナーが受け入れた。どの道でも残すもの: 正規の hash への固定、起動の時の履歴の contract の確かめ、0 でない hash、目当ての block の hash と高さの一致、取引がその block にあること、anchor の読み直し、独立した 2 回目の観測、確かめられない時は受け入れないこと。
+  - **`witnessLogWindowBlocks`**（P-T13b の 3d）: 確定の block に固定した見届けの探索だけが使う。決済の時の探索・取り込みの見直しは `logWindowBlocks` のまま（残りの時間が短いことがあるため）。探し切れなかった時の扱い（格上げ）は変えない。
+- 起動時（FR-P6）: `eth_chainId` が束の値でない・答えが無ければ起動しない。頭の block の時刻と時計の差が許容を越えていれば起動しない。USDC の proxy の実装が `expectedImplementation` と違えば起動しない。**proxy と実装の bytecode の hash**（P-T13b の 12。束の `usdc.codeHashes`。段階 A の束の値は、P-T13a で 4 つの入口から読んで一致した値）: 実装の slot を読んだのと同じ頭の block の hash に固定して `eth_getCode` で読み、keccak256 が束の値と違う・code が無い・形が違う時は起動しない（`code_mismatch`）。読めない時も起動しない。**これは、起動の時点で中身が入れ替わっていないことだけを確かめる。** P-T0 (4) の中身の前提（入れ替えは管理者だけ、など）を確かめ直すものではなく、起動の後の入れ替えを防ぐものでもない（動いている間は、読み取りごとの実装の slot の照合が守る）。
 - 全ての読み取りは残りの期限（単調な時計）で縛る。再試行は「まだ」の読み直しだけ。
 
 **つながりの確かめ（全ての判定の土台）**: 複数の読み取りをまとめて送っても、同じ見え方から答えが返る保証は無い（JSON-RPC の batch は順序も同時性も決めていない）。そこで:
@@ -539,7 +541,7 @@ Router は、facilitator の**応答の決まり**（版つき。段階 A は「
 - **オーナーが受け入れた限界（区分 P、2026-12-19）**: facilitator は、1 つの証拠の提供者の答えどうしの、次の 4 つの辻褄を確かめない: (1) 同じ block を 2 回目以降に読んだ答えの取引の一覧・基本の手数料・gas を、最初の答えと照らすこと、(2) 隣り合う取引の累計の gas を receipt どうしで照らすこと、(3) block の最後の取引の累計の gas と block の gas の一致、(4) block の取引の一覧の中の hash の重複。どれも送信の回数・送る順・支出の上限には関わらない。提供者が誤った答えを返すと、自分の取引の結果（決済済み・失敗）を誤って確定として記録しうる。補う形（提供者を 2 つにして照らす）は P-T13 で検討する。（P-T9c）
 - そのほか、実装のレビューで受け入れた限界（動いている間の残高の読み取りは block に固定しない、EIP-7623 の calldata の下限を数えない、など）は、タスク書の P-T9b・P-T9c の「受け入れた限界」にある。
 - 深さの後の reorg は Router の損（上限は §7.3）。
-- 載り直しの探索は `logWindowBlocks` の内だけ。外は格上げで、人が取引を示して解く。
+- 載り直しの探索は `logWindowBlocks` の内だけ（見届けの探索は `witnessLogWindowBlocks` の内）。外は格上げで、人が取引を示して解く。
 - journal と進み具合の控えを、同時に同じ所まで巻き戻されると見抜けない（控えの置き場所は I-4）。
 - proxy の実装の前提（§2.2）が成り立たない場合、別の手段が決まるまで発行できない。
 - 証拠つきの道と testnet の旧い道の 2 つが同じコードにある。受入は証拠つきで通す。

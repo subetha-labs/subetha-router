@@ -92,7 +92,7 @@ describe("理由の一覧はソースの数え上げとちょうど同じ", () =
 describe("恒久と一時", () => {
   test.each([
     // 決まった設定の拒否
-    "facilitator_mainnet_refused", "mainnet_bundle_mismatch", "mainnet_env_invalid", "mainnet_env_unknown", "mainnet_bind_not_loopback", "mainnet_mixed_with_testnet",
+    "facilitator_mainnet_refused", "mainnet_bundle_mismatch", "mainnet_env_invalid", "mainnet_env_unknown", "mainnet_test_override", "mainnet_bind_not_loopback", "mainnet_mixed_with_testnet",
     "mainnet_signer_mismatch", "mainnet_signer_not_separate", "mainnet_tokens_not_distinct", "mainnet_records_incomplete", "deployment_id_invalid", "signer_not_fresh",
     "gas_signer_mismatch", "initial_funding_mismatch", "initial_funding_undeclared", "gas_cap_env_mismatch", "testnet_config_invalid", "usage",
     // 残る journal の状態（退役・印と控え）

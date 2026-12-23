@@ -531,6 +531,9 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
     if (![s.confirmations, s.logWindowBlocks, s.pollMs, s.budgetMs, s.searchReserveMs].every(positive) || s.searchReserveMs >= s.budgetMs) {
       throw new Error("the handover evidence settings must be positive integers with searchReserveMs below budgetMs");
     }
+    if (s.witnessLogWindowBlocks !== undefined && (!positive(s.witnessLogWindowBlocks) || s.witnessLogWindowBlocks < s.logWindowBlocks)) {
+      throw new Error("the handover evidence settings need witnessLogWindowBlocks at least logWindowBlocks");
+    }
     // 段の時間（設計 §3）が無い・崩れた証拠の道は組まない（各境の時刻の検査を省いて動かない）。
     const t: unknown = deps.evidence.timing;
     if (!isRecord(t) || !Object.keys(MAINNET_STAGE_TIMING).every((key) => positive(t[key] as number))) {
@@ -2244,7 +2247,12 @@ export function createHandoverCore(deps: HandoverCoreDeps): HandoverCore & Hando
     const ref = orderRefOf(paymentId);
     if (closed || evidence === undefined || ref === undefined) return step();
     const { reader, settings } = evidence;
-    const expectation = settlementExpectationOf(ref, { confirmations: settings.confirmations, logWindowBlocks: settings.logWindowBlocks });
+    // 見届けの探索だけ、広い幅を使う（決済の時の探索・取り込みの見直しは `logWindowBlocks` のまま）。
+    const expectation = settlementExpectationOf(ref, {
+      confirmations: settings.confirmations,
+      logWindowBlocks: settings.logWindowBlocks,
+      ...(settings.witnessLogWindowBlocks === undefined ? {} : { witnessLogWindowBlocks: settings.witnessLogWindowBlocks }),
+    });
     // 注文ごとの全体の期限（1 つの注文の見届けは、確定の確かめ・取り込みの見直し・共通の決着を合わせて `budgetMs` まで）。過ぎたら chain を読まない
     // （「まだ」: 何も書かない。行だけで決まる閉じる行は書く）。
     const orderDeadline = stageNow() + settings.budgetMs;

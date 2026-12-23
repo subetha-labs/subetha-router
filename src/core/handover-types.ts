@@ -389,6 +389,8 @@ export interface HandoverEvidenceDeps {
   readonly settings: {
     readonly confirmations: number;
     readonly logWindowBlocks: number;
+    /** 見届けの探索の幅（`logWindowBlocks` 以上。無ければ `logWindowBlocks` と同じ）。決済の時の探索には使わない。 */
+    readonly witnessLogWindowBlocks?: number;
     readonly pollMs: number;
     readonly budgetMs: number;
     readonly searchReserveMs: number;

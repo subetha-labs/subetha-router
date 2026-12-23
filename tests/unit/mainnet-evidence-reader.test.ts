@@ -4,12 +4,14 @@
  * 分類（X・a〜d）は P-T5a。ここでは、分類に要る事実を読み手が正しく返すこと（X と「まだ」を分けること、確かめる読み取りだけで観測を作ること）を示す。
  * 独立レビュー R-c 1 回目の probe の再現は、名前が「R-c」で始まる試験。
  */
+import { domainSeparator as viemDomainSeparator } from "viem";
 import { describe, expect, it } from "vitest";
 
 import {
   AUTHORIZATION_CANCELED_TOPIC,
   AUTHORIZATION_STATE_SELECTOR,
   AUTHORIZATION_USED_TOPIC,
+  DEFAULT_MAX_RESPONSE_BYTES,
   DOMAIN_SEPARATOR_SELECTOR,
   EVIDENCE_RPC_METHODS,
   EvidenceRpcRefusedError,
@@ -23,6 +25,7 @@ import {
   guardedEvidenceRpcTransport,
   type EvidenceRpcTransport,
 } from "../../src/adapters/chain/evm-evidence-reader.js";
+import { EVIDENCE_HTTPS_LIMITS } from "../../src/adapters/chain/evm-evidence-https.js";
 import type { InboundEvidenceConfig } from "../../src/config-mainnet.js";
 import type { TransactionObservation, TransactionObservationResult, VerifiedAncestor } from "../../src/ports/evidence.js";
 import { AUTHORIZATION_USED_TOPIC as FACILITATOR_USED_TOPIC, TRANSFER_TOPIC as FACILITATOR_TRANSFER_TOPIC } from "../../tools/evm-facilitator.js";
@@ -35,7 +38,9 @@ import {
   PAY_TO,
   STUB_HISTORY_CONTRACT,
   STUB_IMPLEMENTATION,
+  STUB_IMPLEMENTATION_CODE,
   STUB_IMPLEMENTATION_SLOT,
+  STUB_PROXY_CODE,
   STUB_PROXY,
   StubChain,
   addressOf,
@@ -55,6 +60,12 @@ import { TEST_MAINNET_SHAPE_CONSTANTS, syntheticMainnetRuntimeConfig } from "../
 
 const SHAPE = TEST_MAINNET_SHAPE_CONSTANTS.mainnetShape!;
 const BASE_CONFIG: InboundEvidenceConfig = (() => {
+  const { rpcUrlEnv: _unused, ...rest } = syntheticMainnetRuntimeConfig().inboundEvidence;
+  // この file の既定は、親を辿る道（深さ 64 まで）。本番の値（4。P-T13b の 3b）の境は、下の「辿る深さの上限が確認の深さより小さい時」で確かめる。
+  return { ...rest, maxAncestryBlocks: 64 };
+})();
+/** 本番の値のままの設定（辿る深さの上限 4、見届けの探索の幅 12,000）。 */
+const PRODUCTION_CONFIG: InboundEvidenceConfig = (() => {
   const { rpcUrlEnv: _unused, ...rest } = syntheticMainnetRuntimeConfig().inboundEvidence;
   return rest;
 })();
@@ -163,8 +174,19 @@ describe("定数", () => {
     expect(STUB_PROXY).toBe(SHAPE.usdc.asset.toLowerCase());
   });
 
-  it("許可のメソッドは設計 §2.2 の 7 つちょうど", () => {
-    expect([...EVIDENCE_RPC_METHODS].sort()).toEqual(["eth_call", "eth_chainId", "eth_getBlockByHash", "eth_getBlockByNumber", "eth_getLogs", "eth_getStorageAt", "eth_getTransactionReceipt"]);
+  it("許可のメソッドは設計 §2.2 の 7 つと、起動の確かめの `eth_getCode`（P-T13b の 12）ちょうど", () => {
+    expect([...EVIDENCE_RPC_METHODS].sort()).toEqual(["eth_call", "eth_chainId", "eth_getBlockByHash", "eth_getBlockByNumber", "eth_getCode", "eth_getLogs", "eth_getStorageAt", "eth_getTransactionReceipt"]);
+  });
+
+  it("`eth_getCode` は、proxy と承認した実装だけ・block の hash に固定した時だけ。hash を持たない束では全て断る", () => {
+    const pinned = { blockHash: hashOf("some block"), requireCanonical: true };
+    const policy = { proxy: STUB_PROXY, maxLogRange: 500, codeAddresses: [STUB_PROXY, STUB_IMPLEMENTATION] };
+    expect(() => checkEvidenceRpcRequest("eth_getCode", [STUB_PROXY, pinned], policy)).not.toThrow();
+    expect(() => checkEvidenceRpcRequest("eth_getCode", [STUB_IMPLEMENTATION, pinned], policy)).not.toThrow();
+    for (const params of [[`0x${"12".repeat(20)}`, pinned], [STUB_PROXY, "latest"], [STUB_PROXY, "0x10"], [STUB_PROXY, { blockHash: pinned.blockHash }], [STUB_PROXY], [STUB_PROXY, pinned, pinned], [7, pinned]]) {
+      expect(() => checkEvidenceRpcRequest("eth_getCode", params, policy)).toThrow(EvidenceRpcRefusedError);
+    }
+    expect(() => checkEvidenceRpcRequest("eth_getCode", [STUB_PROXY, pinned], { proxy: STUB_PROXY, maxLogRange: 500 })).toThrow(EvidenceRpcRefusedError);
   });
 
   it("設定と束の network・実装が違えば作れない", () => {
@@ -292,7 +314,7 @@ describe("起動時の検査（§2.2）", () => {
     const { reader, chain, stub } = honest();
     const result = await reader.startupCheck(far());
     expect(result).toEqual({ ok: true, head: expect.objectContaining({ kind: "latest", number: chain.head().number, hash: chain.head().hash }) });
-    expect(new Set(stub.methods())).toEqual(new Set(["eth_chainId", "eth_getBlockByNumber", "eth_getBlockByHash", "eth_getStorageAt", "eth_call"]));
+    expect(new Set(stub.methods())).toEqual(new Set(["eth_chainId", "eth_getBlockByNumber", "eth_getBlockByHash", "eth_getStorageAt", "eth_call", "eth_getCode"]));
   });
 
   it("chain id が違えば起動しない", async () => {
@@ -336,6 +358,87 @@ describe("起動時の検査（§2.2）", () => {
     const setup = honest();
     setup.chain.mine({ domainSeparator: hashOf("other domain") });
     expect(await setup.reader.startupCheck(far())).toEqual({ ok: false, refusal: "domain_mismatch" });
+  });
+
+  describe("proxy と実装の bytecode の hash（P-T13b の 12）", () => {
+    const codeCalls = (stub: ChainRpcStub) => stub.calls.filter((call) => call.method === "eth_getCode");
+
+    it("頭の block の hash に固定して、proxy と実装の 2 つを読む（実装の slot を読んだのと同じ block）", async () => {
+      const { reader, chain, stub } = honest();
+      expect((await reader.startupCheck(far())).ok).toBe(true);
+      const pin = { blockHash: chain.head().hash, requireCanonical: true };
+      expect(codeCalls(stub).map((call) => call.params)).toEqual([[STUB_PROXY, pin], [STUB_IMPLEMENTATION, pin]]);
+      const slot = stub.calls.find((call) => call.method === "eth_getStorageAt")!;
+      expect((slot.params as unknown[])[2]).toEqual(pin);
+    });
+
+    it("code が違う・無い（`0x`）・hex でない・文字列でない → 起動しない（code_mismatch）。proxy でも実装でも", async () => {
+      for (const address of [STUB_PROXY, STUB_IMPLEMENTATION]) {
+        for (const code of [`${STUB_PROXY_CODE}00`, "0x", "0x6", "0xzz", "", null, 7, { code: STUB_PROXY_CODE }]) {
+          const setup = honest();
+          setup.stub.override((call) => (call.method === "eth_getCode" && (call.params as unknown[])[0] === address ? { result: code } : undefined));
+          expect(await setup.reader.startupCheck(far())).toEqual({ ok: false, refusal: "code_mismatch" });
+        }
+      }
+      // proxy と実装の code を取り違えた chain も通さない。
+      const swapped = honest();
+      swapped.stub.codes.set(STUB_PROXY, STUB_IMPLEMENTATION_CODE);
+      swapped.stub.codes.set(STUB_IMPLEMENTATION, STUB_PROXY_CODE);
+      expect(await swapped.reader.startupCheck(far())).toEqual({ ok: false, refusal: "code_mismatch" });
+    });
+
+    it("code の読み取りが答えない・error → 起動しない（no_answer）", async () => {
+      for (const answer of [{ error: { code: -32000, message: "header not found" } }, { hang: true }] as const) {
+        const setup = honest();
+        setup.stub.override((call) => (call.method === "eth_getCode" ? answer : undefined));
+        expect(await setup.reader.startupCheck(performance.now() + ("hang" in answer ? 300 : 60_000))).toEqual({ ok: false, refusal: "no_answer" });
+      }
+    });
+
+    it("大文字の hex の答えも、同じ bytecode なら合う（hash は小文字に揃えて計算する）", async () => {
+      const setup = honest();
+      setup.stub.codes.set(STUB_PROXY, `0x${STUB_PROXY_CODE.slice(2).toUpperCase()}`);
+      expect((await setup.reader.startupCheck(far())).ok).toBe(true);
+    });
+
+    it("束が hash を持たない時は読まない（`eth_getCode` は 0 回）。形の違う hash の束では読み手を作れない", async () => {
+      const chain = new StubChain();
+      chain.mineMany(30);
+      chain.tags.safe = chain.head().number - 5n;
+      chain.tags.finalized = chain.head().number - 10n;
+      const stub = new ChainRpcStub(chain);
+      const { codeHashes: _dropped, ...usdc } = SHAPE.usdc;
+      // Base mainnet（8453）の束は、hash を必ず持つ: 無ければ読み手を作れない（検査が黙って外れない）。
+      expect(SHAPE.chainId).toBe(8453);
+      expect(() => new EvmEvidenceReader({ config: BASE_CONFIG, shape: { ...SHAPE, usdc }, transport: stub.transport() })).toThrow(/no code hashes/);
+      // ほかの chain（84532 の試験の束の形）は、持たなければ検査しない（`eth_getCode` は 0 回。許可の一覧でも断る）。
+      const sepoliaChain = new StubChain({ domainSeparator: viemDomainSeparator({ domain: { name: usdc.domain.name, version: usdc.domain.version, chainId: 84532, verifyingContract: usdc.asset as `0x${string}` } }) });
+      sepoliaChain.mineMany(30);
+      sepoliaChain.tags.safe = sepoliaChain.head().number - 5n;
+      sepoliaChain.tags.finalized = sepoliaChain.head().number - 10n;
+      const sepoliaStub = new ChainRpcStub(sepoliaChain, { chainId: 84532, proxy: usdc.asset.toLowerCase() });
+      const sepoliaShape = { ...SHAPE, chainId: 84532, network: "eip155:84532", usdc };
+      const without = new EvmEvidenceReader({ config: { ...BASE_CONFIG, network: "eip155:84532" }, shape: sepoliaShape as never, transport: sepoliaStub.transport(), wallClockMs: () => Number(sepoliaChain.head().timestamp) * 1000 });
+      // 起動の検査は最後まで通り（domain の検査の後の、code の検査の場所を通る）、`eth_getCode` は 1 回も出ない。
+      expect(await without.startupCheck(far())).toMatchObject({ ok: true });
+      expect(sepoliaStub.calls.length).toBeGreaterThan(4);
+      expect(codeCalls(sepoliaStub)).toHaveLength(0);
+      for (const bad of [{ proxy: "0x12", implementation: SHAPE.usdc.codeHashes!.implementation }, { proxy: SHAPE.usdc.codeHashes!.proxy, implementation: 7 }, { proxy: SHAPE.usdc.codeHashes!.proxy }]) {
+        expect(() => new EvmEvidenceReader({ config: BASE_CONFIG, shape: { ...SHAPE, usdc: { ...usdc, codeHashes: bad as never } }, transport: stub.transport() })).toThrow();
+      }
+    });
+
+    it("起動の後の読み取り（観測・探索・状態）は `eth_getCode` を呼ばない", async () => {
+      const setup = honest({ after: 25 });
+      // 先に起動の検査を通し（code を 2 回読む）、記録を空にしてから、起動の後の読み取りを見る。
+      expect((await setup.reader.startupCheck(far())).ok).toBe(true);
+      expect(codeCalls(setup.stub)).toHaveLength(2);
+      setup.stub.calls.length = 0;
+      expect((await observe(setup)).kind).toBe("observed");
+      await setup.reader.searchAuthorizationEvents({ binding: BINDING, deadlineAt: far() });
+      expect(setup.stub.calls.length).toBeGreaterThan(0);
+      expect(codeCalls(setup.stub)).toHaveLength(0);
+    });
   });
 
   it("履歴の contract が答えない・違う hash を返せば起動しない", async () => {
@@ -1023,6 +1126,9 @@ describe("§2.2 finalized の anchor と遠い祖先（見届け・返金の読�
     expect(search).toMatchObject({ complete: true, toBlock: pinned.number, anchor: { kind: "finalized", number: pinned.number, hash: pinned.hash } });
     // 状態の読み取りも固定できる（返金の送信の側が、受信の側の anchor で読む）。
     expect(await setup.reader.readAuthorizationState({ binding: BINDING, anchor: "finalized", deadlineAt: far(), pin })).toMatchObject({ kind: "observed", anchor: { kind: "finalized", number: pinned.number, hash: pinned.hash } });
+    // 見届けの幅（`window: "witness"`）は、固定がある時だけ受ける（呼ぶ側の誤りは投げる）。知らない値も投げる。
+    await expect(setup.reader.searchAuthorizationEvents({ binding: BINDING, deadlineAt: far(), window: "witness" })).rejects.toThrow(RangeError);
+    await expect(setup.reader.searchAuthorizationEvents({ binding: BINDING, deadlineAt: far(), pin, window: "wide" as never })).rejects.toThrow(RangeError);
     // 同じ高さの別の hash（正規の列に無い block）を固定にした: 読めない・祖先でない → 「まだ」。探索は不完全。
     const forged = { number: pinned.number, hash: hashOf("not canonical") };
     expect((await setup.reader.readAuthorizationState({ binding: BINDING, anchor: "finalized", deadlineAt: far(), pin: forged })).kind).toBe("not_yet");
@@ -1118,6 +1224,232 @@ describe("§2.2 finalized の anchor と遠い祖先（見届け・返金の読�
     expect((history[0]!.params as unknown[])[1]).toEqual({ blockHash: result.anchor.hash, requireCanonical: true });
     // parentHash は近い分（finalized → latest の 10 段）と、取り込みの block の 1 回だけ（3,000 段を辿らない）。
     expect(setup.stub.calls.filter((c) => c.method === "eth_getBlockByHash").length).toBe(11);
+  });
+
+  describe("辿る深さの上限が確認の深さより小さい時（本番の値 4。P-T13b の 3b）", () => {
+    const walked = (setup: Setup): number => setup.stub.calls.filter((c) => c.method === "eth_getBlockByHash").length;
+
+    it("本番の値は、辿る深さ 4・確認 20・見届けの幅 12,000", () => {
+      expect([PRODUCTION_CONFIG.maxAncestryBlocks, PRODUCTION_CONFIG.confirmations, PRODUCTION_CONFIG.witnessLogWindowBlocks, PRODUCTION_CONFIG.logWindowBlocks]).toEqual([4, 20, 12_000, 2_000]);
+    });
+
+    it("境: anchor − 取り込み = 4 は親を辿り、5 は履歴の contract（anchor の hash に固定した 1 回）", async () => {
+      const near = honest({ after: 4, config: PRODUCTION_CONFIG });
+      expect(observed(await observe(near)).ancestry).toBe("parent_hash_walk");
+      expect(near.stub.calls.filter(isHistoryCall).length).toBe(0);
+      const far5 = honest({ after: 5, config: PRODUCTION_CONFIG });
+      const result = observed(await observe(far5));
+      expect(result.ancestry).toBe("history_contract");
+      const history = far5.stub.calls.filter(isHistoryCall);
+      expect(history.length).toBe(1);
+      expect((history[0]!.params as unknown[])[1]).toEqual({ blockHash: result.anchor.hash, requireCanonical: true });
+    });
+
+    it("確認の深さ（20）を越えた取り込み: 親を 1 つずつ辿らない（block の読み取りの数が、深さに比例しない）", async () => {
+      const deep = honest({ after: 25, config: PRODUCTION_CONFIG });
+      const result = observed(await observe(deep));
+      expect(result.ancestry).toBe("history_contract");
+      expect([result.depth, result.depthSufficient]).toEqual([26n, true]);
+      const walkedDeep = walked(deep);
+      const deeper = honest({ after: 60, config: PRODUCTION_CONFIG });
+      expect(observed(await observe(deeper)).ancestry).toBe("history_contract");
+      // 深さ 26 と 61 で、block の読み取りの数は同じ（辿っていない）。
+      expect(walked(deeper)).toBe(walkedDeep);
+      // 同じ深さを、親を辿る設定で読むと、深さの分だけ多い。
+      const byWalk = honest({ after: 25 });
+      expect(observed(await observe(byWalk)).ancestry).toBe("parent_hash_walk");
+      expect(walked(byWalk) - walkedDeep).toBeGreaterThanOrEqual(20);
+      expectHashPinned(deep.stub);
+    });
+
+    it("履歴の contract の答えが取り込みの block の hash と違えば、受け入れない（「まだ」: ancestry_mismatch）", async () => {
+      const setup = honest({ after: 25, config: PRODUCTION_CONFIG });
+      setup.stub.overrides.unshift((call) => (isHistoryCall(call) ? { result: hashOf("forged-ancestor") } : undefined));
+      expect(await observe(setup)).toMatchObject({ kind: "not_yet", reason: "ancestry_mismatch" });
+    });
+
+    it("履歴の contract の答えが 0・語でない・error なら、受け入れない（「まだ」）", async () => {
+      for (const answer of [{ result: `0x${"0".repeat(64)}` }, { result: "0x1234" }, { error: { code: -32000, message: "no state" } }]) {
+        const setup = honest({ after: 25, config: PRODUCTION_CONFIG });
+        setup.stub.overrides.unshift((call) => (isHistoryCall(call) ? answer : undefined));
+        expect((await observe(setup)).kind).toBe("not_yet");
+      }
+    });
+
+    it("ちょうど確認の深さ（anchor − 取り込み = 19、深さ 20）: 履歴の道で、深さは足りる。1 つ浅ければ足りない", async () => {
+      const exact = observed(await observe(honest({ after: 19, config: PRODUCTION_CONFIG })));
+      expect([exact.ancestry, exact.depth, exact.depthSufficient]).toEqual(["history_contract", 20n, true]);
+      const shallow = observed(await observe(honest({ after: 18, config: PRODUCTION_CONFIG })));
+      expect([shallow.ancestry, shallow.depth, shallow.depthSufficient]).toEqual(["history_contract", 19n, false]);
+    });
+
+    it("finalized が latest の 10 block 下: finalized が latest の祖先であることも履歴の道で確かめる。履歴の答えが違えば「まだ」", async () => {
+      const good = honest({ after: 25, config: PRODUCTION_CONFIG });
+      expect((await good.reader.readAnchor("finalized", far())).kind).toBe("anchor");
+      expect(good.stub.calls.filter(isHistoryCall).length).toBe(1);
+      const bad = honest({ after: 25, config: PRODUCTION_CONFIG });
+      bad.stub.overrides.unshift((call) => (isHistoryCall(call) ? { result: hashOf("not-finalized") } : undefined));
+      expect((await bad.reader.readAnchor("finalized", far())).kind).toBe("not_yet");
+      expect((await observe(bad, "finalized")).kind).toBe("not_yet");
+    });
+
+    it("履歴の道で祖先を確かめた後に latest が置き換わっていたら、受け入れない（anchor の読み直し）", async () => {
+      const setup = honest({ after: 25, config: PRODUCTION_CONFIG });
+      let historySeen = false;
+      setup.stub.overrides.unshift((call) => {
+        if (isHistoryCall(call)) historySeen = true;
+        // 履歴の読み取りの後の、番号での読み直しに、同じ高さの別の block を返す。
+        if (historySeen && call.method === "eth_getBlockByNumber" && typeof (call.params as unknown[])[0] === "string" && /^0x[0-9a-f]+$/.test((call.params as string[])[0]!)) {
+          return { result: { ...setup.chain.blockJson(setup.chain.head()), hash: hashOf("replaced-head") } };
+        }
+        return undefined;
+      });
+      expect((await observe(setup)).kind).toBe("not_yet");
+    });
+
+    it("readCanonicalBlock（固定の下の正規の block）: 距離 5 は履歴の道。答えの hash・高さが合わなければ「まだ」", async () => {
+      const setup = honest({ after: 40, config: PRODUCTION_CONFIG });
+      const finalized = setup.chain.at(setup.chain.tags.finalized as bigint)!;
+      const pin = { number: finalized.number, hash: finalized.hash };
+      const target = setup.chain.at(pin.number - 5n)!;
+      expect(await setup.reader.readCanonicalBlock({ number: target.number, pin, deadlineAt: far() })).toMatchObject({ kind: "observed", block: { number: target.number, hash: target.hash } });
+      const other = setup.chain.at(pin.number - 6n)!;
+      const wrongHeight = honest({ after: 40, config: PRODUCTION_CONFIG });
+      wrongHeight.stub.overrides.unshift((call) => (call.method === "eth_getBlockByHash" && (call.params as unknown[])[0] === target.hash ? { result: wrongHeight.chain.blockJson(wrongHeight.chain.at(other.number)!) } : undefined));
+      const wf = wrongHeight.chain.at(wrongHeight.chain.tags.finalized as bigint)!;
+      expect((await wrongHeight.reader.readCanonicalBlock({ number: target.number, pin: { number: wf.number, hash: wf.hash }, deadlineAt: far() })).kind).toBe("not_yet");
+    });
+
+    it("ちょうど 8,191 block 前は履歴の読み取り 1 回、8,192 block 前は 2 回（鎖）", async () => {
+      const one = honest({ after: 8_191, config: PRODUCTION_CONFIG });
+      expect(observed(await observe(one)).ancestry).toBe("history_contract");
+      expect(one.stub.calls.filter(isHistoryCall).length).toBe(1);
+      const two = honest({ after: 8_192, config: PRODUCTION_CONFIG });
+      expect(observed(await observe(two)).ancestry).toBe("history_contract");
+      expect(two.stub.calls.filter(isHistoryCall).length).toBe(2);
+    });
+
+    it("取引が、その block の一覧のその位置に無ければ、受け入れない（履歴の道でも）", async () => {
+      const setup = honest({ after: 25, config: PRODUCTION_CONFIG });
+      const { block } = inclusionOf(setup);
+      setup.stub.overrides.unshift((call) => {
+        if (call.method !== "eth_getBlockByHash" || (call.params as unknown[])[0] !== block.hash) return undefined;
+        return { result: { ...setup.chain.blockJson(block), transactions: [hashOf("tx:other"), hashOf("tx:other-2")] } };
+      });
+      expect((await observe(setup)).kind).toBe("not_yet");
+    });
+  });
+
+  describe("見届けの探索の幅（固定した探索だけ。P-T13b の 3d）", () => {
+    const logCalls = (setup: Setup): { fromBlock: bigint; toBlock: bigint }[] =>
+      setup.stub.calls
+        .filter((c) => c.method === "eth_getLogs" && typeof (c.params as { fromBlock?: unknown }[])[0]?.fromBlock === "string")
+        .map((c) => {
+          const filter = (c.params as { fromBlock: string; toBlock: string }[])[0]!;
+          return { fromBlock: BigInt(filter.fromBlock), toBlock: BigInt(filter.toBlock) };
+        });
+    const pinOf = (setup: Setup): { number: bigint; hash: string } => {
+      const block = setup.chain.at(setup.chain.tags.finalized as bigint)!;
+      return { number: block.number, hash: block.hash };
+    };
+
+    it("幅 12,000: 2,000 block より古い取り込みを、見届けの幅では見つけ、決済の幅（同じ固定）では範囲の外", async () => {
+      const setup = honest({ after: 5_000, config: PRODUCTION_CONFIG });
+      const pin = pinOf(setup);
+      const { block } = inclusionOf(setup);
+      const narrow = await setup.reader.searchAuthorizationEvents({ binding: BINDING, deadlineAt: far(), pin });
+      expect(narrow).toMatchObject({ complete: true, toBlock: pin.number, fromBlock: pin.number - 2_000n, hints: [] });
+      setup.stub.calls.length = 0;
+      const wide = await setup.reader.searchAuthorizationEvents({ binding: BINDING, deadlineAt: far(), pin, window: "witness" });
+      expect(wide).toMatchObject({ complete: true, toBlock: pin.number, fromBlock: pin.number - 12_000n, anchor: { kind: "finalized", number: pin.number, hash: pin.hash } });
+      if (!wide.complete) throw new Error("unreachable");
+      expect(wide.hints.map((hint) => [hint.transaction, hint.blockNumber])).toEqual([[setup.tx.hash, block.number]]);
+      // 1 回の要求は 500 block まで・番号の小さい順・切れ目なし。
+      const calls = logCalls(setup);
+      expect(calls[0]!.fromBlock).toBe(pin.number - 12_000n);
+      expect(calls.length).toBe(25);
+      for (const [i, call] of calls.entries()) {
+        expect(call.toBlock - call.fromBlock).toBeLessThanOrEqual(499n);
+        if (i > 0) expect(call.fromBlock).toBe(calls[i - 1]!.toBlock + 1n);
+      }
+      expect(calls.at(-1)!.toBlock).toBe(pin.number);
+    });
+
+    it("幅はちょうど 12,000 block（頭 − 12,000 から。25 回の要求）。それより古い取り込みは、見届けの幅でも範囲の外", async () => {
+      const setup = honest({ after: 12_100, config: PRODUCTION_CONFIG });
+      const pin = pinOf(setup);
+      const wide = await setup.reader.searchAuthorizationEvents({ binding: BINDING, deadlineAt: far(), pin, window: "witness" });
+      expect(wide).toMatchObject({ complete: true, toBlock: pin.number, fromBlock: pin.number - 12_000n, hints: [] });
+      expect(logCalls(setup).length).toBe(25);
+    });
+
+    it("途中の 1 回が断られれば、探索は不完全（見つけた分を完全と言わない）。期限が尽きれば budget_exhausted", async () => {
+      const setup = honest({ after: 5_000, config: PRODUCTION_CONFIG });
+      const pin = pinOf(setup);
+      let seen = 0;
+      setup.stub.overrides.unshift((call) => {
+        if (call.method !== "eth_getLogs" || typeof (call.params as { fromBlock?: unknown }[])[0]?.fromBlock !== "string") return undefined;
+        seen += 1;
+        return seen === 7 ? { error: { code: -32005, message: "limit" } } : undefined;
+      });
+      expect(await setup.reader.searchAuthorizationEvents({ binding: BINDING, deadlineAt: far(), pin, window: "witness" })).toMatchObject({ complete: false, reason: "range_refused" });
+      const late = honest({ after: 5_000, config: PRODUCTION_CONFIG });
+      expect(await late.reader.searchAuthorizationEvents({ binding: BINDING, deadlineAt: performance.now() - 1, pin: pinOf(late), window: "witness" })).toMatchObject({ complete: false });
+    });
+
+    it("設定の検査: 見届けの幅は、決済の幅以上の正の整数", () => {
+      const stub = new ChainRpcStub(new StubChain());
+      expect(() => readerFor(stub, { ...PRODUCTION_CONFIG, witnessLogWindowBlocks: 1_999 })).toThrow(RangeError);
+      expect(() => readerFor(stub, { ...PRODUCTION_CONFIG, witnessLogWindowBlocks: 0 })).toThrow(RangeError);
+      expect(() => readerFor(stub, { ...PRODUCTION_CONFIG, witnessLogWindowBlocks: 2_000 })).not.toThrow();
+      // 設定の読み込みと同じ上限: 辿る深さは 64 まで、見届けの探索は 32 回まで。
+      expect(() => readerFor(stub, { ...PRODUCTION_CONFIG, maxAncestryBlocks: 65 })).toThrow(RangeError);
+      expect(() => readerFor(stub, { ...PRODUCTION_CONFIG, maxAncestryBlocks: 64 })).not.toThrow();
+      expect(() => readerFor(stub, { ...PRODUCTION_CONFIG, witnessLogWindowBlocks: 16_000 })).toThrow(RangeError);
+      expect(() => readerFor(stub, { ...PRODUCTION_CONFIG, witnessLogWindowBlocks: 15_999 })).not.toThrow();
+    });
+
+    it("探索の途中で期限が尽きる（25 回目の前）→ 不完全（budget_exhausted）。途中までの結果を完全と言わない", async () => {
+      let now = 0;
+      const setup = honest({ after: 5_000, config: PRODUCTION_CONFIG, reader: { now: () => now } });
+      const pin = pinOf(setup);
+      let seen = 0;
+      setup.stub.overrides.unshift((call) => {
+        if (call.method !== "eth_getLogs" || typeof (call.params as { fromBlock?: unknown }[])[0]?.fromBlock !== "string") return undefined;
+        seen += 1;
+        // 24 回目の答えの後に、期限を過ぎる。
+        if (seen === 24) now = 40_000;
+        return undefined;
+      });
+      const result = await setup.reader.searchAuthorizationEvents({ binding: BINDING, deadlineAt: 30_000, pin, window: "witness" });
+      expect(result).toMatchObject({ complete: false, reason: "budget_exhausted" });
+      expect(seen).toBe(24);
+    });
+
+    it("1 回の要求の期限は、残りが 5 秒より長ければ 5 秒（答えない node で、5 秒より前には切れない）", async () => {
+      const setup = honest({ config: PRODUCTION_CONFIG });
+      setup.stub.overrides.unshift(() => ({ hang: true }));
+      const started = performance.now();
+      const pending = setup.reader.readAnchor("latest", performance.now() + 60_000);
+      const early = await Promise.race([pending.then(() => "done"), new Promise<string>((resolve) => setTimeout(() => resolve("waiting"), 1_500))]);
+      expect(early).toBe("waiting");
+      expect((await pending).kind).toBe("not_yet");
+      const elapsed = performance.now() - started;
+      expect(elapsed).toBeGreaterThanOrEqual(4_900);
+      expect(elapsed).toBeLessThan(8_000);
+    }, 15_000);
+
+    it("取り込みの block の読み取りが上限（2 MiB）を越える時: 受け入れの証拠にならない（何度読んでも「まだ」: response_too_large）", async () => {
+      const setup = honest({ after: 25, config: PRODUCTION_CONFIG });
+      const { block } = inclusionOf(setup);
+      setup.stub.decorate = (call, result) => {
+        const filter = (call.params as { blockHash?: unknown }[])[0];
+        if (call.method !== "eth_getLogs" || filter?.blockHash !== block.hash) return result;
+        // 形は正しいが、上限を越える大きさの答え（余計な欄で膨らませる）。
+        return (result as Record<string, unknown>[]).map((log) => ({ ...log, padding: "f".repeat(1_200_000) }));
+      };
+      for (let round = 0; round < 2; round += 1) expect(await observe(setup)).toEqual({ kind: "not_yet", reason: "response_too_large" });
+    });
   });
 
   it("8,191 block より遠い祖先は、確かめた block から履歴の読み取りを鎖にして辿る", async () => {
@@ -1488,6 +1820,42 @@ describe("期限・壊れた応答・再試行なし・URL を出さない", () 
       setup.stub.override((call) => (call.method === "eth_chainId" ? { raw } : undefined));
       expect(await setup.reader.startupCheck(far())).toEqual({ ok: false, refusal: "no_answer" });
     }
+  });
+
+  it("応答の大きさの既定の上限は 2 MiB、https の transport の上限は 5 秒・2 MiB（P-T13b の 3e）。1 回の要求の期限は、5 秒と残りの予算の短い方", async () => {
+    expect(DEFAULT_MAX_RESPONSE_BYTES).toBe(2 * 1024 * 1024);
+    expect(EVIDENCE_HTTPS_LIMITS).toEqual({ deadlineMs: 5_000, maxResponseBytes: 2 * 1024 * 1024 });
+    expect(PRODUCTION_CONFIG.rpcTimeoutMs).toBe(5_000);
+    // 残りが 5 秒より短い時は、残りで切る（transport に渡る期限 = 中断までの時間）。答えない node で確かめる。
+    let now = 0;
+    const setup = honest({ reader: { now: () => now } });
+    const aborted: number[] = [];
+    const reader = new EvmEvidenceReader({
+      config: BASE_CONFIG,
+      shape: SHAPE,
+      now: () => now,
+      wallClockMs: () => Number(setup.chain.head().timestamp) * 1000,
+      transport: {
+        send: (_body, signal) =>
+          new Promise<string>((_resolve, reject) => {
+            const started = performance.now();
+            signal.addEventListener("abort", () => {
+              aborted.push(performance.now() - started);
+              reject(new Error("aborted"));
+            });
+          }),
+      },
+    });
+    const started = performance.now();
+    const result = await reader.readAnchor("latest", 120);
+    expect(result.kind).toBe("not_yet");
+    // 5 秒を待たない: 残りの予算（120 ms）で切れている。
+    expect(performance.now() - started).toBeLessThan(2_000);
+    expect(aborted.length).toBe(1);
+    now = 1_000;
+    // 期限を過ぎていれば、要求を出さない。
+    expect((await reader.readAnchor("latest", 120)).kind).toBe("not_yet");
+    expect(aborted.length).toBe(1);
   });
 
   it("大きすぎる応答は「まだ」（response_too_large）", async () => {

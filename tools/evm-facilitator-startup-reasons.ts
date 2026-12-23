@@ -46,6 +46,7 @@ export type FacilitatorStartupReason =
   | "mainnet_env_invalid"
   | "mainnet_env_unknown"
   | "mainnet_mixed_with_testnet"
+  | "mainnet_test_override"
   | "mainnet_records_incomplete"
   | "mainnet_signer_mismatch"
   | "mainnet_signer_not_separate"
@@ -81,6 +82,7 @@ export const FACILITATOR_STARTUP_REASONS = Object.freeze({
   mainnet_bundle_mismatch: "permanent",
   mainnet_env_invalid: "permanent",
   mainnet_env_unknown: "permanent",
+  mainnet_test_override: "permanent",
   mainnet_bind_not_loopback: "permanent",
   mainnet_mixed_with_testnet: "permanent",
   mainnet_signer_mismatch: "permanent",
@@ -162,6 +164,7 @@ export const FACILITATOR_PERMANENT_ADVICE: Readonly<Record<FacilitatorPermanentR
   mainnet_bundle_mismatch: "the bundle does not match the approved values; redeploy with the approved bundle",
   mainnet_env_invalid: CONFIG,
   mainnet_env_unknown: CONFIG,
+  mainnet_test_override: "the production entry was started with a test-only override; start it through the production launcher without overrides",
   mainnet_bind_not_loopback: CONFIG,
   mainnet_mixed_with_testnet: CONFIG,
   mainnet_signer_mismatch: CONFIG,

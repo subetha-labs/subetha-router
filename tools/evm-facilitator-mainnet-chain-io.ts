@@ -196,7 +196,8 @@ function readerOf(call: Call, signer: string): ChainReader {
       if (baseFee === undefined) throw new MainnetChainIoError("malformed_answer");
       const maxPriorityFeePerGas = quantityOf(await call("eth_maxPriorityFeePerGas", []));
       if (maxPriorityFeePerGas === undefined) throw new MainnetChainIoError("malformed_answer");
-      return { maxFeePerGas: (baseFee * 12n) / 10n + maxPriorityFeePerGas, maxPriorityFeePerGas };
+      // 基本料そのもの（余裕を掛ける前）も返す: その場の読み直しが、署名した値段の内かを比べる（P-T13b の 2d）。
+      return { maxFeePerGas: (baseFee * 12n) / 10n + maxPriorityFeePerGas, maxPriorityFeePerGas, baseFeePerGas: baseFee };
     },
     estimateTransferGas: async (args: TransferAuthorizationCall) => {
       // calldata を作れない呼び出しは、要求を出さずに断る。
