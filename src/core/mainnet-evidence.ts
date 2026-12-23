@@ -123,12 +123,14 @@ export interface SettlementExpectation {
   readonly confirmations: number;
   /** 載り直しの探索の範囲（`[頭 − logWindowBlocks, 頭]`）。 */
   readonly logWindowBlocks: number;
+  /** 見届けの探索（確定の block に固定）の範囲（`[F − witnessLogWindowBlocks, F]`。`logWindowBlocks` 以上。渡さなければ同じ値）。 */
+  readonly witnessLogWindowBlocks: number;
 }
 
 const EXPECTATIONS = new WeakSet<SettlementExpectation>();
 
 /** 注文と設定の値から照らす値を作り、凍らせる（呼ぶ側の誤りは `RangeError`）。 */
-export function settlementExpectationOf(order: OrderRef, settings: { readonly confirmations: number; readonly logWindowBlocks: number }): SettlementExpectation {
+export function settlementExpectationOf(order: OrderRef, settings: { readonly confirmations: number; readonly logWindowBlocks: number; readonly witnessLogWindowBlocks?: number }): SettlementExpectation {
   const { deploymentId, paymentId } = order;
   if (typeof deploymentId !== "string" || !DEPLOYMENT_ID.test(deploymentId)) throw new RangeError("deploymentId must be 16 lowercase hex bytes");
   if (typeof paymentId !== "string" || paymentId === "" || paymentId === DEPLOYMENT_ROW_ID) throw new RangeError("paymentId must name an order");
@@ -136,6 +138,8 @@ export function settlementExpectationOf(order: OrderRef, settings: { readonly co
   if (bound === undefined) throw new RangeError("bound authorization must be in canonical form");
   const { confirmations, logWindowBlocks } = settings;
   if (!Number.isSafeInteger(confirmations) || confirmations < 1 || !Number.isSafeInteger(logWindowBlocks) || logWindowBlocks < 1) throw new RangeError("confirmations and logWindowBlocks must be positive integers");
+  const witnessLogWindowBlocks = settings.witnessLogWindowBlocks ?? logWindowBlocks;
+  if (!Number.isSafeInteger(witnessLogWindowBlocks) || witnessLogWindowBlocks < logWindowBlocks) throw new RangeError("witnessLogWindowBlocks must be an integer at least logWindowBlocks");
   const expectation: SettlementExpectation = Object.freeze({
     deploymentId,
     paymentId,
@@ -148,6 +152,7 @@ export function settlementExpectationOf(order: OrderRef, settings: { readonly co
     authKey: authKeyOf(bound),
     confirmations,
     logWindowBlocks,
+    witnessLogWindowBlocks,
   });
   EXPECTATIONS.add(expectation);
   return expectation;
@@ -380,9 +385,10 @@ const unresolved = (code: EvidenceUnresolvedCode, detail: { conflict?: EvidenceC
 // ───────────────────────── 載り直しの探索（module の中だけ）
 
 /** 完全と答えた探索の結果を、core の側で確かめる（範囲と手がかり）。合えば `undefined`。 */
-function shortfallOfComplete(result: Extract<SearchResult, { complete: true }>, expectation: SettlementExpectation): SearchShortfall | undefined {
+function shortfallOfComplete(result: Extract<SearchResult, { complete: true }>, expectation: SettlementExpectation, which: "settlement" | "witness" = "settlement"): SearchShortfall | undefined {
   const { anchor, fromBlock, toBlock } = result;
-  const window = BigInt(expectation.logWindowBlocks);
+  // 見届けの探索は、頼んだ広い幅を覆っていること（狭い範囲の答えを、完全と受けない）。
+  const window = BigInt(which === "witness" ? expectation.witnessLogWindowBlocks : expectation.logWindowBlocks);
   const required = toBlock > window ? toBlock - window : 0n;
   if (toBlock !== anchor.number || fromBlock > required) return "range_short";
   const seen = new Map<string, string>();
@@ -798,8 +804,10 @@ async function witnessReconciliationAt(
     if (one.class === "X") return halt(transaction, one.break);
     seen.push(one);
   }
-  // 探索も `F` に固定する（範囲の終わり = `F`）。
-  const search = await reader.searchAuthorizationEvents({ binding: bindingOf(expectation), deadlineAt, pin });
+  // 探索も `F` に固定する（範囲の終わり = `F`）。幅は、見届け（呼ぶ側の固定が無い）だけ、見届けの幅（`witnessLogWindowBlocks`。P-T13b の 3d）。
+  // 返金の送信の側の読み取り（受信の側の anchor を固定に渡す）は、今までどおり `logWindowBlocks`（返金の成り立つ範囲を変えない）。
+  const searchWindow: "settlement" | "witness" = pinned === undefined ? "witness" : "settlement";
+  const search = await reader.searchAuthorizationEvents({ binding: bindingOf(expectation), deadlineAt, pin, window: searchWindow });
   const fresh = [...new Set(search.hints.map((hint) => hint.transaction).filter((hash) => typeof hash === "string" && HASH32.test(hash)))].filter((hash) => !known.includes(hash));
   if (fresh.length > MAX_SEARCH_CANDIDATES) return pending("too_many_candidates");
   if (known.length + fresh.length > MAX_WITNESS_TRANSACTIONS) return pending("too_many_transactions");
@@ -809,7 +817,7 @@ async function witnessReconciliationAt(
     seen.push(one);
   }
   // 探索の完全さは 1 度だけ計算する: 完全と答え、`F` に固定した範囲（終わりが `F` の番号・hash）で、範囲と手がかりの確かめが通ること。
-  const searchGap: Extract<WitnessOutcome, { kind: "pending" }>["reason"] | undefined = !search.complete ? search.reason : !atPin(search.anchor) ? "reads_disagree" : shortfallOfComplete(search, expectation);
+  const searchGap: Extract<WitnessOutcome, { kind: "pending" }>["reason"] | undefined = !search.complete ? search.reason : !atPin(search.anchor) ? "reads_disagree" : shortfallOfComplete(search, expectation, searchWindow);
   // 判断の順（P-T5a の完全さの順）: X（上で返した）→ 探索の不完全・範囲の不足 → まだの候補（d）→ 食い違い（a）→ 使用・取り消しの数 → 決める。
   if (searchGap !== undefined) return pending(searchGap);
   // 観測の全体（知っている取引と探索の手がかり。取引の hash で重複なし）での、この nonce の成功した使用 U と成功した取り消し C。

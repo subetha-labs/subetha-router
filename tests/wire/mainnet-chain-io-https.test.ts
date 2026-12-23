@@ -707,7 +707,8 @@ describe.each(SHAPES)("本物の chain の読み取りと SDK の verify: %s", (
           blockSkewToleranceSeconds: 30,
           logWindowBlocks: 2_000,
           logChunkBlocks: 500,
-          maxAncestryBlocks: 64,
+          witnessLogWindowBlocks: 12_000,
+          maxAncestryBlocks: 4,
           expectedImplementation: shape.usdc.expectedImplementation.toLowerCase(),
         },
         shape,
@@ -725,7 +726,7 @@ describe.each(SHAPES)("本物の chain の読み取りと SDK の verify: %s", (
       w.evidenceFront.mode = "status_500";
       try {
         const reader = new EvmEvidenceReader({
-          config: { network: shape.network, confirmations: 20, pollMs: 500, budgetMs: 30_000, searchReserveMs: 8_000, rpcTimeoutMs: 5_000, blockSkewToleranceSeconds: 30, logWindowBlocks: 2_000, logChunkBlocks: 500, maxAncestryBlocks: 64, expectedImplementation: shape.usdc.expectedImplementation.toLowerCase() },
+          config: { network: shape.network, confirmations: 20, pollMs: 500, budgetMs: 30_000, searchReserveMs: 8_000, rpcTimeoutMs: 5_000, blockSkewToleranceSeconds: 30, logWindowBlocks: 2_000, logChunkBlocks: 500, witnessLogWindowBlocks: 12_000, maxAncestryBlocks: 4, expectedImplementation: shape.usdc.expectedImplementation.toLowerCase() },
           shape,
           transport: httpsEvidenceRpcTransport(w.evidenceTransport),
         });

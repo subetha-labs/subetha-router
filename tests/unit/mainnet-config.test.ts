@@ -260,7 +260,24 @@ describe("設計 §1.1 の表の各行（1 行だけを破る）", () => {
   test("6. 受信の証拠の設定は必須", () => expectRow((raw) => { delete raw.document["x402"]["inboundEvidence"]; }, /mainnet shape requires exactly x402\.inboundEvidence\["eip155:8453"\]/));
   test("6. 受信の証拠の設定の欄の形", () => expectRow((raw) => { raw.document["x402"]["inboundEvidence"][MAINNET_NETWORK]["pollMs"] = 0; }, /mainnet shape: x402\.inboundEvidence\.pollMs must be a positive integer/));
   test("6. 受信の証拠: searchReserveMs < budgetMs", () => expectRow((raw) => { raw.document["x402"]["inboundEvidence"][MAINNET_NETWORK]["searchReserveMs"] = 30_000; }, /searchReserveMs must be less than budgetMs/));
-  test("6. 受信の証拠: maxAncestryBlocks ≥ confirmations − 1", () => expectRow((raw) => { raw.document["x402"]["inboundEvidence"][MAINNET_NETWORK]["maxAncestryBlocks"] = 18; }, /maxAncestryBlocks must be at least confirmations - 1/));
+  test("6. 受信の証拠: maxAncestryBlocks は確認の深さより小さくてよい（深い祖先は履歴の contract で読む。P-T13b の 3b）。上限は 64", () => {
+    for (const depth of [1, 4, 18, 64]) {
+      const raw: Raw = validMainnetRaw();
+      raw.document["x402"]["inboundEvidence"][MAINNET_NETWORK]["maxAncestryBlocks"] = depth;
+      expect(load(raw)).toMatchObject({ inboundEvidence: { maxAncestryBlocks: depth } });
+    }
+    expectRow((raw) => { raw.document["x402"]["inboundEvidence"][MAINNET_NETWORK]["maxAncestryBlocks"] = 65; }, /maxAncestryBlocks must be at most 64/);
+    expectRow((raw) => { raw.document["x402"]["inboundEvidence"][MAINNET_NETWORK]["maxAncestryBlocks"] = 0; }, /maxAncestryBlocks must be a positive integer/);
+  });
+  test("6. 受信の証拠: witnessLogWindowBlocks は必須で、logWindowBlocks 以上、探索の回数は 32 回まで", () => {
+    expect(load(validMainnetRaw())).toMatchObject({ inboundEvidence: { witnessLogWindowBlocks: 12_000, logWindowBlocks: 2_000, maxAncestryBlocks: 4 } });
+    expectRow((raw) => { delete raw.document["x402"]["inboundEvidence"][MAINNET_NETWORK]["witnessLogWindowBlocks"]; }, /witnessLogWindowBlocks must be a positive integer/);
+    expectRow((raw) => { raw.document["x402"]["inboundEvidence"][MAINNET_NETWORK]["witnessLogWindowBlocks"] = 1_999; }, /witnessLogWindowBlocks must be at least logWindowBlocks/);
+    expectRow((raw) => { raw.document["x402"]["inboundEvidence"][MAINNET_NETWORK]["witnessLogWindowBlocks"] = 16_000; }, /witnessLogWindowBlocks needs more than 32 log reads/);
+    const edge: Raw = validMainnetRaw();
+    edge.document["x402"]["inboundEvidence"][MAINNET_NETWORK]["witnessLogWindowBlocks"] = 15_999;
+    expect(load(edge)).toMatchObject({ inboundEvidence: { witnessLogWindowBlocks: 15_999 } });
+  });
   test("6. 受信の証拠: expectedImplementation は承認した USDC の実装", () =>
     expectRow((raw) => { raw.document["x402"]["inboundEvidence"][MAINNET_NETWORK]["expectedImplementation"] = "0x" + "12".repeat(20); }, /expectedImplementation must be the approved USDC implementation/));
   test("6. 受信の証拠: expectedImplementation は境界で小文字に揃う（記録の型が小文字を求める）", () => {

@@ -19,7 +19,7 @@ import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 
-import { httpsEvidenceRpcTransport } from "../../src/adapters/chain/evm-evidence-https.js";
+import { EVIDENCE_HTTPS_LIMITS, httpsEvidenceRpcTransport } from "../../src/adapters/chain/evm-evidence-https.js";
 import { EvmEvidenceReader } from "../../src/adapters/chain/evm-evidence-reader.js";
 import { createHttpsJsonRpcTransport, RPC_CONNECTION_REUSE } from "../../src/adapters/chain/https-json-rpc.js";
 import { nodeDurableFs, writeCheckpointDurably } from "../../src/core/journal.js";
@@ -199,7 +199,7 @@ function routerPlanOf(parts: ChildParts): LiveRouterChildPlan {
   assertKey("router", parts, env[ROUTER_KEY_ENV], scope.addresses.routerSigner);
   // (6) transport: 証拠の RPC（https。b3 の部品）。
   const raw = (document!["x402"] as { inboundEvidence: Record<string, Record<string, unknown>> }).inboundEvidence[shape.network]!;
-  const rpc = createHttpsJsonRpcTransport({ url: env[shape.evidenceRpcUrlEnv] ?? "", guarded: reusingGuardedFor(parts), context: { operation: "live_evidence_rpc" }, deadlineMs: LIVE_RPC_DEADLINE_MS, maxResponseBytes: LIVE_RPC_MAX_RESPONSE_BYTES });
+  const rpc = createHttpsJsonRpcTransport({ url: env[shape.evidenceRpcUrlEnv] ?? "", guarded: reusingGuardedFor(parts), context: { operation: "live_evidence_rpc" }, ...EVIDENCE_HTTPS_LIMITS });
   const reader = new EvmEvidenceReader({
     config: {
       network: shape.network,
@@ -211,6 +211,7 @@ function routerPlanOf(parts: ChildParts): LiveRouterChildPlan {
       blockSkewToleranceSeconds: Number(raw["blockSkewToleranceSeconds"]),
       logWindowBlocks: Number(raw["logWindowBlocks"]),
       logChunkBlocks: Number(raw["logChunkBlocks"]),
+      witnessLogWindowBlocks: Number(raw["witnessLogWindowBlocks"]),
       maxAncestryBlocks: Number(raw["maxAncestryBlocks"]),
       expectedImplementation: String(raw["expectedImplementation"]).toLowerCase(),
     },

@@ -298,7 +298,7 @@ async function build(world: World, config: MainnetRuntimeConfig, journal: Mainne
     evidence: {
       reader,
       deploymentId: config.router.deploymentId,
-      settings: { confirmations: e.confirmations, logWindowBlocks: e.logWindowBlocks, pollMs: e.pollMs, budgetMs: e.budgetMs, searchReserveMs: e.searchReserveMs, expectedImplementation: e.expectedImplementation },
+      settings: { confirmations: e.confirmations, logWindowBlocks: e.logWindowBlocks, witnessLogWindowBlocks: e.witnessLogWindowBlocks, pollMs: e.pollMs, budgetMs: e.budgetMs, searchReserveMs: e.searchReserveMs, expectedImplementation: e.expectedImplementation },
       monotonicNow: () => world.clock.ms,
       sleep: async (ms: number) => {
         world.clock.ms += ms;
@@ -895,6 +895,26 @@ describe("送信の側も Router が読む", () => {
     const result = await rig.core.planRefund!(requestOf(rig, { tx, to: fromOf(1), amount: "103000", extra: claim }), envOf(rig));
     expect(result).toMatchObject({ ok: false, code: "outbound_used" });
     expect(planned(rig)).toHaveLength(0);
+  });
+
+  test("返金の読み取りの探索の幅は変えない（P-T13b の 3d は見届けだけ）: 2,000 block より古い取り消しは、見届けの幅（12,000）の内でも、返金では放さない", async () => {
+    const old = await signedNotIssued(await start(), 1);
+    expect([old.rig.config.inboundEvidence.logWindowBlocks, old.rig.config.inboundEvidence.witnessLogWindowBlocks]).toEqual([2_000, 12_000]);
+    const cancelOnly: StubTx = { hash: hashOf("tx:cancel-only-old"), status: "0x1", logs: [canceledLog(old.outbound.from.toLowerCase(), old.outbound.nonce.toLowerCase())], marksUsed: [[old.outbound.from.toLowerCase(), old.outbound.nonce.toLowerCase()]] };
+    // 取り消しは、確定の block より 2,100 block 以上前（返金の探索の範囲の外、見届けの幅の内）。
+    include(old.rig.world, cancelOnly, 2_100);
+    const windows: unknown[] = [];
+    const seen = old.rig.reader.searchAuthorizationEvents.bind(old.rig.reader);
+    (old.rig.reader as { searchAuthorizationEvents: EvidenceReader["searchAuthorizationEvents"] }).searchAuthorizationEvents = async (request) => {
+      windows.push(request.window);
+      return seen(request);
+    };
+    expect(await old.rig.core.planRefund!(requestOf(old.rig, { tx: old.tx, to: fromOf(1), amount: "103000" }), envOf(old.rig))).toMatchObject({ ok: false });
+    expect(planned(old.rig)).toHaveLength(0);
+    // 返金の読み取りは、見届けの幅を頼まない。
+    expect(windows.length).toBeGreaterThan(0);
+    expect(windows).not.toContain("witness");
+    // 対照: 同じ取り消しが範囲の内（25 block 前）なら放す（下の試験）。
   });
 
   test("上流用の署名の取り消し: 送金の log が無ければ放す。取り消しの取引に送金の log があれば放さない", async () => {

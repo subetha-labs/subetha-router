@@ -2506,7 +2506,7 @@ export async function openMainnetRouter(
     evidence = {
       reader: injected.reader,
       deploymentId: config.router.deploymentId,
-      settings: { confirmations: e.confirmations, logWindowBlocks: e.logWindowBlocks, pollMs: e.pollMs, budgetMs: e.budgetMs, searchReserveMs: e.searchReserveMs, expectedImplementation: e.expectedImplementation },
+      settings: { confirmations: e.confirmations, logWindowBlocks: e.logWindowBlocks, witnessLogWindowBlocks: e.witnessLogWindowBlocks, pollMs: e.pollMs, budgetMs: e.budgetMs, searchReserveMs: e.searchReserveMs, expectedImplementation: e.expectedImplementation },
       monotonicNow: injected.monotonicNow,
       ...(injected.sleep === undefined ? {} : { sleep: injected.sleep }),
       ...(injected.witness === undefined ? {} : { witness: injected.witness }),

@@ -47,6 +47,7 @@ const reader = new EvmEvidenceReader({
     blockSkewToleranceSeconds: Number(raw["blockSkewToleranceSeconds"]),
     logWindowBlocks: Number(raw["logWindowBlocks"]),
     logChunkBlocks: Number(raw["logChunkBlocks"]),
+    witnessLogWindowBlocks: Number(raw["witnessLogWindowBlocks"]),
     maxAncestryBlocks: Number(raw["maxAncestryBlocks"]),
     expectedImplementation: String(raw["expectedImplementation"]).toLowerCase(),
   },

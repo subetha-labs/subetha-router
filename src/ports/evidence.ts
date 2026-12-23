@@ -251,6 +251,12 @@ export type SearchIncompleteReason =
   | "anchor_moved"
   | "too_many_hints";
 
+/**
+ * 探索の幅の選び方。`settlement`（既定）は `logWindowBlocks`、`witness` は `witnessLogWindowBlocks`（広い方。**確定の block に固定した探索でだけ**
+ * 受ける: 見届けは、確定の block より「署名の期限までの残り + 見届けの間隔」だけ前の取引を探す）。
+ */
+export type SearchWindow = "settlement" | "witness";
+
 export type SearchResult =
   | { readonly kind: "search"; readonly complete: true; readonly anchor: AnchorBlock; readonly fromBlock: bigint; readonly toBlock: bigint; readonly hints: readonly SearchHint[] }
   | { readonly kind: "search"; readonly complete: false; readonly reason: SearchIncompleteReason; readonly hints: readonly SearchHint[] };
@@ -329,8 +335,12 @@ export interface EvidenceReader {
    * `observeTransaction`・`searchAuthorizationEvents` の `pin` も同じ決まり）。
    */
   readAuthorizationState(request: { readonly binding: AuthorizationBinding; readonly anchor: AnchorKind; readonly deadlineAt: number; readonly pin?: BlockRef }): Promise<AuthorizationStateResult>;
-  /** 載り直しの探索（探す検索。結果は手がかりだけ）。範囲は `[latest − logWindowBlocks, latest]` を `logChunkBlocks` ごとに番号の小さい順。 */
-  searchAuthorizationEvents(request: { readonly binding: AuthorizationBinding; readonly deadlineAt: number; readonly pin?: BlockRef }): Promise<SearchResult>;
+  /**
+   * 載り直しの探索（探す検索。結果は手がかりだけ）。範囲は `[latest − logWindowBlocks, latest]` を `logChunkBlocks` ごとに番号の小さい順。
+   * `pin` があり `window` が無い（または `"settlement"`）時の範囲は `[pin − logWindowBlocks, pin]`（取り込みの外れの確かめ・返金の読み取り）。
+   * `window: "witness"` は `pin` がある時だけ（範囲は `[pin − witnessLogWindowBlocks, pin]`。`pin` の無い呼び出しは投げる）。
+   */
+  searchAuthorizationEvents(request: { readonly binding: AuthorizationBinding; readonly deadlineAt: number; readonly pin?: BlockRef; readonly window?: SearchWindow }): Promise<SearchResult>;
   /**
    * 固定した確定の block（`pin`）の下で、高さ `number` の正規の block（番号と hash）を読む。block は `pin` の祖先であることを確かめる（近ければ
    * 親を辿り、遠ければ履歴の contract）。記録した取り込みが正規でなくなったことの、積極的な証拠に使う（設計 §2.4 (A) の外れ）。
