@@ -349,6 +349,10 @@ export function originPinnedTransport(inner: GuardedTransport, allowed: Readonly
     report: inner.report,
     allowLoopback: inner.allowLoopback,
     boundsDns: inner.boundsDns,
+    // 中の transport が接続を使い回すかどうかと、閉じる口を、そのまま外に見せる（包んだことで「毎回新しい接続」に見えると、送信を使い回しの
+    // 接続で出さない決まり（P-T13b の 2a）の判定を誤らせる）。中の transport が持つ値を、そのまま渡すだけ。
+    ...(inner.reusesConnections === undefined ? {} : { reusesConnections: inner.reusesConnections }),
+    ...(inner.close === undefined ? {} : { close: inner.close }),
   };
 }
 

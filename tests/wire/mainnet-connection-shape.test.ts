@@ -258,6 +258,11 @@ describe("接続の使い回しでも: 転送を追わない・宛先の固定�
     const inner = reusing(events);
     expect(inner.reusesConnections).toBe(true);
     const transport = originPinnedTransport(inner, new Set([facilitator.origin]), (event) => void events.push(event));
+    // 包んでも、接続を使い回す transport であることと、閉じる口は、そのまま見える（送信を使い回しの接続で出さない判定が、包みで誤らない）。
+    expect(transport.reusesConnections).toBe(true);
+    expect(transport.close).toBe(inner.close);
+    const plain = mainnetFacilitatorTransportOf(facilitator.origin, {}, () => {});
+    expect("reusesConnections" in plain ? plain.reusesConnections : false).toBe(false);
     const post = (url: string) => transport.fetch(url, { method: "POST", headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" }, body: "{}" }, { operation: "inbound_verify" });
     // 温める: 2 回の要求が、1 本の接続で届く。
     for (const path of ["/verify", "/settle"]) {
