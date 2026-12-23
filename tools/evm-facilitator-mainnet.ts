@@ -252,13 +252,27 @@ function boolWordOf(answer: unknown): boolean {
 async function readFeeForm(call: (to: string, data: string, block: unknown) => Promise<unknown>, block: unknown): Promise<MainnetFeeForm> {
   const oracle = MAINNET_GAS_PRICE_ORACLE.toLowerCase();
   const l1Block = MAINNET_L1_BLOCK.toLowerCase();
-  // 1 つずつ順に読む（読む順を決まったものにする）。
-  const ecotone = boolWordOf(await call(oracle, FEE_SELECTORS.isEcotone, block));
-  const fjord = boolWordOf(await call(oracle, FEE_SELECTORS.isFjord, block));
-  const isthmus = boolWordOf(await call(oracle, FEE_SELECTORS.isIsthmus, block));
-  const jovian = boolWordOf(await call(oracle, FEE_SELECTORS.isJovian, block));
-  const operatorFeeScalar = uintWordOf(await call(l1Block, FEE_SELECTORS.operatorFeeScalar, block), 32);
-  const operatorFeeConstant = uintWordOf(await call(l1Block, FEE_SELECTORS.operatorFeeConstant, block), 64);
+  // 6 つを同時に読む（P-T13b の 2b）。どれも同じ block の hash に固定した読み取りなので、順に待つ必要が無い。出す順は決まったまま（下の並びの順）で、
+  // 同時に出る要求はこの 6 つだけ。**出した読み取りが全て終わるまで待つ**（1 つが先に落ちても、残りを置き去りにして返らない:
+  // 呼ぶ側の期限と、停止の時の数え方は、この 1 つの読み取りが覆う）。1 つでも読めない・形が違えば、全体を投げる（それぞれの検査は今までと同じ）。
+  const settled = await Promise.allSettled([
+    call(oracle, FEE_SELECTORS.isEcotone, block),
+    call(oracle, FEE_SELECTORS.isFjord, block),
+    call(oracle, FEE_SELECTORS.isIsthmus, block),
+    call(oracle, FEE_SELECTORS.isJovian, block),
+    call(l1Block, FEE_SELECTORS.operatorFeeScalar, block),
+    call(l1Block, FEE_SELECTORS.operatorFeeConstant, block),
+  ]);
+  const [a, b, c, d, e, f] = settled.map((result) => {
+    if (result.status === "rejected") throw new Error("fee form read failed");
+    return result.value;
+  });
+  const ecotone = boolWordOf(a);
+  const fjord = boolWordOf(b);
+  const isthmus = boolWordOf(c);
+  const jovian = boolWordOf(d);
+  const operatorFeeScalar = uintWordOf(e, 32);
+  const operatorFeeConstant = uintWordOf(f, 64);
   return Object.freeze({ ecotone, fjord, isthmus, jovian, operatorFeeScalar, operatorFeeConstant });
 }
 
@@ -303,11 +317,14 @@ function mainnetGasReadsOf(
       const head = headOf(await call("eth_getBlockByNumber", ["latest", false]));
       checkFresh(head, clock);
       const at = { blockHash: head.hash };
-      const form = await readFeeForm(ethCall, at).catch(() => undefined);
+      // 形の 6 つと L1 の上限の口の 7 つを、同じ頭の hash に固定して同時に読む（P-T13b の 2b。頭を読んで確かめた後）。読めない欄は欠けたまま返す。
       const data = `${FEE_SELECTORS.getL1FeeUpperBound}${txBytes.toString(16).padStart(64, "0")}`;
-      const l1UpperBoundWei = await ethCall(MAINNET_GAS_PRICE_ORACLE.toLowerCase(), data, at)
-        .then((answer) => uintWordOf(answer, 256))
-        .catch(() => undefined);
+      const [form, l1UpperBoundWei] = await Promise.all([
+        readFeeForm(ethCall, at).catch(() => undefined),
+        ethCall(MAINNET_GAS_PRICE_ORACLE.toLowerCase(), data, at)
+          .then((answer) => uintWordOf(answer, 256))
+          .catch(() => undefined),
+      ]);
       // 頭の時刻も返す: 核が送る口の直前にもう一度古さを確かめる（読み取りに時間がかかっても: Codex R5 should-fix (a)）。
       return { form, l1UpperBoundWei, headTimestampSeconds: head.timestamp };
     },

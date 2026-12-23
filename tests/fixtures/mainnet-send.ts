@@ -60,7 +60,7 @@ export interface Reads {
   readonly io: MainnetChainReads;
   readonly calls: string[];
   estimate: bigint | "fail";
-  fees: { maxFeePerGas: bigint; maxPriorityFeePerGas: bigint } | "fail";
+  fees: { maxFeePerGas: bigint; maxPriorityFeePerGas: bigint; baseFeePerGas?: bigint } | "fail";
   balance: bigint | "fail";
   used: boolean;
   /** `AuthorizationUsed` の log の答え（reader の `authorizationUsedLogs`）。 */

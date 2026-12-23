@@ -21,7 +21,7 @@ import path from "node:path";
 
 import { httpsEvidenceRpcTransport } from "../../src/adapters/chain/evm-evidence-https.js";
 import { EvmEvidenceReader } from "../../src/adapters/chain/evm-evidence-reader.js";
-import { createHttpsJsonRpcTransport } from "../../src/adapters/chain/https-json-rpc.js";
+import { createHttpsJsonRpcTransport, RPC_CONNECTION_REUSE } from "../../src/adapters/chain/https-json-rpc.js";
 import { nodeDurableFs, writeCheckpointDurably } from "../../src/core/journal.js";
 import type { DeploymentConstants } from "../../src/deployment-constants.js";
 import type { DynamicTransportHooks, RouterCapabilities } from "../../src/main.js";
@@ -168,6 +168,16 @@ function guardedFor(parts: ChildParts): GuardedTransport {
   return createGuardedTransport({ ...(parts.hooks ?? {}), allowLoopback: false, report: () => {}, dns: { timeoutMs: 3_000, maxInFlight: 8 } });
 }
 
+/**
+ * RPC の読み取りの transport: 同じ守りのまま、接続を使い回す（P-T13b の 2a）。新しい接続を作るたびに宛先を判定し、自動の再送はしない。
+ * 送信（`eth_sendRawTransaction`）は、これでは出さない（`guardedFor` の、要求ごとに新しい接続の transport で出す）。
+ * facilitator の 1 件の準備は、読み取りを同時に 9 つまで出す。使い回しの道は、同時に張る接続が 1 回の名前解決を分け合うので、名前解決の
+ * 同時の上限（8）に当たらない。**読み取りを、使い回さない transport に戻す時は、この上限を 9 以上にすること**（足りないと、準備が断る側に倒れる）。
+ */
+function reusingGuardedFor(parts: ChildParts): GuardedTransport {
+  return createGuardedTransport({ ...(parts.hooks ?? {}), allowLoopback: false, report: () => {}, dns: { timeoutMs: 3_000, maxInFlight: 8 }, reuse: RPC_CONNECTION_REUSE });
+}
+
 function notePid(env: Env, role: string): void {
   const file = env[LIVE_ENV.pids];
   if (file !== undefined && file !== "") appendFileSync(file, `${role} ${String(process.pid)}\n`);
@@ -189,7 +199,7 @@ function routerPlanOf(parts: ChildParts): LiveRouterChildPlan {
   assertKey("router", parts, env[ROUTER_KEY_ENV], scope.addresses.routerSigner);
   // (6) transport: 証拠の RPC（https。b3 の部品）。
   const raw = (document!["x402"] as { inboundEvidence: Record<string, Record<string, unknown>> }).inboundEvidence[shape.network]!;
-  const rpc = createHttpsJsonRpcTransport({ url: env[shape.evidenceRpcUrlEnv] ?? "", guarded: guardedFor(parts), context: { operation: "live_evidence_rpc" }, deadlineMs: LIVE_RPC_DEADLINE_MS, maxResponseBytes: LIVE_RPC_MAX_RESPONSE_BYTES });
+  const rpc = createHttpsJsonRpcTransport({ url: env[shape.evidenceRpcUrlEnv] ?? "", guarded: reusingGuardedFor(parts), context: { operation: "live_evidence_rpc" }, deadlineMs: LIVE_RPC_DEADLINE_MS, maxResponseBytes: LIVE_RPC_MAX_RESPONSE_BYTES });
   const reader = new EvmEvidenceReader({
     config: {
       network: shape.network,
@@ -257,7 +267,9 @@ function facilitatorOptionsOf(parts: ChildParts, out: CliOutput): LiveFacilitato
   if (rangeRaw !== undefined && rangeRaw !== "" && !/^[1-9][0-9]{0,4}$/.test(rangeRaw)) throw new LiveRefusal("transports", "max_log_range");
   const maxLogRange = rangeRaw === undefined || rangeRaw === "" ? LIVE_DEFAULT_MAX_LOG_RANGE : BigInt(rangeRaw);
   // (6) transport: 送信の RPC（https。b3 の部品）。URL は、範囲の送信用の事業者の host であることを (3) で確かめてある。
-  const guarded = guardedFor(parts);
+  // 読み取りは接続を使い回し、送信は要求ごとに新しい接続で出す（P-T13b の 2a）。
+  const guarded = reusingGuardedFor(parts);
+  const guardedForSend = guardedFor(parts);
   mkdirSync(path.dirname(journalFile), { recursive: true, mode: 0o700 });
   const initial = env[F.initialFundedWei];
   const eventsFile = env[LIVE_ENV.events];
@@ -266,7 +278,7 @@ function facilitatorOptionsOf(parts: ChildParts, out: CliOutput): LiveFacilitato
     constants: bundle,
     env,
     // 送信（`eth_sendRawTransaction`）は、親の出した許しを 1 つ使ってから（`permit.ts`）。
-    transportOf: (rpcUrl) => permitGatedTransport(createHttpsJsonRpcTransport({ url: rpcUrl, guarded, context: { operation: "live_send_rpc" }, deadlineMs: LIVE_RPC_DEADLINE_MS, maxResponseBytes: LIVE_RPC_MAX_RESPONSE_BYTES }), permits, { ...sendFixedOf(scope, bundle.mainnetShape!.usdc.asset), l1ReserveWei: MAINNET_L1_FEE_RESERVE_MAX_WEI.toString() }),
+    transportOf: (rpcUrl) => permitGatedTransport(createHttpsJsonRpcTransport({ url: rpcUrl, guarded, guardedForSend, context: { operation: "live_send_rpc" }, deadlineMs: LIVE_RPC_DEADLINE_MS, maxResponseBytes: LIVE_RPC_MAX_RESPONSE_BYTES }), permits, { ...sendFixedOf(scope, bundle.mainnetShape!.usdc.asset), l1ReserveWei: MAINNET_L1_FEE_RESERVE_MAX_WEI.toString() }),
     chainIoOf: mainnetChainIoOf({ maxLogRange }),
     journal: createFileJournal(journalFile, undefined, { mainnetNetwork: bundle.mainnetShape!.network }),
     lock: () => acquireFacilitatorLock(facilitatorLockPathOf(journalFile)),

@@ -542,12 +542,13 @@ describe.each(SHAPES)("本物の chain の読み取りと SDK の verify: %s", (
       w.front.baseFeePerGas = 5_000_000n;
       w.front.priorityFeePerGas = 1_000_000n;
       const before = w.front.requests();
-      expect(await io.reader.feesPerGas()).toEqual({ maxFeePerGas: 7_000_000n, maxPriorityFeePerGas: 1_000_000n });
+      // 基本料そのもの（余裕を掛ける前）も返す（P-T13b の 2d）。
+      expect(await io.reader.feesPerGas()).toEqual({ maxFeePerGas: 7_000_000n, maxPriorityFeePerGas: 1_000_000n, baseFeePerGas: 5_000_000n });
       expect(w.front.requests() - before).toBe(2);
       expect(w.front.methods.slice(-2)).toEqual(["eth_getBlockByNumber", "eth_maxPriorityFeePerGas"]);
       w.front.baseFeePerGas = 17_000_000n;
       w.front.priorityFeePerGas = 3n;
-      expect(await io.reader.feesPerGas()).toEqual({ maxFeePerGas: 20_400_003n, maxPriorityFeePerGas: 3n });
+      expect(await io.reader.feesPerGas()).toEqual({ maxFeePerGas: 20_400_003n, maxPriorityFeePerGas: 3n, baseFeePerGas: 17_000_000n });
       w.front.baseFeePerGas = 5_000_000n;
       w.front.priorityFeePerGas = 1_000_000n;
     });

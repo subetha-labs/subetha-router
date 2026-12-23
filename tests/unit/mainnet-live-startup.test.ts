@@ -13,6 +13,7 @@ import path from "node:path";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
+import { RPC_CONNECTION_REUSE } from "../../src/adapters/chain/https-json-rpc.js";
 import { PRODUCTION_DEPLOYMENT_CONSTANTS, type DeploymentConstants } from "../../src/deployment-constants.js";
 import type { GuardedTransportOptions } from "../../src/net/guarded-fetch.js";
 import { MAINNET_FACILITATOR_ENV } from "../../src/shared/self-facilitator.js";
@@ -1259,14 +1260,19 @@ describe("子も自分で拒む（`child.ts` の合成の道）: 鍵の env を�
       expect(world.transports).toEqual([]);
     });
 
-    test("対照（差し込んだ「承認済み」の記録、入口が数の記録を持つ）: transport を 1 つ作る。loopback を許さず、名前解決に期限がある。署名と送信の口は、許しの検査でくるまれている", async () => {
+    test("対照（差し込んだ「承認済み」の記録、入口が数の記録を持つ）: transport は、読み取り用（接続を使い回す）を 1 つ、facilitator は送信用（使い回さない）をもう 1 つ。どれも loopback を許さず、名前解決に期限がある。署名と送信の口は、許しの検査でくるまれている", async () => {
       const world = childWorld(role);
       const result = run(role, world);
-      expect(world.transports).toHaveLength(1);
-      const options = world.transports[0]!;
-      expect(options.allowLoopback).toBe(false);
-      expect(options.dns).toEqual({ timeoutMs: 3_000, maxInFlight: 8 });
-      expect(typeof options.dialForTest).toBe("function");
+      // Router の子は証拠の読み取りだけ。facilitator の子は、読み取りと、送信（`eth_sendRawTransaction`）の 2 つ（P-T13b の 2a）。
+      expect(world.transports).toHaveLength(routerOnly ? 1 : 2);
+      for (const options of world.transports) {
+        expect(options.allowLoopback).toBe(false);
+        expect(options.dns).toEqual({ timeoutMs: 3_000, maxInFlight: 8 });
+        expect(typeof options.dialForTest).toBe("function");
+        expect(options.admit).toBeUndefined();
+      }
+      expect(world.transports.map((options) => options.reuse)).toEqual(routerOnly ? [RPC_CONNECTION_REUSE] : [RPC_CONNECTION_REUSE, undefined]);
+      expect(RPC_CONNECTION_REUSE).toEqual({ maxAgeMs: 60_000, keepAliveMs: 4_000, maxConnectionsPerOrigin: 12 });
       if (routerOnly) {
         const capabilities = (result as { capabilities: Record<string, any> }).capabilities;
         expect(capabilities["mainnetEvidence"]).toBeDefined();

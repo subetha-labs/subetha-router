@@ -50,6 +50,7 @@ import {
   world,
   type World,
 } from "../fixtures/mainnet-send.js";
+import { SELECTORS } from "../fixtures/mainnet-gas-oracle.js";
 
 /** 既定の receipt の実費（gas 80,000 × 5,000,000 wei + L1 1,000,000 wei）。 */
 const COST = 80_000n * 5_000_000n + 1_000_000n;
@@ -338,6 +339,81 @@ describe("readiness changes during write: 控えを書いた後に読み直し�
     expect(rowsOf(w, "aborted_before_send").length).toBe(1);
   });
 
+  /** 基本料 `base` と優先分 `tip` の見積もり（本物の読み取りと同じ式: 基本料 × 1.2 + 優先分。基本料そのものも返す）。 */
+  const feesOf = (base: bigint, tip: bigint, withBase = true): { maxFeePerGas: bigint; maxPriorityFeePerGas: bigint; baseFeePerGas?: bigint } => ({
+    maxFeePerGas: (base * 12n) / 10n + tip,
+    maxPriorityFeePerGas: tip,
+    ...(withBase ? { baseFeePerGas: base } : {}),
+  });
+  // 署名した値: 基本料 7,500,000、優先分 1,000 → `maxFeePerGas` 9,001,000。
+  const SIGNED = feesOf(7_500_000n, 1_000n);
+
+  test("基本料が、署名した値段の内で上がった（基本料 + 優先分 ≤ 署名した `maxFeePerGas`）→ 署名した取引をそのまま 1 回送る", async () => {
+    const w = world();
+    w.r.fees = SIGNED;
+    const f = await run(w);
+    w.copy.onWrite = (cp) => {
+      // 読み直しの見積もり（9,601,000）は署名した値（9,001,000）を越えるが、基本料 + 優先分（8,001,000）は内。
+      if (cp.seq === 1) w.r.fees = feesOf(8_000_000n, 1_000n);
+    };
+    const reply = await f.settle(body());
+    expect(reply.status).toBe(200);
+    expect(broadcastsOf(w)).toBe(1);
+    expect(rowsOf(w, "aborted_before_send").length).toBe(0);
+    // 送った取引と意図の行の値段は、署名した時の値のまま（読み直した値で作り直さない）。
+    expect(parseTransaction(w.send.raws[0] as Hex).maxFeePerGas).toBe(SIGNED.maxFeePerGas);
+    expect(intentOf(w)["maxFeePerGas"]).toBe(SIGNED.maxFeePerGas.toString());
+  });
+
+  const refusedRises: Array<[string, (w: World) => void]> = [
+    ["基本料 + 優先分が、署名した値段を越えた", (w) => void (w.r.fees = feesOf(9_000_001n, 1_000n))],
+    ["勧めの優先分が上がり、基本料 + 優先分が署名した値段を越えた", (w) => void (w.r.fees = feesOf(7_500_000n, 1_501_001n))],
+    ["見積もりが上がったが、読み取りが基本料を返さない", (w) => void (w.r.fees = feesOf(8_000_000n, 1_000n, false))],
+    ["基本料が見積もりと合わない（0）", (w) => void (w.r.fees = { ...feesOf(8_000_000n, 1_000n), baseFeePerGas: 0n })],
+    ["L1 の上限が 1 wei でも上がった（L1 の側は今までと同じ厳しさ）", (w) => void (w.oracle.l1UpperBound += 1n)],
+  ];
+  test.each(refusedRises)("%s → 送信 0、`readiness_changed`", async (_label, change) => {
+    const w = world();
+    w.r.fees = SIGNED;
+    const f = await run(w);
+    w.copy.onWrite = (cp) => {
+      if (cp.seq === 1) change(w);
+    };
+    const reply = await f.settle(body());
+    expect(reply).toEqual(failed(503, "network_unavailable"));
+    expect(broadcastsOf(w)).toBe(0);
+    expect(causesOf(w)).toEqual(["readiness_changed"]);
+    expect(rowsOf(w, "aborted_before_send").length).toBe(1);
+  });
+
+  test("勧めの優先分が下がって見積もりは下がったが、基本料が上がり、基本料 + 署名した優先分が署名した値段を越えた → 送信 0（見積もりが下がっても比べる）", async () => {
+    const w = world();
+    // 署名した値: 基本料 5,000,000・優先分 3,000,000 → 9,000,000。
+    w.r.fees = feesOf(5_000_000n, 3_000_000n);
+    const f = await run(w);
+    w.copy.onWrite = (cp) => {
+      // 読み直し: 基本料 7,000,000・優先分 1,000 → 見積もり 8,401,000（下がった）。基本料 + 署名した優先分 = 10,000,000 > 9,000,000。
+      if (cp.seq === 1) w.r.fees = feesOf(7_000_000n, 1_000n);
+    };
+    expect(await f.settle(body())).toEqual(failed(503, "network_unavailable"));
+    expect(broadcastsOf(w)).toBe(0);
+    expect(causesOf(w)).toEqual(["readiness_changed"]);
+  });
+
+  test("見積もりの式と合わない基本料（正の値）では、送る範囲は広がらない: 見積もりが越えていれば送信 0", async () => {
+    for (const base of [1n, 7_999_999n, 8_000_001n]) {
+      const w = world();
+      w.r.fees = SIGNED;
+      const f = await run(w);
+      w.copy.onWrite = (cp) => {
+        if (cp.seq === 1) w.r.fees = { ...feesOf(8_000_000n, 1_000n), baseFeePerGas: base };
+      };
+      expect(await f.settle(body())).toEqual(failed(503, "network_unavailable"));
+      expect(broadcastsOf(w)).toBe(0);
+      expect(causesOf(w)).toEqual(["readiness_changed"]);
+    }
+  });
+
   test("書いている間に停止を始めた（最後の検査の閉じた状態）→ 送信 0、`aborted_before_send`", async () => {
     const w = world();
     const f = await run(w);
@@ -360,6 +436,142 @@ describe("readiness changes during write: 控えを書いた後に読み直し�
     expect(rowsOf(w, "aborted_before_send").length).toBe(1);
     expect(broadcastsOf(w)).toBe(0);
     expect(reply.status).toBe(503);
+  });
+});
+
+describe("手数料の形の 6 つと L1 の上限の口は、同じ頭の hash に固定して同時に読む（P-T13b の 2b）", () => {
+  /** 手数料の口（`eth_call`）の答えを `delayMs` 遅らせ、同時に答えを待っている数の最大と、要求ごとの記録を取る。 */
+  const slowOracle = (w: World, delayMs: number, o: { readonly l1Immediate?: boolean } = {}): { max: () => number; inFlight: () => number; batches: () => Array<{ read: string; block: unknown }[]> } => {
+    const inner = [...w.stub.overrides];
+    let inFlight = 0;
+    let max = 0;
+    w.stub.overrides.unshift((call) => {
+      if (call.method !== "eth_call") return undefined;
+      let answer;
+      for (const fn of inner) {
+        answer = fn(call);
+        if (answer !== undefined) break;
+      }
+      if (answer === undefined) return undefined;
+      // 読めない口（transport の失敗）は、すぐに落とす。`l1Immediate` なら、L1 の上限の口もすぐに答える。
+      if ("fail" in answer) return answer;
+      const data = (call.params as Array<{ data?: string }>)[0]?.data ?? "";
+      if (o.l1Immediate === true && data.startsWith(SELECTORS.getL1FeeUpperBound)) return answer;
+      inFlight += 1;
+      max = Math.max(max, inFlight);
+      setTimeout(() => void (inFlight -= 1), delayMs);
+      return { delayMs, then: answer };
+    });
+    return {
+      max: () => max,
+      inFlight: () => inFlight,
+      // 1 回の判定の読み取りは 7 つ（形の 6 つ + L1 の上限の口）。
+      batches: () => {
+        const out: Array<{ read: string; block: unknown }[]> = [];
+        for (let i = 0; i < w.oracle.reads.length; i += 7) out.push(w.oracle.reads.slice(i, i + 7));
+        return out;
+      },
+    };
+  };
+
+  test("settle の 2 回の判定（送る前・その場の読み直し）とも、7 つを同時に出す。出す順と block の固定は変わらない", async () => {
+    const w = world();
+    const f = await run(w);
+    w.oracle.reads.length = 0;
+    const slow = slowOracle(w, 40);
+    const reply = await f.settle(body());
+    expect(reply.status).toBe(200);
+    expect(slow.max()).toBe(7);
+    const batches = slow.batches();
+    expect(batches.length).toBe(2);
+    for (const batch of batches) {
+      // 出す順は決まったまま。
+      expect(batch.map((r) => r.read)).toEqual(["isEcotone", "isFjord", "isIsthmus", "isJovian", "operatorFeeScalar", "operatorFeeConstant", "getL1FeeUpperBound"]);
+      // 7 つとも、同じ block の hash に固定（`latest` で読まない）。
+      const blocks = new Set(batch.map((r) => JSON.stringify(r.block)));
+      expect(blocks.size).toBe(1);
+      expect(Object.keys(batch[0]!.block as object)).toEqual(["blockHash"]);
+    }
+  });
+
+  const ALL_READS = ["isEcotone", "isFjord", "isIsthmus", "isJovian", "operatorFeeScalar", "operatorFeeConstant", "getL1FeeUpperBound"] as const;
+  const gasCausesOf = (w: World): unknown[] => w.events.filter((e) => e["event"] === "gas_refused").map((e) => e["cause"]);
+  const causeOf = (read: (typeof ALL_READS)[number]): string => (read === "getL1FeeUpperBound" ? "l1_fee_unreadable" : "l1_form_unreadable");
+
+  test.each(ALL_READS)("同時に読んでも、7 つのそれぞれを検査する: %s だけが読めない → 送らない（その欄の原因で断る）", async (read) => {
+    const w = world();
+    const f = await run(w);
+    slowOracle(w, 10);
+    w.oracle.failing.add(read);
+    const reply = await f.settle(body());
+    expect(reply.status).not.toBe(200);
+    expect(broadcastsOf(w)).toBe(0);
+    expect(rowsOf(w, "submit_intent").length).toBe(0);
+    expect(gasCausesOf(w)).toEqual([causeOf(read)]);
+  });
+
+  test.each(ALL_READS)("%s だけが、形の違う答え（語でない）→ 送らない（その欄の原因で断る）", async (read) => {
+    const w = world();
+    const f = await run(w);
+    slowOracle(w, 10);
+    w.oracle.raw.set(read, "0x1234");
+    const reply = await f.settle(body());
+    expect(reply.status).not.toBe(200);
+    expect(broadcastsOf(w)).toBe(0);
+    expect(gasCausesOf(w)).toEqual([causeOf(read)]);
+  });
+
+  test("真偽でない旗（2）・桁を越える係数も、同時に読んでも断る", async () => {
+    for (const [read, raw] of [
+      ["isFjord", `0x${"0".repeat(63)}2`],
+      ["operatorFeeScalar", `0x${"0".repeat(55)}100000000`],
+    ] as const) {
+      const w = world();
+      const f = await run(w);
+      w.oracle.raw.set(read, raw);
+      expect((await f.settle(body())).status).not.toBe(200);
+      expect(gasCausesOf(w)).toEqual(["l1_form_unreadable"]);
+      expect(broadcastsOf(w)).toBe(0);
+    }
+  });
+
+  test("いくつかが同時に落ちても、捕まえられない拒否を出さない", async () => {
+    const w = world();
+    const f = await run(w);
+    const rejections: unknown[] = [];
+    const onRejection = (reason: unknown): void => void rejections.push(reason);
+    process.on("unhandledRejection", onRejection);
+    try {
+      slowOracle(w, 10);
+      for (const read of ["isEcotone", "isJovian", "operatorFeeConstant", "getL1FeeUpperBound"] as const) w.oracle.failing.add(read);
+      const reply = await f.settle(body());
+      expect(reply.status).not.toBe(200);
+      expect(broadcastsOf(w)).toBe(0);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(rejections).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onRejection);
+    }
+  });
+
+  test("1 つがすぐに落ち、残りが遅れて答える → 出した読み取りが全て終わるまで、判定は返らない（読み取りを置き去りにしない。停止も待つ）", async () => {
+    const w = world();
+    const f = await run(w);
+    // 形の読み取りは 80 ms 遅れ、L1 の上限の口はすぐに答える。`isEcotone` だけ、すぐに落ちる。
+    const slow = slowOracle(w, 80, { l1Immediate: true });
+    w.oracle.failing.add("isEcotone");
+    const started = performance.now();
+    const reply = await f.settle(body());
+    expect(reply.status).not.toBe(200);
+    expect(gasCausesOf(w)).toEqual(["l1_form_unreadable"]);
+    // 断りが返った時に、待っている読み取りは残っていない（遅れた 5 つが終わるまで待った）。
+    expect(slow.inFlight()).toBe(0);
+    expect(slow.max()).toBe(5);
+    expect(performance.now() - started).toBeGreaterThanOrEqual(70);
+    expect(f.created.facilitator.drain.outstanding()).toBe(0);
+    await f.created.close();
+    expect(w.released).toBe(1);
+    expect(broadcastsOf(w)).toBe(0);
   });
 });
 

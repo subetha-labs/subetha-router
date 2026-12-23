@@ -34,6 +34,7 @@ import {
   mainnetGasDecisionOf,
   mainnetGasPolicyOf,
   mainnetL1ReservationOf,
+  readinessWithinSignedOf,
   StartupError,
   TRANSFER_TOPIC,
   type FacilitatorJournal,
@@ -2334,5 +2335,114 @@ describe("使用済みの authorization の照合は送らない道（gas の検
     expect(reply).toEqual({ status: 500, body: { success: false, errorReason: "authorization_used_unmatched", network: NETWORK } });
     expect(h.arrivals()).toBe(0);
     expect(h.broadcasts()).toBe(0);
+  });
+});
+
+/* ═════════════════════════ P-T13b の 4b と 2d: L1 の値上がりを覆う block の数、その場の読み直しの比べ方 */
+
+describe("L1 の値上がりを覆う block の数（P-T13b の 4b）", () => {
+  test("18（origin の遅れ 16 + 取り込みまでの待ち 2）。係数は 9^18/8^18 で、切り上げ", () => {
+    expect(MAINNET_L1_ESCALATION_BLOCKS).toBe(18);
+    // 測った L1 の上限の最大（9,594,475,966 wei）の予約は、L1 の予約の上限（1e12 wei）の内。
+    const reserved = mainnetL1ReservationOf(9_594_475_966n);
+    expect(reserved).toBe((9_594_475_966n * 9n ** 18n + 8n ** 18n - 1n) / 8n ** 18n);
+    expect(reserved).toBeLessThan(MAINNET_L1_FEE_RESERVE_MAX_WEI);
+    expect(reserved).toBeGreaterThan(9_594_475_966n * 8n);
+  });
+});
+
+describe("その場の読み直しの後に、署名した取引を送ってよいか（`readinessWithinSignedOf`。P-T13b の 2d）", () => {
+  const reservationOf = (gasLimit: bigint, maxFeePerGas: bigint, tip: bigint, l1Wei: bigint) => ({
+    gasLimit,
+    maxFeePerGas,
+    maxPriorityFeePerGas: tip,
+    executionWei: gasLimit * maxFeePerGas,
+    l1Wei,
+    totalWei: gasLimit * maxFeePerGas + l1Wei,
+  });
+  const feesOf = (base: bigint, tip: bigint) => ({ maxFeePerGas: (base * 12n) / 10n + tip, maxPriorityFeePerGas: tip, baseFeePerGas: base });
+  // 署名した値: 基本料 7,500,000・優先分 1,000 → 9,001,000。gas 110,000、L1 の予約 1,000,000。
+  const signed = reservationOf(110_000n, 9_001_000n, 1_000n, 1_000_000n);
+  const againOf = (fees: { maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }, l1Wei = signed.l1Wei, gasLimit = signed.gasLimit) => reservationOf(gasLimit, fees.maxFeePerGas, fees.maxPriorityFeePerGas, l1Wei);
+  const base = { spentExcludingOwnWei: 0n, capWei: 10n ** 15n, balanceWei: 10n ** 15n };
+  const check = (fees: Record<string, unknown>, over: Record<string, unknown> = {}): boolean =>
+    readinessWithinSignedOf({ freshFees: fees, again: againOf(fees as never), signed, ...base, ...over } as never);
+
+  test("見積もりが署名した値以下 → 通す（基本料を返さない読み取りでも）", () => {
+    expect(check(feesOf(7_500_000n, 1_000n))).toBe(true);
+    expect(check(feesOf(5_000_000n, 1_000n))).toBe(true);
+    expect(check({ maxFeePerGas: 9_001_000n, maxPriorityFeePerGas: 1_000n })).toBe(true);
+  });
+
+  test("見積もりは越えたが、基本料 + 優先分が署名した値の内 → 通す。境は「ちょうど」まで", () => {
+    expect(check(feesOf(8_000_000n, 1_000n))).toBe(true);
+    // 基本料 + 優先分 = 9,001,000（ちょうど）→ 通す。1 wei 越えれば通さない。
+    expect(check(feesOf(9_000_000n, 1_000n))).toBe(true);
+    expect(check(feesOf(9_000_001n, 1_000n))).toBe(false);
+  });
+
+  test("優先分は、署名した値と読み直した値の大きい方で比べる", () => {
+    // 読み直した優先分が小さい: 署名した優先分（1,000）で比べる。基本料 9,000,500 + 1,000 > 9,001,000 → 通さない。
+    expect(check(feesOf(9_000_500n, 1n))).toBe(false);
+    expect(check(feesOf(9_000_000n, 1n))).toBe(true);
+    // 読み直した優先分が大きい: その値で比べる。
+    expect(check(feesOf(7_500_000n, 1_501_000n))).toBe(true);
+    expect(check(feesOf(7_500_000n, 1_501_001n))).toBe(false);
+  });
+
+  test("見積もりが下がっていても、基本料があれば必ず比べる: 勧めの優先分が下がり、基本料が上がった時は通さない", () => {
+    // 署名した値: 基本料 5,000,000・優先分 3,000,000 → 9,000,000。
+    const high = reservationOf(110_000n, 9_000_000n, 3_000_000n, 1_000_000n);
+    const againFor = (fees: { maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }) => reservationOf(high.gasLimit, fees.maxFeePerGas, fees.maxPriorityFeePerGas, high.l1Wei);
+    // 読み直し: 基本料 7,000,000・優先分 1,000 → 見積もり 8,401,000（下がった）。基本料 + 署名した優先分 = 10,000,000 > 9,000,000。
+    const fresh = feesOf(7_000_000n, 1_000n);
+    expect(fresh.maxFeePerGas).toBeLessThan(high.maxFeePerGas);
+    expect(readinessWithinSignedOf({ freshFees: fresh, again: againFor(fresh), signed: high, ...base })).toBe(false);
+    // 境: 基本料 6,000,000 なら、6,000,000 + 3,000,000 = 9,000,000（ちょうど）で通す。1 wei 越えれば通さない。
+    expect(readinessWithinSignedOf({ freshFees: feesOf(6_000_000n, 1_000n), again: againFor(feesOf(6_000_000n, 1_000n)), signed: high, ...base })).toBe(true);
+    expect(readinessWithinSignedOf({ freshFees: feesOf(6_000_001n, 1_000n), again: againFor(feesOf(6_000_001n, 1_000n)), signed: high, ...base })).toBe(false);
+    // 基本料を返さない読み取りでは、見積もりどうしの比べ（今までと同じ）: 下がっていれば通す。
+    const { baseFeePerGas: _omitted, ...withoutBase } = fresh;
+    expect(readinessWithinSignedOf({ freshFees: withoutBase, again: againFor(fresh), signed: high, ...base })).toBe(true);
+  });
+
+  test("見積もりが越えた時に、基本料が無い・形が違う・見積もりと合わない → 通さない", () => {
+    const fees = feesOf(8_000_000n, 1_000n);
+    expect(check({ maxFeePerGas: fees.maxFeePerGas, maxPriorityFeePerGas: fees.maxPriorityFeePerGas })).toBe(false);
+    for (const bad of [0n, -1n, 8_000_000, "8000000", null, fees.maxFeePerGas + 1n]) expect(check({ ...fees, baseFeePerGas: bad })).toBe(false);
+    // 正の値でも、見積もりの式（基本料 × 12 / 10 の切り捨て + 優先分）と合わない基本料は使わない（小さく偽っても、送る範囲は広がらない）。
+    for (const bad of [1n, 7_999_999n, 8_000_001n, 7_500_000n]) expect(check({ ...fees, baseFeePerGas: bad })).toBe(false);
+    // 見積もりが署名した値以下でも、基本料があって合わなければ通さない（形の違う値も）。
+    const lower = feesOf(7_000_000n, 1_000n);
+    for (const bad of [1n, 6_999_999n, 0n, "7000000", null]) expect(check({ ...lower, baseFeePerGas: bad })).toBe(false);
+    expect(check(lower)).toBe(true);
+    // 判定に使った見積もりと、比べに使う見積もりが違う。
+    expect(readinessWithinSignedOf({ freshFees: fees, again: againOf(feesOf(8_100_000n, 1_000n)), signed, ...base })).toBe(false);
+    expect(readinessWithinSignedOf({ freshFees: undefined, again: againOf(fees), signed, ...base })).toBe(false);
+  });
+
+  test("L1 の予約・gas の上限は、1 でも越えたら通さない（値段が下がっていても）", () => {
+    const lower = feesOf(5_000_000n, 1_000n);
+    expect(readinessWithinSignedOf({ freshFees: lower, again: againOf(lower, signed.l1Wei + 1n), signed, ...base })).toBe(false);
+    expect(readinessWithinSignedOf({ freshFees: lower, again: againOf(lower, signed.l1Wei, signed.gasLimit + 1n), signed, ...base })).toBe(false);
+    expect(readinessWithinSignedOf({ freshFees: lower, again: againOf(lower, signed.l1Wei - 1n), signed, ...base })).toBe(true);
+  });
+
+  test("もとの予約（署名した値）が、上限と残高の内にあること（予約は 1 回だけ数える）", () => {
+    const lower = feesOf(5_000_000n, 1_000n);
+    // 読み直した値は安いが、署名した予約の合計は上限・残高を越える。
+    expect(check(lower, { spentExcludingOwnWei: base.capWei - signed.totalWei })).toBe(true);
+    expect(check(lower, { spentExcludingOwnWei: base.capWei - signed.totalWei + 1n })).toBe(false);
+    expect(check(lower, { balanceWei: signed.totalWei })).toBe(true);
+    expect(check(lower, { balanceWei: signed.totalWei - 1n })).toBe(false);
+    for (const field of ["spentExcludingOwnWei", "capWei", "balanceWei"]) {
+      for (const bad of [undefined, -1n, 1, "1"]) expect(check(lower, { [field]: bad })).toBe(false);
+    }
+  });
+
+  test("成分の合わない予約は通さない", () => {
+    const fees = feesOf(7_500_000n, 1_000n);
+    expect(readinessWithinSignedOf({ freshFees: fees, again: { ...againOf(fees), totalWei: 1n }, signed, ...base })).toBe(false);
+    expect(readinessWithinSignedOf({ freshFees: fees, again: againOf(fees), signed: { ...signed, executionWei: 1n }, ...base })).toBe(false);
   });
 });

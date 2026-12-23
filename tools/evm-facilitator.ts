@@ -250,7 +250,12 @@ export interface ChainReader {
   receipt(hash: Hex): Promise<ReceiptView | undefined>;
   /** receipt を `timeoutMs` まで待つ（期限切れは `undefined`）。 */
   waitForReceipt(hash: Hex, timeoutMs: number): Promise<ReceiptView | undefined>;
-  feesPerGas(): Promise<{ readonly maxFeePerGas: bigint; readonly maxPriorityFeePerGas: bigint }>;
+  /**
+   * 手数料の見積もり。`baseFeePerGas`（見積もりのもとにした block の基本料。余裕を掛ける前の値）は、返せる読み取りだけが返す。
+   * mainnet の形の「その場の読み直し」が、署名した値段の内かを比べるのに使う（無ければ、見積もりどうしを比べる厳しい側）。
+   * 返す時は、`maxFeePerGas` = 基本料 × 12 / 10（切り捨て）+ `maxPriorityFeePerGas` であること（合わない値は、読み直しがやめる）。
+   */
+  feesPerGas(): Promise<{ readonly maxFeePerGas: bigint; readonly maxPriorityFeePerGas: bigint; readonly baseFeePerGas?: bigint }>;
   /** 送出と同じ `transferWithAuthorization` の呼び出し（facilitator のアドレスから）の gas の見積り。再試行しない。 */
   estimateTransferGas(args: TransferAuthorizationCall): Promise<bigint>;
   /** ネイティブ残高（wei）。`isGuardedNetwork` の network では必須（無ければ「読めない」と同じ扱い）。 */
@@ -776,8 +781,12 @@ function coreFrameOf(input: MainnetFrame | undefined, known: KnownCoreFrame): (M
 export const MAINNET_PROVISIONAL = Object.freeze({
   /** L1 の分の上限を読む時の取引の大きさ（バイト。前提 (a): 署名つきで 400〜460。上端で読めば範囲の内を覆う）。 */
   l1TxBytesMax: 460n,
-  /** 読んだ後の L1 の値上がりを覆う L1 の block の数（origin の遅れ 仮に 8 + 取り込みまでの待ち 仮に 2。保証ではない）。 */
-  l1EscalationBlocks: 10,
+  /**
+   * 読んだ後の L1 の値上がりを覆う L1 の block の数（origin の遅れ 16 + 取り込みまでの待ち 仮に 2。保証ではない）。
+   * P-T13a の測定で origin の遅れは 168〜174 秒（12 秒の slot で 14.5 個分まで）だったので、8 から 16 に上げた（P-T13b の 4b）。
+   * 入口を決める前に、origin の遅れを時間を分けて測り、確かめ直す。
+   */
+  l1EscalationBlocks: 18,
   /** L1 の分の予約の上限（wei。仮に 0.000001 ETH = 1 件の実行の分の最悪値 0.000004 ETH の 1/4）。 */
   l1FeeReserveMaxWei: 1_000_000_000_000n,
   /** 見積もりの寿命（ms）: 読み取りを始めてから送る口（準備の判定）までの時間の上限。 */
@@ -884,7 +893,7 @@ function sameFeeForm(a: MainnetFeeForm, b: MainnetFeeForm): boolean {
 
 /** 送る前の検査の材料（この呼び出しの中で新しく読んだ値と、記録の累計・上限）。読めなかった値は `undefined`。 */
 export interface MainnetGasFacts {
-  readonly fees: { readonly maxFeePerGas: bigint; readonly maxPriorityFeePerGas: bigint } | undefined;
+  readonly fees: { readonly maxFeePerGas: bigint; readonly maxPriorityFeePerGas: bigint; readonly baseFeePerGas?: bigint } | undefined;
   /** 形と L1 の上限の口を読んだ頭が新しく確かめられたか（止まった node・読めない頭は false）。 */
   readonly headFresh: boolean;
   /** 固定した頭の時刻（秒。送る口の直前に古さを確かめ直す）。 */
@@ -988,6 +997,51 @@ export function mainnetGasDecisionOf(facts: MainnetGasFacts, policy: MainnetGasP
   if (spent + margin > cap) return refuse("readiness_margin_cap");
   if (balance < margin) return refuse("readiness_margin_balance");
   return { ok: true, reservation: { gasLimit, maxFeePerGas, maxPriorityFeePerGas, executionWei, l1Wei, totalWei } };
+}
+
+/**
+ * その場の読み直しの後に、署名した取引をそのまま送ってよいか（P-T13b の 2d。設計 §5.2「送る前の順序」の 3 つ目）。
+ * `again` は、読み直した値での判定（`mainnetGasDecisionOf`）が通った時の予約。`signed` は、意図の行に書いた、署名した取引の予約。
+ * 次を全て満たす時だけ true:
+ * - gas の上限と L1 の予約: 読み直した値が、署名した値を越えない（L1 の側は、値上がりの係数を掛けた予約どうしを比べる。今までと同じ厳しさ）。
+ * - 実行の分の値段: 読み取りが基本料を返す時は、**基本料 + 優先分（署名した値と、読み直した値の大きい方）≤ 署名した `maxFeePerGas`** の時だけ通す
+ *   （署名した値は基本料に 20% の余裕を足してあるので、その内の動きではやめない。見積もりが下がっていても、この比べは必ず通す）。基本料は、
+ *   見積もりの式（基本料 × 12 / 10 の切り捨て + 優先分）と整数でちょうど合うこと。合わない・形の違う基本料はやめる。
+ *   基本料を返さない読み取りは、見積もりが署名した `maxFeePerGas` を越えたらやめる（今までと同じ）。
+ * - もとの予約: この鍵を除いた累計 + 署名した予約の合計 ≤ 上限、残高 ≥ 署名した予約の合計（予約は 1 回だけ数える）。
+ * 取引が block に入ること・authorization がほかで使われないことは、この判定では約束しない。
+ */
+export function readinessWithinSignedOf(input: {
+  readonly freshFees: unknown;
+  readonly again: MainnetReservation;
+  readonly signed: MainnetReservation;
+  /** 上限の側の累計から、この鍵の予約を除いた値。 */
+  readonly spentExcludingOwnWei: unknown;
+  readonly capWei: unknown;
+  readonly balanceWei: unknown;
+}): boolean {
+  const { again, signed } = input;
+  if (!isConsistentReservation(again) || !isConsistentReservation(signed)) return false;
+  if (again.gasLimit > signed.gasLimit || again.l1Wei > signed.l1Wei) return false;
+  const fees = input.freshFees;
+  // 比べに使う見積もりは、判定に使った見積もりそのもの。
+  if (!isRecord(fees) || !isUint(fees["maxPriorityFeePerGas"]) || !isUint(fees["maxFeePerGas"])) return false;
+  if (fees["maxFeePerGas"] !== again.maxFeePerGas || fees["maxPriorityFeePerGas"] !== again.maxPriorityFeePerGas) return false;
+  if (fees["baseFeePerGas"] === undefined) {
+    // 基本料を返さない読み取り: 見積もりどうしを比べる（今までと同じ厳しい側）。
+    if (again.maxFeePerGas > signed.maxFeePerGas) return false;
+  } else {
+    const base = fees["baseFeePerGas"];
+    // 基本料は、見積もりの式（基本料 × 12 / 10 の切り捨て + 優先分）と、整数でちょうど合うこと。合わない値は、確かめられないものとしてやめる。
+    if (!isUint(base) || base <= 0n || (base * 12n) / 10n + fees["maxPriorityFeePerGas"] !== fees["maxFeePerGas"]) return false;
+    // 見積もりが上がっても下がっても、基本料があれば必ずこの比べを通す（勧めの優先分が下がって見積もりが下がっても、基本料が上がっていればやめる）。
+    const priority = fees["maxPriorityFeePerGas"] > signed.maxPriorityFeePerGas ? fees["maxPriorityFeePerGas"] : signed.maxPriorityFeePerGas;
+    if (base + priority > signed.maxFeePerGas) return false;
+  }
+  const { spentExcludingOwnWei: spent, capWei: cap, balanceWei: balance } = input;
+  if (!isUint(spent) || !isUint(cap) || !isUint(balance)) return false;
+  if (spent + signed.totalWei > cap || balance < signed.totalWei) return false;
+  return true;
 }
 
 /** 費用の止め（送った後に receipt から費用を決められない。新しい送信を止め、予約を数えたまま、原因を記録した運用者の解決だけが解く）。 */
@@ -4131,7 +4185,7 @@ function createEvmFacilitatorOn(options: EvmFacilitatorOptions, known: KnownCore
 
   /**
    * 意図の行と控えの後の、その場の読み直し（設計 §5.2「送る前の順序」の 3 つ目）: 準備の口、手数料・形・L1 の上限・残高を新しく読み、送る前と
-   * 同じ判定（この鍵の予約を除いた累計と勘定で）を通り、署名した値段と L1 の予約の内であること。変わっていれば原因。
+   * 同じ判定（この鍵の予約を除いた累計と勘定で）を通り、署名した値段と L1 の予約の内であること（`readinessWithinSignedOf`）。変わっていれば原因。
    */
   async function readinessChangeOf(io: ChainIo, gasEstimate: bigint | undefined, reservation: MainnetReservation, deadlineAt: number): Promise<{ readonly cause?: string; readonly headTimestampSeconds?: unknown }> {
     if (frame === undefined || frame.ready() !== true) return { cause: "readiness_changed" };
@@ -4143,7 +4197,8 @@ function createEvmFacilitatorOn(options: EvmFacilitatorOptions, known: KnownCore
     const spentWei = isUint(facts.spentWei) ? facts.spentWei - own : facts.spentWei;
     const again = mainnetGasDecisionOf({ ...facts, spentWei, balanceHold: balanceHeld.get(frame.network) === true }, gasPolicy!, { kind: "settle", gasEstimate });
     if (!again.ok) return { cause: again.cause };
-    if (again.reservation.maxFeePerGas > reservation.maxFeePerGas || again.reservation.l1Wei > reservation.l1Wei || again.reservation.gasLimit > reservation.gasLimit) return { cause: "readiness_changed" };
+    // 署名した取引をそのまま送ってよいか（実行の分の値段は、基本料が署名した値の内なら通す。L1 と gas の上限は越えたらやめる: P-T13b の 2d）。
+    if (!readinessWithinSignedOf({ freshFees: facts.fees, again: again.reservation, signed: reservation, spentExcludingOwnWei: spentWei, capWei: facts.capWei, balanceWei: facts.balanceWei })) return { cause: "readiness_changed" };
     return { headTimestampSeconds: facts.headTimestampSeconds };
   }
 
