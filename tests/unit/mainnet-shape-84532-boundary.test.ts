@@ -163,7 +163,16 @@ describe("84532 の試験の束と試験だけの factory は、`tools/`・`src/
     expect(count(entryCode, "createMainnetFacilitatorWithCoreFrame(")).toBe(2);
     expect(count(entryCode, "startMainnetFacilitatorWithCoreFrame(")).toBe(1);
     expect(entryCode).toMatch(/export async function createMainnetFacilitatorForTest\(options: MainnetFacilitatorEntryOptions\): Promise<CreatedMainnetFacilitator> \{\s*return createMainnetFacilitatorOn\(options, PRODUCTION_KNOWN_CORE_FRAME\);\s*\}/);
+    // 本番の入口の組み立て（P-T13b の 7）は、P-T13c では何も作らない（確かめの後、いつも本番の拒否。組み立てを呼ばない）。
+    expect(entryCode).toMatch(/export async function createProductionMainnetFacilitator\(options: ProductionMainnetFacilitatorOptions\): Promise<never> \{[^}]*throw new StartupError\(FACILITATOR_MAINNET_REFUSAL\);\s*\}/);
     expect(count(entryCode, "createMainnetFacilitatorOn(")).toBe(3);
+    // 待ち受けの許可を出す口（P-T13b の 8）を取るのは、`tools/`・`src/` の中で mainnet の枠の module の 1 か所だけ（核には定義だけ）。
+    const claimers = PRODUCTION_FILES.filter((file) => codeOf(readFileSync(file, "utf8")).includes("claimMainnetListenGrantor(")).map(rel).sort();
+    expect(claimers).toEqual([core, entry].sort());
+    expect(count(coreCode, "claimMainnetListenGrantor(")).toBe(1);
+    expect(count(entryCode, "claimMainnetListenGrantor(")).toBe(1);
+    expect(entryCode).toContain("const LISTEN_GRANTOR = claimMainnetListenGrantor();");
+    expect(entryCode).not.toMatch(/export[^;\n]*LISTEN_GRANTOR/);
     // 停止中の道具は、束の検査に組を渡さない（いつも本番の組）。
     expect(count(entryCode, "bundlePortOf(shape, known)")).toBe(1);
     expect(count(entryCode, "bundlePortOf(shape);")).toBe(2);

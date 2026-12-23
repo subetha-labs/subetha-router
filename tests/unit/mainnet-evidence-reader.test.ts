@@ -4,6 +4,7 @@
  * 分類（X・a〜d）は P-T5a。ここでは、分類に要る事実を読み手が正しく返すこと（X と「まだ」を分けること、確かめる読み取りだけで観測を作ること）を示す。
  * 独立レビュー R-c 1 回目の probe の再現は、名前が「R-c」で始まる試験。
  */
+import { domainSeparator as viemDomainSeparator } from "viem";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -37,7 +38,9 @@ import {
   PAY_TO,
   STUB_HISTORY_CONTRACT,
   STUB_IMPLEMENTATION,
+  STUB_IMPLEMENTATION_CODE,
   STUB_IMPLEMENTATION_SLOT,
+  STUB_PROXY_CODE,
   STUB_PROXY,
   StubChain,
   addressOf,
@@ -171,8 +174,19 @@ describe("定数", () => {
     expect(STUB_PROXY).toBe(SHAPE.usdc.asset.toLowerCase());
   });
 
-  it("許可のメソッドは設計 §2.2 の 7 つちょうど", () => {
-    expect([...EVIDENCE_RPC_METHODS].sort()).toEqual(["eth_call", "eth_chainId", "eth_getBlockByHash", "eth_getBlockByNumber", "eth_getLogs", "eth_getStorageAt", "eth_getTransactionReceipt"]);
+  it("許可のメソッドは設計 §2.2 の 7 つと、起動の確かめの `eth_getCode`（P-T13b の 12）ちょうど", () => {
+    expect([...EVIDENCE_RPC_METHODS].sort()).toEqual(["eth_call", "eth_chainId", "eth_getBlockByHash", "eth_getBlockByNumber", "eth_getCode", "eth_getLogs", "eth_getStorageAt", "eth_getTransactionReceipt"]);
+  });
+
+  it("`eth_getCode` は、proxy と承認した実装だけ・block の hash に固定した時だけ。hash を持たない束では全て断る", () => {
+    const pinned = { blockHash: hashOf("some block"), requireCanonical: true };
+    const policy = { proxy: STUB_PROXY, maxLogRange: 500, codeAddresses: [STUB_PROXY, STUB_IMPLEMENTATION] };
+    expect(() => checkEvidenceRpcRequest("eth_getCode", [STUB_PROXY, pinned], policy)).not.toThrow();
+    expect(() => checkEvidenceRpcRequest("eth_getCode", [STUB_IMPLEMENTATION, pinned], policy)).not.toThrow();
+    for (const params of [[`0x${"12".repeat(20)}`, pinned], [STUB_PROXY, "latest"], [STUB_PROXY, "0x10"], [STUB_PROXY, { blockHash: pinned.blockHash }], [STUB_PROXY], [STUB_PROXY, pinned, pinned], [7, pinned]]) {
+      expect(() => checkEvidenceRpcRequest("eth_getCode", params, policy)).toThrow(EvidenceRpcRefusedError);
+    }
+    expect(() => checkEvidenceRpcRequest("eth_getCode", [STUB_PROXY, pinned], { proxy: STUB_PROXY, maxLogRange: 500 })).toThrow(EvidenceRpcRefusedError);
   });
 
   it("設定と束の network・実装が違えば作れない", () => {
@@ -300,7 +314,7 @@ describe("起動時の検査（§2.2）", () => {
     const { reader, chain, stub } = honest();
     const result = await reader.startupCheck(far());
     expect(result).toEqual({ ok: true, head: expect.objectContaining({ kind: "latest", number: chain.head().number, hash: chain.head().hash }) });
-    expect(new Set(stub.methods())).toEqual(new Set(["eth_chainId", "eth_getBlockByNumber", "eth_getBlockByHash", "eth_getStorageAt", "eth_call"]));
+    expect(new Set(stub.methods())).toEqual(new Set(["eth_chainId", "eth_getBlockByNumber", "eth_getBlockByHash", "eth_getStorageAt", "eth_call", "eth_getCode"]));
   });
 
   it("chain id が違えば起動しない", async () => {
@@ -344,6 +358,87 @@ describe("起動時の検査（§2.2）", () => {
     const setup = honest();
     setup.chain.mine({ domainSeparator: hashOf("other domain") });
     expect(await setup.reader.startupCheck(far())).toEqual({ ok: false, refusal: "domain_mismatch" });
+  });
+
+  describe("proxy と実装の bytecode の hash（P-T13b の 12）", () => {
+    const codeCalls = (stub: ChainRpcStub) => stub.calls.filter((call) => call.method === "eth_getCode");
+
+    it("頭の block の hash に固定して、proxy と実装の 2 つを読む（実装の slot を読んだのと同じ block）", async () => {
+      const { reader, chain, stub } = honest();
+      expect((await reader.startupCheck(far())).ok).toBe(true);
+      const pin = { blockHash: chain.head().hash, requireCanonical: true };
+      expect(codeCalls(stub).map((call) => call.params)).toEqual([[STUB_PROXY, pin], [STUB_IMPLEMENTATION, pin]]);
+      const slot = stub.calls.find((call) => call.method === "eth_getStorageAt")!;
+      expect((slot.params as unknown[])[2]).toEqual(pin);
+    });
+
+    it("code が違う・無い（`0x`）・hex でない・文字列でない → 起動しない（code_mismatch）。proxy でも実装でも", async () => {
+      for (const address of [STUB_PROXY, STUB_IMPLEMENTATION]) {
+        for (const code of [`${STUB_PROXY_CODE}00`, "0x", "0x6", "0xzz", "", null, 7, { code: STUB_PROXY_CODE }]) {
+          const setup = honest();
+          setup.stub.override((call) => (call.method === "eth_getCode" && (call.params as unknown[])[0] === address ? { result: code } : undefined));
+          expect(await setup.reader.startupCheck(far())).toEqual({ ok: false, refusal: "code_mismatch" });
+        }
+      }
+      // proxy と実装の code を取り違えた chain も通さない。
+      const swapped = honest();
+      swapped.stub.codes.set(STUB_PROXY, STUB_IMPLEMENTATION_CODE);
+      swapped.stub.codes.set(STUB_IMPLEMENTATION, STUB_PROXY_CODE);
+      expect(await swapped.reader.startupCheck(far())).toEqual({ ok: false, refusal: "code_mismatch" });
+    });
+
+    it("code の読み取りが答えない・error → 起動しない（no_answer）", async () => {
+      for (const answer of [{ error: { code: -32000, message: "header not found" } }, { hang: true }] as const) {
+        const setup = honest();
+        setup.stub.override((call) => (call.method === "eth_getCode" ? answer : undefined));
+        expect(await setup.reader.startupCheck(performance.now() + ("hang" in answer ? 300 : 60_000))).toEqual({ ok: false, refusal: "no_answer" });
+      }
+    });
+
+    it("大文字の hex の答えも、同じ bytecode なら合う（hash は小文字に揃えて計算する）", async () => {
+      const setup = honest();
+      setup.stub.codes.set(STUB_PROXY, `0x${STUB_PROXY_CODE.slice(2).toUpperCase()}`);
+      expect((await setup.reader.startupCheck(far())).ok).toBe(true);
+    });
+
+    it("束が hash を持たない時は読まない（`eth_getCode` は 0 回）。形の違う hash の束では読み手を作れない", async () => {
+      const chain = new StubChain();
+      chain.mineMany(30);
+      chain.tags.safe = chain.head().number - 5n;
+      chain.tags.finalized = chain.head().number - 10n;
+      const stub = new ChainRpcStub(chain);
+      const { codeHashes: _dropped, ...usdc } = SHAPE.usdc;
+      // Base mainnet（8453）の束は、hash を必ず持つ: 無ければ読み手を作れない（検査が黙って外れない）。
+      expect(SHAPE.chainId).toBe(8453);
+      expect(() => new EvmEvidenceReader({ config: BASE_CONFIG, shape: { ...SHAPE, usdc }, transport: stub.transport() })).toThrow(/no code hashes/);
+      // ほかの chain（84532 の試験の束の形）は、持たなければ検査しない（`eth_getCode` は 0 回。許可の一覧でも断る）。
+      const sepoliaChain = new StubChain({ domainSeparator: viemDomainSeparator({ domain: { name: usdc.domain.name, version: usdc.domain.version, chainId: 84532, verifyingContract: usdc.asset as `0x${string}` } }) });
+      sepoliaChain.mineMany(30);
+      sepoliaChain.tags.safe = sepoliaChain.head().number - 5n;
+      sepoliaChain.tags.finalized = sepoliaChain.head().number - 10n;
+      const sepoliaStub = new ChainRpcStub(sepoliaChain, { chainId: 84532, proxy: usdc.asset.toLowerCase() });
+      const sepoliaShape = { ...SHAPE, chainId: 84532, network: "eip155:84532", usdc };
+      const without = new EvmEvidenceReader({ config: { ...BASE_CONFIG, network: "eip155:84532" }, shape: sepoliaShape as never, transport: sepoliaStub.transport(), wallClockMs: () => Number(sepoliaChain.head().timestamp) * 1000 });
+      // 起動の検査は最後まで通り（domain の検査の後の、code の検査の場所を通る）、`eth_getCode` は 1 回も出ない。
+      expect(await without.startupCheck(far())).toMatchObject({ ok: true });
+      expect(sepoliaStub.calls.length).toBeGreaterThan(4);
+      expect(codeCalls(sepoliaStub)).toHaveLength(0);
+      for (const bad of [{ proxy: "0x12", implementation: SHAPE.usdc.codeHashes!.implementation }, { proxy: SHAPE.usdc.codeHashes!.proxy, implementation: 7 }, { proxy: SHAPE.usdc.codeHashes!.proxy }]) {
+        expect(() => new EvmEvidenceReader({ config: BASE_CONFIG, shape: { ...SHAPE, usdc: { ...usdc, codeHashes: bad as never } }, transport: stub.transport() })).toThrow();
+      }
+    });
+
+    it("起動の後の読み取り（観測・探索・状態）は `eth_getCode` を呼ばない", async () => {
+      const setup = honest({ after: 25 });
+      // 先に起動の検査を通し（code を 2 回読む）、記録を空にしてから、起動の後の読み取りを見る。
+      expect((await setup.reader.startupCheck(far())).ok).toBe(true);
+      expect(codeCalls(setup.stub)).toHaveLength(2);
+      setup.stub.calls.length = 0;
+      expect((await observe(setup)).kind).toBe("observed");
+      await setup.reader.searchAuthorizationEvents({ binding: BINDING, deadlineAt: far() });
+      expect(setup.stub.calls.length).toBeGreaterThan(0);
+      expect(codeCalls(setup.stub)).toHaveLength(0);
+    });
   });
 
   it("履歴の contract が答えない・違う hash を返せば起動しない", async () => {

@@ -33,6 +33,12 @@ export interface MainnetShapeConstants {
     readonly domain: { readonly name: string; readonly version: string };
     /** USDC の proxy の承認した実装（設計 §2.2。`x402.inboundEvidence[...].expectedImplementation` はこれと同じ）。 */
     readonly expectedImplementation: string;
+    /**
+     * proxy と実装の、動いている bytecode の keccak256（小文字の hex。P-T13b の 12）。あれば、証拠の読み取りの起動の確かめが、頭の block の hash に
+     * 固定して `eth_getCode` で読み、合わない・無い・形が違う時は起動しない。**P-T0 (4) の中身の前提を確かめ直すものでも、起動の後の入れ替えを
+     * 防ぐものでもない**（動いている間は、読み取りごとの実装の slot の照合が守る）。段階 A の束は必ず持つ。
+     */
+    readonly codeHashes?: { readonly proxy: string; readonly implementation: string };
   };
   /** x402 の scheme。 */
   readonly scheme: "exact";
@@ -87,6 +93,11 @@ export const STAGE_A_APPROVED: Omit<MainnetShapeConstants, "inboundFacilitator" 
     decimals: 6,
     domain: Object.freeze({ name: "USD Coin", version: "2" }),
     expectedImplementation: "0x2Ce6311ddAE708829bc0784C967b7d77D19FD779",
+    // P-T13a の 6 で、4 つの入口から読んで一致した値（proxy 1,852 バイト、実装 23,464 バイト）。
+    codeHashes: Object.freeze({
+      proxy: "0xa6705a10bb756b5dea144591118be77d7af0c3eee3bf2dfe2583dcb0364fefab",
+      implementation: "0x11b75a237997ab8328f65b2d5a55c10f0346d0a175741ed42ddf4f2c66b9e873",
+    }),
   }),
   scheme: "exact",
   fee: Object.freeze({ flat: "3000", bps: 0, min: "0" }),

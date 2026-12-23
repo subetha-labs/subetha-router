@@ -212,6 +212,11 @@ export interface RunningHost {
   readonly journalPath: string;
   /** facilitator の子の port（起動したときだけ）。 */
   readonly facilitatorPort?: number;
+  /**
+   * mainnet の形の起動だけ: facilitator の子の恒久の拒否を読む口（P-T13b の 8。`MainnetFacilitatorSupervisor.permanentRefusal`）。呼ぶたびに今の値。
+   * 恒久の理由で立て直しをやめていれば、その理由の語。そうでなければ `undefined`。
+   */
+  readonly mainnetFacilitatorRefusal?: () => FacilitatorPermanentReason | undefined;
   stop(): void;
 }
 
@@ -1001,12 +1006,51 @@ function planRefusalNoteOf(options: HostOptions, error: unknown): string {
   return code === "mainnet" ? `the mainnet public plan was refused (${refusal})` : code === "env" ? "SUBETHA_OUTBOUND_PRIVATE_KEY and SUBETHA_ROUTER_RECEIVER are required." : code === "evm_facilitator" ? "an EVM testnet rail is activated: SUBETHA_EVM_FACILITATOR_KEY, SUBETHA_EVM_FACILITATOR_TOKEN (32+ characters of [A-Za-z0-9_-]), SUBETHA_EVM_FACILITATOR_GAS_CAP_<chainId> for each active chain and SUBETHA_EVM_PROVIDER_PAYTO are required" : options.evmTestnets !== undefined ? "evm testnets config could not be generated (check SUBETHA_EVM_FACILITATOR_URL / SUBETHA_EVM_PROVIDER_URL_<CHAIN> / SUBETHA_EVM_PROVIDER_PAYTO and the loopback bind)" : code === "rails" ? "rails receivers could not be derived (check SUBETHA_ARC_RECEIVER_KEY / SUBETHA_SOLANA_RECEIVER)" : "router config could not be generated (check the rails receivers)";
 }
 
-export async function startHost(options: HostOptions, overrides: HostOverridesForTest = {}): Promise<RunningHost> {
+/** 本番の入口（`startHost`）が、mainnet を選ぶ起動で試験のための差し替えを受けた時の拒否の文（P-T13b の 7。値は出さない）。 */
+export const LAUNCHER_TEST_OVERRIDE_REFUSAL = "mainnet is refused at this entry: test-only overrides are present (the production entry uses the production bundle only)";
+
+/**
+ * 起動の選択肢と差し替えの中の、試験のための差し替えの欄の名前（名前が `ForTest` で終わるもの: 束・子の script・足す env・port・origin・間隔）。
+ * **欄があるかだけ**を見る（値は読まない = getter を呼ばない。値が `undefined` でも、継いだ欄でも、数えられない欄でも数える）。返すのは名前だけ。
+ *
+ * 前提（守りの及ぶ範囲）: 渡される object は、起動側のコードが作った普通の object。`Proxy`（欄の一覧を偽れる）と、`Object.prototype` そのものに
+ * 足された欄は、この確かめでは見つからない（同じプロセスの中のコードを信じる境。`src/main.ts` の `testOverrideNamesPresentIn` も同じ）。
+ */
+export function hostTestOverrideKeysOf(options: object, overrides: object): readonly string[] {
+  const names = new Set<string>();
+  for (const given of [options, overrides]) {
+    for (let o: object | null = given; o !== null && o !== Object.prototype; o = Object.getPrototypeOf(o) as object | null) {
+      for (const name of Object.getOwnPropertyNames(o)) if (name.endsWith("ForTest")) names.add(name);
+    }
+  }
+  return [...names].sort();
+}
+
+/**
+ * mainnet を選ぶ起動が使う選択肢の写し（P-T13b の 7）: 自分の数えられる欄のうち、名前が `ForTest` で終わらないものだけを写した、新しい object。
+ * 継いだ欄・数えられない欄は写らない。束を選ぶ欄（`deploymentConstantsForTest`）が無いので、計画（`mainnetPublicPlanOf`）と子の env の組み立ては、
+ * 本番の束そのものを使う。`hostTestOverrideKeysOf` の拒否の後に呼ぶ（拒否とは独立の 2 つ目の層）。
+ */
+export function productionHostOptionsOf(options: HostOptions): HostOptions {
+  return Object.freeze(Object.fromEntries(Object.entries(Object.getOwnPropertyDescriptors(options)).flatMap(([name, descriptor]) => (descriptor.enumerable === true && !name.endsWith("ForTest") && "value" in descriptor ? [[name, descriptor.value as unknown]] : [])))) as unknown as HostOptions;
+}
+
+export async function startHost(givenOptions: HostOptions, givenOverrides: HostOverridesForTest = {}): Promise<RunningHost> {
+  const selectsMainnet = launcherSelectsMainnet(givenOptions, process.env);
+  // 実行時の守り（P-T13b の 7）: mainnet を選ぶ起動は、試験のための差し替え（束・子の script・env・port）を受けない。本番の束そのものだけを使う。
+  // 下の本番の拒否とは独立（下の拒否を外した後も残る）。鍵・ほかの env の値を読む前。欄の値も読まない。
+  if (selectsMainnet && hostTestOverrideKeysOf(givenOptions, givenOverrides).length > 0) {
+    note(LAUNCHER_TEST_OVERRIDE_REFUSAL);
+    process.exit(2);
+  }
   // 本番の拒否（タスク P-T9a）: mainnet を選ぶ起動は、鍵・ほかの env の値を読む前、子・一時ディレクトリ・listen・送信の前に止める。
-  if (launcherSelectsMainnet(options, process.env)) {
+  if (selectsMainnet) {
     note(LAUNCHER_MAINNET_REFUSAL);
     process.exit(2);
   }
+  // mainnet を選ぶ起動（上の拒否を外した後）は、試験の欄を持たない写しだけで続ける（束は本番の束そのもの）。testnet の起動は今までどおり。
+  const options = selectsMainnet ? productionHostOptionsOf(givenOptions) : givenOptions;
+  const overrides: HostOverridesForTest = selectsMainnet ? {} : givenOverrides;
   let plan: HostPlan;
   try {
     plan = hostPlanOf(options, process.env);
@@ -1058,6 +1102,11 @@ export interface MainnetFacilitatorSupervisor {
   current(): Listening | undefined;
   /** 起動を試みた回数。 */
   attempts(): number;
+  /**
+   * 恒久の拒否（P-T13b の 8。読める欄）: 立て直しをやめた理由（facilitator の側の分類の、閉じた一覧の語）。恒久の理由で止まっていなければ `undefined`
+   * （「まだ準備中」「一時の理由で立て直し中」と区別できる）。1 度決まれば、この見守りの間は変わらない。子の出力・token・URL は含まない。
+   */
+  permanentRefusal(): FacilitatorPermanentReason | undefined;
   /** 立て直しをやめる（動いている子・起動中の試みはそのまま。片付けは呼ぶ側）。 */
   halt(): void;
   /**
@@ -1109,6 +1158,7 @@ export function superviseMainnetFacilitator(deps: {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let inFlight: Promise<void> | undefined;
   let count = 0;
+  let refusedFor: FacilitatorPermanentReason | undefined;
   const maxRestartMs = deps.maxRestartMs ?? MAINNET_FACILITATOR_RESTART_MAX_MS;
   let nextDelayMs = deps.restartMs;
   const recoveryOnly = "the Router keeps running in recovery-only mode (new purchases are refused before settle)";
@@ -1117,6 +1167,7 @@ export function superviseMainnetFacilitator(deps: {
     const reason = mainnetFacilitatorReasonOf(output);
     if (reason !== "unrecognized" && FACILITATOR_STARTUP_REASONS[reason] === "permanent") {
       stopped = true;
+      refusedFor = reason as FacilitatorPermanentReason;
       deps.note(`mainnet facilitator: not restarting (${reason}); operator action required: ${FACILITATOR_PERMANENT_ADVICE[reason as FacilitatorPermanentReason]}; ${recoveryOnly}`);
       return;
     }
@@ -1165,6 +1216,7 @@ export function superviseMainnetFacilitator(deps: {
     firstAttempt: inFlight,
     current: () => child,
     attempts: () => count,
+    permanentRefusal: () => refusedFor,
     halt,
     stop: async (drain, deadlineAt) => {
       halt();
@@ -1442,7 +1494,7 @@ async function runHost(plan: HostPlan, options: HostOptions, overrides: HostOver
   ready = true;
   note(`subetha-router remote MCP on ${bound.address}:${bound.port}/mcp (inbound payer: the caller's own key)`);
   const facilitatorPort = facilitator?.port ?? mainnetSupervisor?.current()?.port;
-  return { mcpPort: bound.port, mcpAddress: bound.address, routerPort: router.port, journalPath, ...(facilitatorPort === undefined ? {} : { facilitatorPort }), stop: () => void shutdown(0) };
+  return { mcpPort: bound.port, mcpAddress: bound.address, routerPort: router.port, journalPath, ...(facilitatorPort === undefined ? {} : { facilitatorPort }), ...(mainnetSupervisor === undefined ? {} : { mainnetFacilitatorRefusal: mainnetSupervisor.permanentRefusal }), stop: () => void shutdown(0) };
 }
 
 /** 公開の入口: 多レールは定数 `RAILS_ACTIVATION`（G-4 で両方 true）、0.0.0.0、`PORT`（既定 8787）、journal は固定パス。 */

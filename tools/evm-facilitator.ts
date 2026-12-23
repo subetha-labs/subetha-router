@@ -2851,19 +2851,19 @@ interface MainnetListenGrant {
 }
 const MAINNET_LISTEN_GRANTS = new WeakMap<EvmFacilitator, MainnetListenGrant>();
 
-/**
- * 試験の入口（`tools/evm-facilitator-mainnet.ts`）が、起動の確かめと journal の後の確かめ直しを通った直後にだけ呼ぶ。`validMs` の間、1 回の listen を許す。
- * mainnet の形の核でなければ投げる。この関数は同じ process の中の呼び出しを止めない（守るのは、確かめずに組んだ核をうっかり listen すること）。
- */
-export function grantMainnetListen(facilitator: EvmFacilitator, grant: { readonly clock: Clock; readonly validMs: number; readonly recheck: () => Promise<void> }): void {
-  if (!MAINNET_CORES.has(facilitator)) throw new Error("mainnet frame: the listen grant is only for a mainnet core");
-  if (!(grant.validMs > 0)) throw new Error("mainnet frame: the listen grant needs a positive window");
-  MAINNET_LISTEN_GRANTS.set(facilitator, { clock: grant.clock, untilMs: grant.clock.now() + grant.validMs, recheck: grant.recheck });
-}
-
-/** 試験の入口の閉じる手順だけが呼ぶ: listen の許可を取り消す（閉じた核は以後 listen できない。何度呼んでもよい）。 */
-export function revokeMainnetListen(facilitator: EvmFacilitator): void {
-  MAINNET_LISTEN_GRANTS.delete(facilitator);
+/** 許可を出す口（`grant`: 起動の確かめと確かめ直しの直後にだけ。`validMs` の間、1 回の listen。`revoke`: 閉じる手順だけ。何度呼んでもよい）。 */
+export type MainnetListenGrantor = Readonly<{ grant(facilitator: EvmFacilitator, grant: { readonly clock: Clock; readonly validMs: number; readonly recheck: () => Promise<void> }): void; revoke(facilitator: EvmFacilitator): void }>;
+let mainnetListenGrantorClaimed = false;
+/** 許可を出す口を渡すのは、この module の 1 つの実体につき 1 度だけ（P-T13b の 8。入口 `tools/evm-facilitator-mainnet.ts` が読み込みの時に取る。2 度目は投げる）。 */
+export function claimMainnetListenGrantor(): MainnetListenGrantor {
+  if (mainnetListenGrantorClaimed) throw new Error("mainnet frame: the listen grantor was already claimed");
+  mainnetListenGrantorClaimed = true;
+  const grant: MainnetListenGrantor["grant"] = (facilitator, input) => {
+    if (!MAINNET_CORES.has(facilitator)) throw new Error("mainnet frame: the listen grant is only for a mainnet core");
+    if (!(input.validMs > 0)) throw new Error("mainnet frame: the listen grant needs a positive window");
+    MAINNET_LISTEN_GRANTS.set(facilitator, { clock: input.clock, untilMs: input.clock.now() + input.validMs, recheck: input.recheck });
+  };
+  return Object.freeze({ grant, revoke: (facilitator: EvmFacilitator) => void MAINNET_LISTEN_GRANTS.delete(facilitator) });
 }
 
 /** 復帰の対象にしない保留の理由: 確定した不一致と、journal の書き込みの失敗（途中の行が残り得る）。 */

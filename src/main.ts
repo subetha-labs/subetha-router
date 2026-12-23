@@ -1330,7 +1330,7 @@ export interface ComposedRails {
  * mainnet の形の受信の facilitator への transport（`composeMainnet` が使う）: loopback を許すのは、束が示す origin（設定の検査済み）への要求だけ
  * （要求ごとに origin の完全一致を確かめる。設計 §1.1 の表の最後の行「loopback の通信は、この origin にだけ許す」）。
  */
-function mainnetFacilitatorTransportOf(origin: string, hooks: DynamicTransportHooks, report: (event: TransportEvent) => void): GuardedTransport {
+export function mainnetFacilitatorTransportOf(origin: string, hooks: DynamicTransportHooks, report: (event: TransportEvent) => void): GuardedTransport {
   return originPinnedTransport(createGuardedTransport({ ...hooks, allowLoopback: true, report, dns: { timeoutMs: 3_000, maxInFlight: 16 } }), new Set([origin]), report);
 }
 
@@ -2462,6 +2462,8 @@ export async function openMainnetRouter(
   env: Readonly<Record<string, string | undefined>>,
   note: (message: string) => void = (m) => process.stderr.write(`${m}\n`),
 ): Promise<MainnetRouter> {
+  // 本番の束そのものなら、試験のための差し込みを受けない（鍵・env を読む前。P-T13b の 7）。
+  assertNoTestOverridesOnProductionMainnet(constants, capabilities);
   const composed = composeMainnet(liveConfig, constants, capabilities, env);
   // 以後は、合成が検査した深く凍った写しだけを読む（呼ぶ側の構成は読まない。起動の途中に書き換えられても、検査した値と使う値は同じ）。
   const config = composed.config;
@@ -2640,15 +2642,86 @@ export async function startRouter(capabilities: RouterCapabilities = {}): Promis
   await startRouterOfDocument(document, process.env, capabilities);
 }
 
+/** 本番の束での mainnet の起動が、試験のための差し込みを受けた時の拒否の文（P-T13b の 7。値は出さない）。 */
+export const MAINNET_PRODUCTION_OVERRIDE_REFUSAL = 'router.environment "mainnet" with the production bundle refuses test-only overrides';
+
+/**
+ * 能力の中の、試験のための差し込みの名前（値が `undefined` でないもの。名前の順）: 名前が `ForTest` で終わるもの（束・transport・core の停止点・
+ * 時間の差し替え など）と、`fixtureFacilitators`。返すのは名前だけ。**自分の数えられる欄の値を読む**（`undefined` かどうか。getter があれば呼ぶ）。
+ * 試験も通る共通の道（`startRouter`）の守り。本番の入口は、値を読まない `testOverrideNamesPresentIn`（`startProductionRouter`）を先に通る。
+ */
+export function testOverrideKeysOf(capabilities: RouterCapabilities): readonly string[] {
+  return Object.entries(capabilities)
+    .filter(([key, value]) => value !== undefined && (key.endsWith("ForTest") || key === "fixtureFacilitators"))
+    .map(([key]) => key)
+    .sort();
+}
+
+/**
+ * 実行時の守り（P-T13b の 7）: 使う束が**本番の束そのもの**（`PRODUCTION_DEPLOYMENT_CONSTANTS`。同じ object）の mainnet の起動は、試験のための
+ * 差し込み（`testOverrideKeysOf`）を 1 つも受けない。鍵・env の中身を読む前に呼ぶ。試験の束（`deploymentConstantsForTest`。本番の入口は渡さない）の
+ * 起動には掛けない（試験は差し込みを使う）。静的な試験（本番の入口が差し込みを渡さない）とは別の、同じ build の中の守り。
+ */
+export function assertNoTestOverridesOnProductionMainnet(constants: DeploymentConstants, capabilities: RouterCapabilities): void {
+  if (constants === PRODUCTION_DEPLOYMENT_CONSTANTS && testOverrideKeysOf(capabilities).length > 0) throw new ConfigError(MAINNET_PRODUCTION_OVERRIDE_REFUSAL);
+}
+
+/** 本番の入口が渡してよい能力（型の守り）: 試験のための差し込み（`…ForTest`・`fixtureFacilitators`）の欄を持たない。 */
+export type ProductionRouterCapabilities = { readonly [K in keyof RouterCapabilities as K extends `${string}ForTest` | "fixtureFacilitators" ? never : K]: RouterCapabilities[K] };
+
+/** 本番の入口が、試験のための差し込みを受けた時の拒否の文（P-T13b の 7。名前も値も出さない）。 */
+export const PRODUCTION_ENTRY_OVERRIDE_REFUSAL = "the production Router entry refuses test-only overrides";
+
+/**
+ * 能力の中の、試験のための差し込みの欄の名前（**欄があるかだけ**を見る。値は読まない = getter を呼ばない。自分の欄・継いだ欄・数えられない欄の
+ * どれでも）。本番の入口の守り（`startProductionRouter`）が使う。
+ *
+ * 前提（守りの及ぶ範囲）: 渡される object は、起動側のコード（`tools/rails-entry.ts` の組み立て）が作った普通の object。`Proxy`（欄の一覧を偽れる）と、
+ * `Object.prototype` そのものに足された欄は、この確かめでは見つからない（同じプロセスの中のコードを信じる境。型の守り
+ * `ProductionRouterCapabilities` と、入口が差し込みを渡さないことの静的な試験が、もう一方の層）。
+ */
+export function testOverrideNamesPresentIn(capabilities: object): readonly string[] {
+  const names = new Set<string>();
+  for (let o: object | null = capabilities; o !== null && o !== Object.prototype; o = Object.getPrototypeOf(o) as object | null) {
+    for (const name of Object.getOwnPropertyNames(o)) if (name.endsWith("ForTest") || name === "fixtureFacilitators") names.add(name);
+  }
+  return [...names].sort();
+}
+
+/**
+ * **本番の入口が使う起動**（P-T13b の 7。`tools/remote-router-process.ts`）。種別（testnet・mainnet）によらず、試験のための差し込みの欄が 1 つでも
+ * あれば、設定・env・鍵を読む前に拒む。束は**本番の束そのもの**に決まる（束を選ぶ欄 `deploymentConstantsForTest` は差し込みの 1 つで、ここを
+ * 通らない。中身が同じ写し・試験の束で、この入口から起動する道は無い）。試験と、試験の束を使う入口は `startRouter` を使う。
+ *
+ * 名前が `ForTest` で終わらない欄（署名の能力、証拠の読み手 `mainnetEvidence`、診断の sink、確かめ済みの文書）は、本番の起動側が作って渡す
+ * 依存で、差し込みではない。mainnet の証拠の読み手を本番の起動側が作るのは P-T13d（それまで、本番の束は mainnet の形を拒む）。
+ */
+export async function startProductionRouter(capabilities: ProductionRouterCapabilities = {}): Promise<void> {
+  if (testOverrideNamesPresentIn(capabilities).length > 0) throw new ConfigError(PRODUCTION_ENTRY_OVERRIDE_REFUSAL);
+  const document = capabilities.checkedConfigDocument ?? readConfigDocument(process.env, (file) => readFileSync(file, "utf8"));
+  await startRouterOfDocument(document, process.env, capabilities, PRODUCTION_DEPLOYMENT_CONSTANTS);
+}
+
 /** 読んだ 1 つの文書から起動する（`startRouter` と `startRouterDirect` の共通の続き。文書は読み直さない）。 */
-async function startRouterOfDocument(document: Record<string, unknown>, env: Readonly<Record<string, string | undefined>>, capabilities: RouterCapabilities): Promise<void> {
+async function startRouterOfDocument(
+  document: Record<string, unknown>,
+  env: Readonly<Record<string, string | undefined>>,
+  capabilities: RouterCapabilities,
+  /** 本番の入口（`startProductionRouter`）だけが渡す: 束を、能力の欄から選ばずに、この値に決める。 */
+  fixedConstants?: DeploymentConstants,
+): Promise<void> {
+  const constants = fixedConstants ?? capabilities.deploymentConstantsForTest ?? PRODUCTION_DEPLOYMENT_CONSTANTS;
+  // 本番の束そのものでの mainnet の起動は、試験のための差し込みを受けない（設定と env の中身を読む前。P-T13b の 7）。
+  if (routerEnvironmentOf(document["router"]) === "mainnet") {
+    assertNoTestOverridesOnProductionMainnet(constants, capabilities);
+  }
   // 種別で分かれた読み込み（束は試験の入口だけが差し込める。既定は本番の束 = mainnet の形を env の中身を読む前に拒む）。testnet は今と同じ結果。
   const deployment = deploymentRuntimeConfigOfDocument(document, env, {
     networks: capabilities.knownNetworksForTest ?? KNOWN_NETWORKS,
-    constants: capabilities.deploymentConstantsForTest ?? PRODUCTION_DEPLOYMENT_CONSTANTS,
+    constants,
   });
   if (deployment.environment === "mainnet") {
-    await startMainnetRouter(deployment.config, capabilities.deploymentConstantsForTest ?? PRODUCTION_DEPLOYMENT_CONSTANTS, capabilities);
+    await startMainnetRouter(deployment.config, constants, capabilities);
     return;
   }
   const config = deployment.config;

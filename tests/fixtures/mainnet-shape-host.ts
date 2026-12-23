@@ -27,6 +27,7 @@ import { KNOWN_NETWORKS, type KnownNetwork } from "../../src/shared/networks.js"
 import { initMainnetJournal } from "../../tools/journal-init.js";
 import { RAILS_NONE } from "../../tools/remote-mcp-config.js";
 import { hostPlanOf, startMainnetShapeHostForTest, type HostOptions } from "../../tools/remote-mcp.js";
+import { STUB_CODE_HASHES } from "./chain-rpc.js";
 import { TEST_REFUND_CONTACT } from "./mainnet-shape-config.js";
 
 export const TEST_BASE_SEPOLIA_NETWORK = "eip155:84532";
@@ -100,6 +101,8 @@ export function baseMainnetShapeConstantsOf(facilitatorPort: number): Deployment
     id: MAINNET_SHAPE_8453_BUNDLE_ID,
     mainnetShape: Object.freeze({
       ...STAGE_A_APPROVED,
+      // bytecode の hash は、合成の chain の架空の code のもの。
+      usdc: Object.freeze({ ...STAGE_A_APPROVED.usdc, codeHashes: STUB_CODE_HASHES }),
       inboundFacilitator: Object.freeze({ ...STAGE_A_APPROVED.inboundFacilitator, origin: `http://127.0.0.1:${String(facilitatorPort)}` }),
       refunds: Object.freeze({ ...STAGE_A_APPROVED.refunds, contact: TEST_REFUND_CONTACT }),
     }),

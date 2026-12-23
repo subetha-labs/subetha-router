@@ -45,6 +45,9 @@ import {
   MAINNET_HEAD_MAX_SKEW_SECONDS,
   MAINNET_LISTEN_GRANT_MS,
   startMainnetFacilitatorForTest,
+  createProductionMainnetFacilitator,
+  productionMainnetEntryRefusalOf,
+  PRODUCTION_ENTRY_INJECTION_FIELDS,
   type MainnetChainReads,
   type MainnetFacilitatorEntryOptions,
 } from "../../tools/evm-facilitator-mainnet.js";
@@ -52,7 +55,7 @@ import { FACILITATOR_MAINNET_REFUSAL, facilitatorEnvSelectsMainnet, MAINNET_FACI
 import { PRODUCTION_DEPLOYMENT_CONSTANTS, type DeploymentConstants } from "../../src/deployment-constants.js";
 import { readSettleReply, readVerifyReply } from "../../src/shared/facilitator-profile.js";
 import { mainnetRuntimeConfigOfDocument } from "../../src/config-mainnet.js";
-import { startRouter } from "../../src/main.js";
+import { MAINNET_PRODUCTION_OVERRIDE_REFUSAL, PRODUCTION_ENTRY_OVERRIDE_REFUSAL, assertNoTestOverridesOnProductionMainnet, startProductionRouter, startRouter, testOverrideKeysOf, testOverrideNamesPresentIn } from "../../src/main.js";
 import { INBOUND_EVIDENCE_RPC_URL_ENV, INBOUND_FACILITATOR_TOKEN_ENV } from "../../src/deployment-constants.js";
 import { ROUTER_PROCESS_MAINNET_REFUSAL, routerProcessMainnetRefusalOf, X402_OUTBOUND_NETWORK_ENV } from "../../tools/rails-entry.js";
 import { ChainRpcStub, StubChain, STUB_IMPLEMENTATION_SLOT, wordOfAddress, wordOfUint } from "../fixtures/chain-rpc.js";
@@ -511,6 +514,37 @@ describe("核の API: 枠の network・上限・bind・token は核が決める"
     await core.start();
     await expect(listenMainnetFacilitator(core, OP_TOKEN, 0, "127.0.0.1", READY_TOKEN)).rejects.toThrow(/mainnet frame: no current preflight/);
     expect(listenSpy.mock.calls.length).toBe(0);
+  });
+
+  // P-T13b の 8: 待ち受けの許可を出せる者を絞る。
+  test("待ち受けの許可を出す口は、入口が読み込みの時に取った 1 つだけ: 後から取れば投げる。許可を出す関数は公開していない", async () => {
+    const core = await import("../../tools/evm-facilitator.js");
+    const entry = await import("../../tools/evm-facilitator-mainnet.js");
+    // 入口（この file が import している）が、もう取っている。
+    expect(() => core.claimMainnetListenGrantor()).toThrow(/the listen grantor was already claimed/);
+    expect(() => core.claimMainnetListenGrantor()).toThrow(/the listen grantor was already claimed/);
+    for (const exported of [core, entry]) {
+      const names = Object.keys(exported);
+      expect(names.filter((name) => /grantMainnetListen|revokeMainnetListen|LISTEN_GRANTOR/.test(name))).toEqual([]);
+      // 口そのもの（`grant` と `revoke` を持つ object）を値として出している公開の名前も無い。
+      expect(names.filter((name) => typeof (exported as Record<string, unknown>)[name] === "object" && (exported as Record<string, unknown>)[name] !== null && "grant" in ((exported as Record<string, unknown>)[name] as object))).toEqual([]);
+    }
+  });
+
+  test("新しい実体: 口は 1 度だけ・凍っている。入口より先に取られていれば、入口は読み込めない（起動しない）", async () => {
+    vi.resetModules();
+    try {
+      const fresh = await import("../../tools/evm-facilitator.js");
+      const grantor = fresh.claimMainnetListenGrantor();
+      expect(Object.isFrozen(grantor)).toBe(true);
+      expect(Object.keys(grantor).sort()).toEqual(["grant", "revoke"]);
+      expect(() => fresh.claimMainnetListenGrantor()).toThrow(/the listen grantor was already claimed/);
+      // mainnet の形の核でない object には許可を出せない。
+      expect(() => grantor.grant({} as never, { clock: { now: () => 0 }, validMs: 1, recheck: async () => {} })).toThrow(/only for a mainnet core/);
+      await expect(import("../../tools/evm-facilitator-mainnet.js")).rejects.toThrow(/the listen grantor was already claimed/);
+    } finally {
+      vi.resetModules();
+    }
   });
 
   test("listen: Server を返す `listenFacilitator` は、許可のある mainnet の核でも受けない（mainnet は閉じるだけの口を返す道だけ）", async () => {
@@ -1292,8 +1326,134 @@ describe("Router の process の入口: 設定の種別と送信の network を�
     }
   });
 
+  // P-T13b の 7（実行時の守り）: 本番の束そのものでの mainnet の起動は、試験のための差し込みを受けない（env の中身を読む前）。
+  test("`startRouter`: mainnet の印の文書と本番の束（束の差し込みなし）で、試験のための差し込みがあれば、その文で止まる。env の値は読まない", async () => {
+    const original = process.env;
+    const reads: string[] = [];
+    process.env = new Proxy({} as NodeJS.ProcessEnv, {
+      get(target, name, receiver) {
+        if (typeof name === "string") reads.push(name);
+        return Reflect.get(target, name, receiver) as unknown;
+      },
+    });
+    try {
+      const document = { router: { environment: "mainnet" } };
+      for (const override of [{ transportHooksForTest: {} }, { dynamicTransportHooksForTest: {} }, { handoverHooksForTest: {} }, { coreHooksForTest: {} }, { knownNetworksForTest: [] }, { drainTimeoutMsForTest: 1 }, { fixtureFacilitators: true }]) {
+        await expect(startRouter({ checkedConfigDocument: document, ...override } as never)).rejects.toThrow(MAINNET_PRODUCTION_OVERRIDE_REFUSAL);
+      }
+      expect(reads).toEqual([]);
+      // 差し込みが無ければ、今までどおり本番の束の拒否で止まる（本番の拒否は残したまま）。
+      await expect(startRouter({ checkedConfigDocument: document } as never)).rejects.toThrow(/mainnet is not enabled/);
+      // testnet の文書には掛けない（試験の差し込みは今までどおり使える。ここでは、設定の検査まで進むことだけを見る）。
+      await expect(startRouter({ checkedConfigDocument: { router: {} }, transportHooksForTest: {} } as never)).rejects.not.toThrow(MAINNET_PRODUCTION_OVERRIDE_REFUSAL);
+    } finally {
+      process.env = original;
+    }
+  });
+
+  // P-T13b の 7（本番の入口）: `startProductionRouter` は、種別によらず差し込みの欄を拒み、束を選ぶ欄を通さない（束は本番の束そのものに決まる）。
+  test("`startProductionRouter`: 試験のための差し込みの欄が 1 つでもあれば拒む（testnet の文書でも。値が `undefined`・継いだ欄・getter でも。env も値も読まない）。束の差し込み（試験の束・中身が同じ写し）も通らない", async () => {
+    const original = process.env;
+    const reads: string[] = [];
+    process.env = new Proxy({} as NodeJS.ProcessEnv, {
+      get(target, name, receiver) {
+        if (typeof name === "string") reads.push(name);
+        return Reflect.get(target, name, receiver) as unknown;
+      },
+    });
+    try {
+      let getterCalls = 0;
+      const mainnet = { router: { environment: "mainnet" } };
+      const overrides: object[] = [
+        { transportHooksForTest: {} },
+        { fixtureFacilitators: true },
+        { knownNetworksForTest: undefined },
+        // 束の差し込み: 試験の束と、本番の束と中身が同じ写し。
+        { deploymentConstantsForTest: TEST_MAINNET_SHAPE_CONSTANTS },
+        { deploymentConstantsForTest: { ...PRODUCTION_DEPLOYMENT_CONSTANTS } },
+        { deploymentConstantsForTest: { ...PRODUCTION_DEPLOYMENT_CONSTANTS, mainnetShape: TEST_MAINNET_SHAPE_CONSTANTS.mainnetShape } },
+        Object.defineProperty({}, "coreHooksForTest", { enumerable: false, value: {} }),
+        Object.defineProperty({}, "handoverHooksForTest", { enumerable: true, get: () => ((getterCalls += 1), {}) }),
+        Object.create({ drainTimeoutMsForTest: 1 }) as object,
+      ];
+      for (const document of [mainnet, { router: {} }]) {
+        for (const override of overrides) {
+          const capabilities = Object.defineProperties(Object.create(Object.getPrototypeOf(override) as object) as object, { ...Object.getOwnPropertyDescriptors(override), checkedConfigDocument: { enumerable: true, value: document } });
+          await expect(startProductionRouter(capabilities as never)).rejects.toThrow(PRODUCTION_ENTRY_OVERRIDE_REFUSAL);
+        }
+      }
+      expect(getterCalls).toBe(0);
+      expect(reads).toEqual([]);
+      expect(testOverrideNamesPresentIn({ diagnostics: undefined, mainnetEvidence: undefined, checkedConfigDocument: {} })).toEqual([]);
+      expect(testOverrideNamesPresentIn(Object.assign(Object.create({ fixtureFacilitators: true }) as object, { transportHooksForTest: undefined }))).toEqual(["fixtureFacilitators", "transportHooksForTest"]);
+      // 差し込みが無ければ、mainnet の文書は、今までどおり本番の束の拒否で止まる（本番の拒否は残したまま）。
+      await expect(startProductionRouter({ checkedConfigDocument: mainnet })).rejects.toThrow(/mainnet is not enabled/);
+    } finally {
+      process.env = original;
+    }
+  });
+
+  test("差し込みの名前の一覧と守り（試験も通る共通の道 `startRouter`）: 本番の束そのもの（同じ object）の時だけ拒む。試験の束には掛けない（本番の入口は `startProductionRouter` で、束を選べない）", () => {
+    expect(testOverrideKeysOf({})).toEqual([]);
+    expect(testOverrideKeysOf({ transportHooksForTest: undefined, diagnostics: undefined } as never)).toEqual([]);
+    expect(testOverrideKeysOf({ transportHooksForTest: {}, fixtureFacilitators: true, deploymentConstantsForTest: TEST_MAINNET_SHAPE_CONSTANTS, dependencyUrls: [] } as never)).toEqual(["deploymentConstantsForTest", "fixtureFacilitators", "transportHooksForTest"]);
+    expect(() => assertNoTestOverridesOnProductionMainnet(PRODUCTION_DEPLOYMENT_CONSTANTS, {})).not.toThrow();
+    expect(() => assertNoTestOverridesOnProductionMainnet(PRODUCTION_DEPLOYMENT_CONSTANTS, { transportHooksForTest: {} })).toThrow(MAINNET_PRODUCTION_OVERRIDE_REFUSAL);
+    expect(() => assertNoTestOverridesOnProductionMainnet(TEST_MAINNET_SHAPE_CONSTANTS, { transportHooksForTest: {} })).not.toThrow();
+  });
+
+  test("facilitator の本番の入口の組み立て: 束が本番の束そのものでない・試験のための差し替えがある → env を 1 つも読まずに拒む。本番の束は mainnet の形が無いので、その後も拒む", async () => {
+    const reads: string[] = [];
+    const watched = (env: Record<string, string | undefined>) =>
+      new Proxy(env, {
+        get(target, name, receiver) {
+          if (typeof name === "string") reads.push(name);
+          return Reflect.get(target, name, receiver) as unknown;
+        },
+      });
+    const transports: string[] = [];
+    const full = entryOptions({ transports });
+    // 本番の入口が渡す形: chain の読み取り・時計・試験の欄を持たない。
+    const { transportOf, chainIoOf, clock: _clock, timer: _timer, ...base } = full as typeof full & { clock?: unknown; timer?: unknown };
+    void _clock;
+    void _timer;
+    for (const name of [...PRODUCTION_ENTRY_INJECTION_FIELDS, "readinessForTest"]) expect(name in base, name).toBe(false);
+    // 試験の束（mainnet の形を持つ）と、本番の束と同じ中身の写し。
+    for (const constants of [TEST_MAINNET_SHAPE_CONSTANTS, { ...PRODUCTION_DEPLOYMENT_CONSTANTS }, { ...PRODUCTION_DEPLOYMENT_CONSTANTS, mainnetShape: TEST_MAINNET_SHAPE_CONSTANTS.mainnetShape }]) {
+      expect(productionMainnetEntryRefusalOf({ ...base, constants })).toBe("not_production_bundle");
+      await expect(createProductionMainnetFacilitator({ ...base, constants, env: watched({ ...base.env }) })).rejects.toThrow("mainnet_bundle_mismatch");
+    }
+    const production = { ...base, constants: PRODUCTION_DEPLOYMENT_CONSTANTS };
+    // 試験の欄と、chain の読み取り・時計を外から決める欄は、どれも拒む（値が `undefined` でも、継いだ欄でも、数えられない欄でも。getter は呼ばない）。
+    let getterCalls = 0;
+    const overrides: Record<string, unknown>[] = [
+      { readinessForTest: () => true },
+      { listenPortForTest: 0 },
+      { readinessForTest: undefined },
+      { transportOf },
+      { chainIoOf },
+      { clock: { now: () => 0 } },
+      { timer: () => () => {} },
+      Object.defineProperty({}, "transportOf", { enumerable: false, value: transportOf }) as Record<string, unknown>,
+      Object.defineProperty({}, "chainIoOf", { enumerable: true, get: () => ((getterCalls += 1), chainIoOf) }) as Record<string, unknown>,
+    ];
+    for (const override of overrides) {
+      const options = Object.defineProperties({ ...production, env: watched({ ...base.env }) }, Object.getOwnPropertyDescriptors(override));
+      expect(productionMainnetEntryRefusalOf(options), Object.getOwnPropertyNames(override).join()).toBe("test_override");
+      await expect(createProductionMainnetFacilitator(options as never)).rejects.toThrow("mainnet_test_override");
+    }
+    // 継いだ欄（prototype の上）も拒む。
+    expect(productionMainnetEntryRefusalOf(Object.assign(Object.create({ transportOf }) as object, production))).toBe("test_override");
+    expect(getterCalls).toBe(0);
+    // 本番の束そのもの・差し替えなし: 守りは通るが、P-T13c では、いつも本番の拒否で止まる（env を読まず、何も作らない）。
+    expect(productionMainnetEntryRefusalOf(production)).toBeUndefined();
+    await expect(createProductionMainnetFacilitator({ ...production, env: watched({ ...base.env }) })).rejects.toThrow(FACILITATOR_MAINNET_REFUSAL);
+    expect(reads).toEqual([]);
+    expect(transports).toEqual([]);
+  });
+
   test.each(["tools/remote-router-process.ts", "tools/evm-testnets-router-process.ts", "tools/private-v2-joint-router-process.ts", "tools/t7-router-process.ts"])(
-    "静的検査: %s は、能力（鍵）を組む前に入口の拒否を通り、検査済みの文書を startRouter に渡す",
+    "静的検査: %s は、能力（鍵）を組む前に入口の拒否を通り、検査済みの文書を起動（`startRouter`。本番の Router の子は `startProductionRouter`）に渡す",
     (file) => {
       const source = readFileSync(path.resolve(import.meta.dirname, "../..", file), "utf8");
       const gate = source.indexOf("routerProcessMainnetRefusalOf(process.env");

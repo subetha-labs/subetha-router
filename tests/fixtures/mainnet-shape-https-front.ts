@@ -17,7 +17,7 @@ import https from "node:https";
 
 import { decodeFunctionData, encodeFunctionResult, parseAbi, recoverTypedDataAddress, serializeSignature, toFunctionSelector, type Hex } from "viem";
 
-import type { StubChain } from "./chain-rpc.js";
+import { STUB_IMPLEMENTATION, STUB_IMPLEMENTATION_CODE, STUB_PROXY_CODE, type StubChain } from "./chain-rpc.js";
 
 const TOKEN_ABI = parseAbi([
   "function transferWithAuthorization(address from, address to, uint256 value, uint256 validAfter, uint256 validBefore, bytes32 nonce, uint8 v, bytes32 r, bytes32 s)",
@@ -119,7 +119,8 @@ export async function startHttpsFront(options: HttpsFrontOptions): Promise<Https
     const revert = (message: string): string => JSON.stringify({ jsonrpc: "2.0", id: request.id, error: { code: 3, message, ...(front.revertData === undefined ? {} : { data: front.revertData }) } });
     switch (request.method) {
       case "eth_getCode":
-        return result(String(request.params[0]).toLowerCase() === token ? "0x6080604052" : "0x");
+        // 実装の code は、合成の chain と同じ値（証拠の読み取りの起動の確かめが、この入口を通っても合うように）。
+        return result(String(request.params[0]).toLowerCase() === token ? STUB_PROXY_CODE : String(request.params[0]).toLowerCase() === STUB_IMPLEMENTATION ? STUB_IMPLEMENTATION_CODE : "0x");
       case "eth_maxPriorityFeePerGas":
         return result(`0x${front.priorityFeePerGas.toString(16)}`);
       case "eth_call": {

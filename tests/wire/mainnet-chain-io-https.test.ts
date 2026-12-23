@@ -16,14 +16,17 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } fr
 
 import { httpsEvidenceRpcTransport } from "../../src/adapters/chain/evm-evidence-https.js";
 import { EvidenceResponseTooLargeError, EvidenceTransportError, EvmEvidenceReader } from "../../src/adapters/chain/evm-evidence-reader.js";
-import { createHttpsJsonRpcTransport, HttpsJsonRpcError, type HttpsJsonRpcTransport } from "../../src/adapters/chain/https-json-rpc.js";
+import { createHttpsJsonRpcTransport, HttpsJsonRpcError, RPC_CONNECTION_REUSE, type HttpsJsonRpcTransport } from "../../src/adapters/chain/https-json-rpc.js";
 import type { MainnetShapeConstants } from "../../src/deployment-constants.js";
+import type { RouterCapabilities } from "../../src/main.js";
+import type { HaltReleaseEvidence } from "../../tools/halt-release.js";
 import { createGuardedTransport } from "../../src/net/guarded-fetch.js";
 import { strictReaderOf, isInconsistentAnswer, transferCalldataOf as coreTransferCalldataOf, type TransferAuthorizationCall } from "../../tools/evm-facilitator.js";
 import type { MainnetFacilitatorEntryOptions } from "../../tools/evm-facilitator-mainnet.js";
 import { CHAIN_IO_NETWORK_MISMATCH, MainnetChainIoError, mainnetChainIoOf, mainnetVerifyClientOf } from "../../tools/evm-facilitator-mainnet-chain-io.js";
 import { TOPIC_AUTHORIZATION_USED } from "../fixtures/chain-rpc.js";
 import { dialTo, publicLookup } from "../fixtures/dynamic/dial.js";
+import { liveEvidenceOf } from "../fixtures/live-evidence.js";
 import { startShapeChainServer, SYNTHETIC_GAS_PRICE, SYNTHETIC_GAS_USED, SYNTHETIC_L1_FEE, SYNTHETIC_TX_COST, type ShapeChainServer } from "../fixtures/mainnet-shape-chain-server.js";
 import { baseMainnetShapeConstantsOf, baseSepoliaShapeConstantsOf } from "../fixtures/mainnet-shape-host.js";
 import { startHttpsFront, type HttpsFront } from "../fixtures/mainnet-shape-https-front.js";
@@ -720,6 +723,65 @@ describe.each(SHAPES)("本物の chain の読み取りと SDK の verify: %s", (
       expect(w.evidenceFront.requests() - before).toBeGreaterThan(4);
       expect(w.evidenceFront.methods).toContain("eth_chainId");
       expect(w.evidenceFront.methods).toContain("eth_getStorageAt");
+    });
+
+    // P-T13b の 9（形だけ）: 本番の source にあるのは型だけ（Router の能力 `mainnetEvidence` と、停止を解く道具の `HaltReleaseEvidence`）。その形が
+    // 本物の接続の部品で満たせることを、試験の fixture の組み立て（`tests/fixtures/live-evidence.ts`）で確かめる。
+    test("渡せる形（`liveEvidenceOf`）: https の transport（接続の使い回し）の上で起動の検査を通す。Router の能力と停止を解く道具の型にそのまま入る。URL は外に出ない", async () => {
+      const guarded = createGuardedTransport({ allowLoopback: false, report: () => {}, dns: { timeoutMs: 2_000, maxInFlight: 16 }, lookup: publicLookup(), interfaces: () => [], tls: { ca: [TLS.ca] }, dialForTest: dialTo({ [HOST]: w.evidenceFront.port }), reuse: RPC_CONNECTION_REUSE });
+      const live = liveEvidenceOf({
+        config: { network: shape.network, confirmations: 20, pollMs: 500, budgetMs: 30_000, searchReserveMs: 8_000, rpcTimeoutMs: 5_000, blockSkewToleranceSeconds: 30, logWindowBlocks: 2_000, logChunkBlocks: 500, witnessLogWindowBlocks: 12_000, maxAncestryBlocks: 4, expectedImplementation: shape.usdc.expectedImplementation.toLowerCase() },
+        shape,
+        rpcUrl: RPC_URL,
+        guarded,
+      });
+      try {
+        // 型: Router の能力（`mainnetEvidence`）と、停止を解く道具の読み手（`HaltReleaseEvidence`）に、そのまま渡せる。
+        const forRouter: NonNullable<RouterCapabilities["mainnetEvidence"]> = live;
+        const forHaltRelease: HaltReleaseEvidence = live;
+        expect(forRouter.reader).toBe(forHaltRelease.reader);
+        expect(Object.isFrozen(live)).toBe(true);
+        const before = w.evidenceFront.requests();
+        expect((await live.reader.startupCheck(live.monotonicNow() + 20_000)).ok).toBe(true);
+        expect(w.evidenceFront.requests() - before).toBeGreaterThan(4);
+        expect(live.reader.identity).toMatchObject({ network: shape.network });
+        for (const needle of [SECRET_PATH, HOST, "/v2/"]) expect(inspect(live, { depth: 6, showHidden: true }), needle).not.toContain(needle);
+      } finally {
+        await live.close();
+        await live.close();
+      }
+    });
+
+    test("渡せる形: https でない URL・userinfo のある URL・loopback を許す transport では作れない（接続は 0 回。例外に URL は出ない）。閉じる口は 1 度だけ", async () => {
+      const guarded = createGuardedTransport({ allowLoopback: false, report: () => {}, dns: { timeoutMs: 2_000, maxInFlight: 16 }, lookup: publicLookup(), interfaces: () => [], tls: { ca: [TLS.ca] }, dialForTest: dialTo({ [HOST]: w.evidenceFront.port }) });
+      const config = { network: shape.network, confirmations: 20, pollMs: 500, budgetMs: 30_000, searchReserveMs: 8_000, rpcTimeoutMs: 5_000, blockSkewToleranceSeconds: 30, logWindowBlocks: 2_000, logChunkBlocks: 500, witnessLogWindowBlocks: 12_000, maxAncestryBlocks: 4, expectedImplementation: shape.usdc.expectedImplementation.toLowerCase() };
+      const before = w.evidenceFront.requests();
+      const loopbackAllowed = createGuardedTransport({ allowLoopback: true, report: () => {}, dns: { timeoutMs: 2_000, maxInFlight: 16 } });
+      for (const [rpcUrl, via] of [[`http://${HOST}/v2/${SECRET_PATH}`, guarded], [`https://user:pass@${HOST}/v2/${SECRET_PATH}`, guarded], ["not a url", guarded], [RPC_URL, loopbackAllowed]] as const) {
+        let thrown: unknown;
+        try {
+          liveEvidenceOf({ config, shape, rpcUrl, guarded: via });
+        } catch (error) {
+          thrown = error;
+        }
+        expect(thrown).toBeInstanceOf(Error);
+        for (const needle of [SECRET_PATH, HOST, "user:pass"]) expect(String(thrown)).not.toContain(needle);
+      }
+      expect(w.evidenceFront.requests()).toBe(before);
+      // 閉じる口: transport の `close` は 1 度だけ呼ぶ。同期で投げても、同じ（拒む）promise になる（投げない。2 度目は呼ばない）。
+      let closeCalls = 0;
+      const throwing = Object.assign(Object.create(guarded) as typeof guarded, {
+        close: () => {
+          closeCalls += 1;
+          throw new Error("close threw synchronously");
+        },
+      });
+      const live = liveEvidenceOf({ config, shape, rpcUrl: RPC_URL, guarded: throwing as never });
+      const first = live.close();
+      const second = live.close();
+      expect(second).toBe(first);
+      await expect(first).rejects.toThrow("close threw synchronously");
+      expect(closeCalls).toBe(1);
     });
 
     test("口が落ちていれば、読み手は今までどおり「答えが無い」と返す（投げない。URL を出さない）", async () => {

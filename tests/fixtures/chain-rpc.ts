@@ -25,6 +25,10 @@ export const STUB_IMPLEMENTATION = "0x2ce6311ddae708829bc0784c967b7d77d19fd779";
 export const STUB_DOMAIN = { name: "USD Coin", version: "2" } as const;
 export const STUB_HISTORY_CONTRACT = "0x0000f90827f1c53a10cb7a02335b175320002935";
 export const STUB_IMPLEMENTATION_SLOT = keccak256(toHex("org.zeppelinos.proxy.implementation"));
+/** 合成の chain の proxy と実装の bytecode（架空の短い値）と、その keccak256（試験の束の `codeHashes`。本番の値ではない）。 */
+export const STUB_PROXY_CODE = "0x60806040523d3dfeab";
+export const STUB_IMPLEMENTATION_CODE = "0x60806040526004361061";
+export const STUB_CODE_HASHES = Object.freeze({ proxy: keccak256(STUB_PROXY_CODE), implementation: keccak256(STUB_IMPLEMENTATION_CODE) });
 
 export const TOPIC_AUTHORIZATION_USED = toEventSelector("AuthorizationUsed(address,bytes32)");
 export const TOPIC_AUTHORIZATION_CANCELED = toEventSelector("AuthorizationCanceled(address,bytes32)");
@@ -374,6 +378,8 @@ export class ChainRpcStub {
   decorate: ((call: RecordedCall, result: unknown) => unknown) | undefined;
   /** `eth_getLogs` の番号の範囲（両端を含む block の数）の上限。越えたら error。 */
   logRangeLimit: number | undefined;
+  /** `eth_getCode` の答え（小文字のアドレス → bytecode）。既定は proxy と承認した実装。無いアドレスは `0x`。 */
+  readonly codes = new Map<string, string>();
 
   /** 答える chain id と token の proxy（既定は Base mainnet の値。84532 の試験の束の chain だけが替える。タスク P-T11）。 */
   readonly #chainId: number;
@@ -388,6 +394,8 @@ export class ChainRpcStub {
     this.route = () => first;
     this.logRangeLimit = undefined;
     this.decorate = undefined;
+    this.codes.set(this.#proxy, STUB_PROXY_CODE);
+    this.codes.set(STUB_IMPLEMENTATION, STUB_IMPLEMENTATION_CODE);
   }
 
   node(name = "a"): StubChain {
@@ -511,6 +519,11 @@ export class ChainRpcStub {
           else receipt[key] = value;
         }
         return receipt;
+      }
+      case "eth_getCode": {
+        // 状態の読み取りと同じく、その block の状態が無ければ error。
+        this.#stateOf(chain, params[1]);
+        return this.codes.get(String(params[0]).toLowerCase()) ?? "0x";
       }
       case "eth_getStorageAt": {
         const block = this.#stateOf(chain, params[2]);

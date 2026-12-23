@@ -269,6 +269,8 @@ export type EvidenceStartupRefusal =
   | "implementation_mismatch"
   | "implementation_malformed"
   | "domain_mismatch"
+  /** proxy・実装の bytecode が、承認した hash と合わない・無い・形が違う（束が hash を持つ時だけ確かめる）。 */
+  | "code_mismatch"
   | "history_unavailable"
   | "finalized_unavailable";
 

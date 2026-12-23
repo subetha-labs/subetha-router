@@ -39,7 +39,9 @@ vi.mock("../../src/mcp/ingress.js", async (importOriginal) => ({
 import { runToExit } from "../fixtures/loopback.js";
 import { ROUTER_PROCESS_MAINNET_REFUSAL } from "../../tools/rails-entry.js";
 import { RAILS_NONE } from "../../tools/remote-mcp-config.js";
-import { LAUNCHER_MAINNET_REFUSAL, launcherSelectsMainnet, startHost, type HostOptions } from "../../tools/remote-mcp.js";
+import { LAUNCHER_MAINNET_REFUSAL, LAUNCHER_TEST_OVERRIDE_REFUSAL, hostTestOverrideKeysOf, launcherSelectsMainnet, productionHostOptionsOf, startHost, type HostOptions } from "../../tools/remote-mcp.js";
+import { PRODUCTION_DEPLOYMENT_CONSTANTS } from "../../src/deployment-constants.js";
+import { TEST_MAINNET_SHAPE_CONSTANTS } from "../fixtures/mainnet-shape-config.js";
 
 class ExitCalled extends Error {
   constructor(readonly code: number | undefined) {
@@ -121,6 +123,95 @@ describe("launcher refuses mainnet（鍵の読み取り・子・fs・入口・li
     expect(reads.filter((name) => !/_NETWORKS?$/.test(name))).toEqual([]);
     expect({ ...spawned, listens: listens.mock.calls.length, sends: fetches.mock.calls.length }).toEqual({ children: 0, dirs: 0, files: 0, ingress: 0, listens: 0, sends: 0 });
     expect(stderr).toEqual([`${LAUNCHER_MAINNET_REFUSAL}\n`]);
+  });
+
+  // P-T13b の 7: mainnet を選ぶ起動は、試験のための差し替え（束・子の script・足す env・port・間隔）を受けない。下の本番の拒否とは別の守り。
+  test.each([
+    ["試験の束（mainnet の形を持つ）", { ...PUBLIC_OPTIONS, bind: "127.0.0.1", mainnetPublic: true as const, deploymentConstantsForTest: TEST_MAINNET_SHAPE_CONSTANTS }, {}, {}],
+    ["本番の束の写し（同じ中身でも、差し替えの欄があれば拒む）", { ...PUBLIC_OPTIONS, mainnetPublic: true as const, deploymentConstantsForTest: { ...PRODUCTION_DEPLOYMENT_CONSTANTS } }, {}, {}],
+    ["facilitator の port の差し替え", { ...PUBLIC_OPTIONS, mainnetPublic: true as const, evmFacilitatorPortForTest: 1 }, {}, {}],
+    ["子の script の差し替え（env で mainnet を選ぶ）", PUBLIC_OPTIONS, { SUBETHA_MAINNET_PUBLIC: "1" }, { childScriptForTest: "/nonexistent/child.ts" }],
+    ["facilitator の子に足す env", PUBLIC_OPTIONS, { SUBETHA_MAINNET_PUBLIC: "1" }, { facilitatorEnvExtraForTest: { A: "b" } }],
+    ["立て直しの間隔の差し替え", { ...PUBLIC_OPTIONS, mainnetPublic: true as const }, {}, { facilitatorRestartMsForTest: 1 }],
+  ])("launcher refuses test-only overrides on a mainnet launch: %s", async (_label, options, extra, overrides) => {
+    const reads: string[] = [];
+    process.env = new Proxy({ ...BASE_ENV, ...extra } as NodeJS.ProcessEnv, {
+      get(target, name, receiver) {
+        if (typeof name === "string") reads.push(name);
+        return Reflect.get(target, name, receiver) as unknown;
+      },
+    });
+    const error = await startHost(options as HostOptions, overrides).then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    process.env = originalEnv;
+    expect(error).toBeInstanceOf(ExitCalled);
+    expect((error as ExitCalled).code).toBe(2);
+    expect(reads.filter((name) => !/_NETWORKS?$/.test(name))).toEqual([]);
+    expect({ ...spawned, listens: listens.mock.calls.length, sends: fetches.mock.calls.length }).toEqual({ children: 0, dirs: 0, files: 0, ingress: 0, listens: 0, sends: 0 });
+    expect(stderr).toEqual([`${LAUNCHER_TEST_OVERRIDE_REFUSAL}\n`]);
+  });
+
+  test("欄があるだけで拒む: 値が `undefined`・継いだ欄・数えられない欄・getter（getter は呼ばない。env の秘密の値も読まない）。選択肢と差し替えのどちらでも", async () => {
+    let getterCalls = 0;
+    const base = { ...PUBLIC_OPTIONS, mainnetPublic: true as const };
+    const shaped: [string, object, object][] = [
+      ["値が undefined", { ...base, deploymentConstantsForTest: undefined }, {}],
+      ["継いだ欄（選択肢）", Object.assign(Object.create({ deploymentConstantsForTest: TEST_MAINNET_SHAPE_CONSTANTS }) as object, base), {}],
+      ["数えられない欄（選択肢）", Object.defineProperty({ ...base }, "deploymentConstantsForTest", { enumerable: false, value: TEST_MAINNET_SHAPE_CONSTANTS }), {}],
+      ["getter（選択肢）", Object.defineProperty({ ...base }, "deploymentConstantsForTest", { enumerable: true, get: () => ((getterCalls += 1), TEST_MAINNET_SHAPE_CONSTANTS) }), {}],
+      ["継いだ欄（差し替え）", base, Object.create({ childScriptForTest: "/nonexistent/child.ts" }) as object],
+      ["数えられない欄（差し替え）", base, Object.defineProperty({}, "facilitatorEnvExtraForTest", { enumerable: false, value: { A: "b" } })],
+      ["getter（差し替え）", base, Object.defineProperty({}, "childEnvExtraForTest", { enumerable: true, get: () => ((getterCalls += 1), {}) })],
+      ["値が undefined（差し替え）", base, { facilitatorRestartMsForTest: undefined }],
+    ];
+    for (const [label, options, overrides] of shaped) {
+      stderr.length = 0;
+      const reads: string[] = [];
+      process.env = new Proxy({ ...BASE_ENV } as NodeJS.ProcessEnv, {
+        get(target, name, receiver) {
+          if (typeof name === "string") reads.push(name);
+          return Reflect.get(target, name, receiver) as unknown;
+        },
+      });
+      const error = await startHost(options as HostOptions, overrides as never).then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+      process.env = originalEnv;
+      expect(error, label).toBeInstanceOf(ExitCalled);
+      expect(stderr, label).toEqual([`${LAUNCHER_TEST_OVERRIDE_REFUSAL}\n`]);
+      expect(reads.filter((name) => !/_NETWORKS?$/.test(name)), label).toEqual([]);
+    }
+    expect(getterCalls).toBe(0);
+    expect({ ...spawned, listens: listens.mock.calls.length, sends: fetches.mock.calls.length }).toEqual({ children: 0, dirs: 0, files: 0, ingress: 0, listens: 0, sends: 0 });
+  });
+
+  test("mainnet を選ぶ起動が使う選択肢の写し: 試験の欄・継いだ欄・数えられない欄・getter は写らない（束を選ぶ欄が無い = 本番の束そのもの）", () => {
+    const inherited = Object.assign(Object.create({ deploymentConstantsForTest: TEST_MAINNET_SHAPE_CONSTANTS, bind: "0.0.0.0" }) as object, { ...PUBLIC_OPTIONS, mainnetPublic: true as const, evmFacilitatorPortForTest: 1 });
+    Object.defineProperty(inherited, "x402EntryOriginForTest", { enumerable: false, value: "http://127.0.0.1:1" });
+    Object.defineProperty(inherited, "port", { enumerable: true, get: () => 1 });
+    const copy = productionHostOptionsOf(inherited as HostOptions);
+    expect(Object.isFrozen(copy)).toBe(true);
+    expect(Object.getPrototypeOf(copy)).toBe(Object.prototype);
+    expect(hostTestOverrideKeysOf(copy, {})).toEqual([]);
+    expect(copy.deploymentConstantsForTest).toBeUndefined();
+    // 写るのは、自分の数えられる、値の欄だけ（getter の `port` は写らない。継いだ `bind` ではなく自分の `bind`）。
+    expect(Object.keys(copy).sort()).toEqual(["activation", "bind", "journalPath", "mainnetPublic"]);
+    expect(copy.bind).toBe(PUBLIC_OPTIONS.bind);
+    expect(copy.mainnetPublic).toBe(true);
+  });
+
+  test("差し替えの名前の一覧: `ForTest` で終わる欄（選択肢と差し替えの両方。値は読まず、返さない）", () => {
+    expect(hostTestOverrideKeysOf(PUBLIC_OPTIONS, {})).toEqual([]);
+    expect(hostTestOverrideKeysOf({ ...PUBLIC_OPTIONS, mainnetPublic: true }, { childScriptForTest: undefined })).toEqual(["childScriptForTest"]);
+    expect(hostTestOverrideKeysOf({ ...PUBLIC_OPTIONS, x402EntryOriginForTest: "http://127.0.0.1:1", deploymentConstantsForTest: TEST_MAINNET_SHAPE_CONSTANTS }, { drainTimeoutMsForTest: 1, childEnvExtraForTest: {} })).toEqual([
+      "childEnvExtraForTest",
+      "deploymentConstantsForTest",
+      "drainTimeoutMsForTest",
+      "x402EntryOriginForTest",
+    ]);
   });
 
   test("testnet の起動は mainnet と判定しない（値を読むのは network を選ぶ名前だけ）", () => {

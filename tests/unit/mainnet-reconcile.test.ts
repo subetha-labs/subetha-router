@@ -1914,6 +1914,15 @@ describe("停止の解除の道具（lock → 印 → 道具だけの開き方 �
     expect(haltReleaseErrorTextOf(Object.assign(new Error(`open ${config.journalPath}`), { code: "EACCES" }))).toBe("halt release failed (EACCES)");
   });
 
+  test("読み手の接続を閉じる口（P-T13b の 9。型だけ）: `close` を持つ読み手を渡せる。P-T13c では、道具は `close` を呼ばない（ふるまいは変えない）", async () => {
+    const solved = await haltedWithoutRow(true);
+    let closes = 0;
+    const closing: HaltReleaseEvidence = { ...evidenceFor(solved.world, solved.config), close: async () => void (closes += 1) };
+    expect(await releaseHalt(solved.config, TEST_MAINNET_SHAPE_CONSTANTS, { reason: "checked", recordedHalt: recordedHaltOf(solved.world) }, closing)).toMatchObject({ kind: "released" });
+    expect(await releaseHalt(solved.config, TEST_MAINNET_SHAPE_CONSTANTS, { reason: "again" }, closing)).toEqual({ kind: "nothing_to_release" });
+    expect(closes).toBe(0);
+  });
+
   test("道具の引数: 理由が無い・停止の欄が揃わない・知らない欄は使い方（2）。読み手が渡されなければ書かない", async () => {
     const io = { env: {}, readFile: () => "", out: () => {}, err: (line: string) => void errs.push(line) };
     const errs: string[] = [];

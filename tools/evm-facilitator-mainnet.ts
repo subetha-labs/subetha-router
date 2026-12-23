@@ -48,7 +48,7 @@ import {
   createEvmFacilitatorWithCoreFrame,
   knownCoreFrameOf,
   PRODUCTION_KNOWN_CORE_FRAME,
-  grantMainnetListen,
+  claimMainnetListenGrantor,
   isAcceptedFeeForm,
   isFacilitatorToken,
   isValidReason,
@@ -56,7 +56,6 @@ import {
   MAX_REASON_LENGTH,
   listenMainnetFacilitator,
   MAINNET_HEAD_MAX_AGE_SECONDS,
-  revokeMainnetListen,
   StartupError,
   type ChainIo,
   type ChainReader,
@@ -92,6 +91,13 @@ export const EIP1967_IMPLEMENTATION_SLOT = "0x360894a13ba1a3210667c828492db98dca
 export const MAINNET_BIND = "127.0.0.1";
 /** 起動の確かめを通ってから listen を許す時間（ミリ秒）。過ぎれば組み立てからやり直す。listen は bind の直前にも確かめ直す。 */
 export const MAINNET_LISTEN_GRANT_MS = 10_000;
+/**
+ * 待ち受けの許可を出す口（P-T13b の 8）。核の module が、1 つの実体につき 1 度だけ渡す。この入口が読み込みの時に取るので、ほかの module は
+ * 後から取れない（取ろうとすれば投げる）。ほかの module が先に取っていれば、この入口の読み込みが投げる（起動しない）。この口は外に出さない
+ * （許可を出すのは、下の組み立てが起動の確かめと確かめ直しを通った直後だけ）。同じ process の中で、核の module を先に読み込んで口を取り、
+ * 自分で核を組むコードまでは防がない（守るのは、この入口のほかに許可を出す者が並んで居ること）。
+ */
+const LISTEN_GRANTOR = claimMainnetListenGrantor();
 
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 const WORD = /^0x[0-9a-fA-F]{64}$/;
@@ -654,6 +660,52 @@ export async function createMainnetFacilitatorForTest(options: MainnetFacilitato
   return createMainnetFacilitatorOn(options, PRODUCTION_KNOWN_CORE_FRAME);
 }
 
+/** 本番の入口の拒否（P-T13b の 7）: 束が本番の束そのものでない・試験のための差し替えがある。 */
+export type ProductionMainnetEntryRefusal = "not_production_bundle" | "test_override";
+
+/**
+ * 本番の入口の引数の確かめ（実行時の守り。P-T13b の 7）: 束が**本番の束そのもの**（`PRODUCTION_DEPLOYMENT_CONSTANTS`。同じ object。中身が同じ写しも
+ * 拒む）で、差し替えの欄が 1 つも無いこと。env を 1 つも読まない。
+ *
+ * 差し替えに数える欄（**欄があるかだけ**を見る。値は読まない = getter を呼ばない。自分の欄・継いだ欄・数えられない欄のどれでも）:
+ * 名前が `ForTest` で終わる欄と、chain の読み取り・時計を外から決める欄（`PRODUCTION_ENTRY_INJECTION_FIELDS`: `transportOf`・`chainIoOf`・`clock`・
+ * `timer`）。本番の入口は、これらを自分の中で作る（P-T13d）。journal・lock・控え・log は、本番の起動側が作って渡す依存で、差し替えに数えない。
+ *
+ * 前提（守りの及ぶ範囲）: 渡される object は、起動側のコードが作った普通の object。`Proxy`（欄の一覧を偽れる）と、`Object.prototype` そのものに
+ * 足された欄は見つからない（同じプロセスの中のコードを信じる境）。束の欄 `constants` だけは、自分の値の欄であることを確かめてから値を読む
+ * （getter・継いだ欄なら、呼ばずに拒む）。
+ */
+export function productionMainnetEntryRefusalOf(options: object): ProductionMainnetEntryRefusal | undefined {
+  // 差し替えの欄を先に見る（値を 1 つも読まない）。
+  for (let o: object | null = options; o !== null && o !== Object.prototype; o = Object.getPrototypeOf(o) as object | null) {
+    if (Object.getOwnPropertyNames(o).some((name) => name.endsWith("ForTest") || PRODUCTION_ENTRY_INJECTION_FIELDS.includes(name))) return "test_override";
+  }
+  // 束は、自分の値の欄で、本番の束そのもの（同じ object）。
+  const constants = Object.getOwnPropertyDescriptor(options, "constants");
+  if (constants === undefined || !("value" in constants) || constants.value !== PRODUCTION_DEPLOYMENT_CONSTANTS) return "not_production_bundle";
+  return undefined;
+}
+
+/** 本番の入口が外から受けない欄（chain の読み取りと時計。`…ForTest` の欄は名前で数える）。 */
+export const PRODUCTION_ENTRY_INJECTION_FIELDS: readonly string[] = Object.freeze(["transportOf", "chainIoOf", "clock", "timer"]);
+
+/** 本番の入口が渡してよい引数（型の守り）: chain の読み取り・時計・試験の欄を持たない。 */
+export type ProductionMainnetFacilitatorOptions = { readonly [K in keyof MainnetFacilitatorEntryOptions as K extends `${string}ForTest` | "transportOf" | "chainIoOf" | "clock" | "timer" ? never : K]: MainnetFacilitatorEntryOptions[K] };
+
+/**
+ * **本番の入口が使う組み立て**（P-T13b の 7。P-T13c では、本番の入口はまだ無い: つなぐのは P-T13d）。組は本番の組だけ（選ぶ引数は無い。枠を渡す
+ * 中継 `createMainnetFacilitatorWithCoreFrame` は通らない）。鍵・token・RPC の値を読む前に、引数を確かめる（`productionMainnetEntryRefusalOf`）。
+ * **P-T13c では、確かめの後も、いつも `FACILITATOR_MAINNET_REFUSAL` で止まる**（何も作らない。本番の拒否は残したまま）。本物の chain の読み取り
+ * （transport と読み取り）をこの関数の中で作り、組み立てにつなぐのは P-T13d（本番の拒否を外す段。オーナーの承認）。chain の読み取りを引数で
+ * 受ける形にはしない（`ProductionMainnetFacilitatorOptions` と、実行時の `productionMainnetEntryRefusalOf`）。
+ */
+export async function createProductionMainnetFacilitator(options: ProductionMainnetFacilitatorOptions): Promise<never> {
+  const refusal = productionMainnetEntryRefusalOf(options);
+  // 理由は、起動の理由の閉じた一覧の語（恒久。起動側は立て直さない）。
+  if (refusal !== undefined) throw new StartupError(refusal === "not_production_bundle" ? "mainnet_bundle_mismatch" : "mainnet_test_override");
+  throw new StartupError(FACILITATOR_MAINNET_REFUSAL);
+}
+
 /**
  * 組を受ける入口（P-T14b の b2。**`tests/` の下の試験だけの factory のための中継**）。組は核が値で確かめる（`knownCoreFrameOf`。閉じた 2 つだけ）。
  * env を 1 つも読む前に確かめる。`tools/`・`src/` のどこからも呼ばない（静的な試験で固定する）。起動の確かめ・journal・lock・送る順・復旧は
@@ -761,7 +813,7 @@ async function createMainnetFacilitatorOn(options: MainnetFacilitatorEntryOption
     throw error;
   }
   // 確かめを通った後にだけ、1 回の listen を短い間だけ許す。listen はその中で、bind の直前にもう一度確かめ直す（`listenMainnetFacilitator`）。
-  grantMainnetListen(facilitator, { clock, validMs: MAINNET_LISTEN_GRANT_MS, recheck: () => recheckMainnetHead(transport, checkedHead, clock) });
+  LISTEN_GRANTOR.grant(facilitator, { clock, validMs: MAINNET_LISTEN_GRANT_MS, recheck: () => recheckMainnetHead(transport, checkedHead, clock) });
   const { token, readinessToken } = config;
   /** 始めた listen（bind の途中を含む）。閉じる手順は全ての終わりを待ち、bind できた listener を閉じてから lock を放す（Codex R3 should-fix (a)）。 */
   const binds: Array<ReturnType<typeof listenMainnetFacilitator>> = [];
@@ -776,7 +828,7 @@ async function createMainnetFacilitatorOn(options: MainnetFacilitatorEntryOption
    */
   const close = (): Promise<void> => {
     shutdown ??= (async () => {
-      revokeMainnetListen(facilitator);
+      LISTEN_GRANTOR.revoke(facilitator);
       facilitator.drain.close();
       for (const bind of binds) {
         const bound = await bind.catch(() => undefined);
@@ -784,7 +836,7 @@ async function createMainnetFacilitatorOn(options: MainnetFacilitatorEntryOption
       }
       const idle = await facilitator.drain.idle(DRAIN_TIMEOUT_MS);
       if (!idle) throw new StartupError("shutdown_incomplete: work still outstanding, the journal lock is kept");
-      revokeMainnetListen(facilitator);
+      LISTEN_GRANTOR.revoke(facilitator);
       release();
     })();
     return shutdown;
