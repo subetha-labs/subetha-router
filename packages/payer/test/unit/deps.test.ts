@@ -45,7 +45,7 @@ test("payer consumer-compatible viem patch pins upstream ws without overrides", 
   const rootPkg = json(path.join(repoRoot, "package.json")), rootLock = json(path.join(repoRoot, "package-lock.json"));
   // Root keeps its existing policy; consumer installs require an upstream pin.
   expect(rootPkg.dependencies.viem).toBe("2.54.0");
-  expect(rootPkg.overrides.ws).toBe("8.22.0");
+  expect(rootPkg.overrides.ws).toBe("8.23.0");
   expect.soft(pkg.dependencies.viem).toBe("2.54.2");
   expect.soft(pkg).not.toHaveProperty("overrides");
   expect.soft(lock).not.toHaveProperty("overrides");
